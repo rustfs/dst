@@ -226,6 +226,69 @@
       "seed": 3476,
       "description": "Active rebalance admits legacy beta.11 bucket lacking incarnation sidecar without prior config mutation on 3x2",
       "required": true
+    },
+    {
+      "id": "express-dst01-append-commit-4x4",
+      "backlog_issue": "s3-express#DST-01",
+      "scenario": "express-append-commit",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "S3 Express append segment/proof/meta/response-drop crash points, quorum-1 vs quorum, single winner per offset, and ref-counted GC on 4x4",
+      "required": true
+    },
+    {
+      "id": "express-dst02-rename-decision-3x2",
+      "backlog_issue": "s3-express#DST-02",
+      "scenario": "express-rename-decision",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "S3 Express atomic RenameObject crash points, crash-during-recovery, idempotent token replay without rollback, recreated-source protection, and zero payload move on 3x2",
+      "required": true
+    },
+    {
+      "id": "express-dst03-auth-epoch-4x2",
+      "backlog_issue": "s3-express#DST-03",
+      "scenario": "express-auth-epoch",
+      "topology": "4x2",
+      "seed": 2026,
+      "description": "S3 Express session T-1/T/T+1 boundaries, clock rollback resistance, monotonic revocation epoch, offline fail-closed, and bucket incarnation invalidation on 4x2",
+      "required": true
+    },
+    {
+      "id": "express-dst04-zone-fence-4x4",
+      "backlog_issue": "s3-express#DST-04",
+      "scenario": "express-zone-fence",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "S3 Express AZ zone fencing under partial A2/B1 bind, B-first pool index renumbering, unreachable primary, interrupted decommission, stale holder fence, and zero cross-AZ writes on 4x4",
+      "required": true
+    },
+    {
+      "id": "express-dst05-capability-3x2",
+      "backlog_issue": "s3-express#DST-05",
+      "scenario": "express-capability",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "S3 Express fleet capability gates: mixed-version write block, announcement expiry, pre/post min_read_version power loss, and old-node replay/heal blocking on 3x2",
+      "required": true
+    },
+    {
+      "id": "express-dst06-torn-record-4x2",
+      "backlog_issue": "s3-express#DST-06",
+      "scenario": "express-torn-record",
+      "topology": "4x2",
+      "seed": 2026,
+      "description": "S3 Express ALICE-style arbitrary byte-range torn records on commit log/index/manifest plus dropped file and parent-dir fsync recovery on 4x2",
+      "required": true
+    },
+    {
+      "id": "express-dst07-maintenance-4x4",
+      "backlog_issue": "s3-express#DST-07",
+      "scenario": "express-maintenance",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "S3 Express interleaved append/rename/lifecycle/heal/revoke/recreate cancel safety, generation-bound GC, stale RPC fencing, and zero quiesce orphans on 4x4",
+      "required": true
     }
   ]
 }

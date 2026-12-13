@@ -22,6 +22,8 @@ pub mod enterprise_data;
 pub mod ephyra_harness;
 pub mod erasure;
 mod expansion;
+pub mod express_model;
+pub mod express_scenarios;
 pub mod gaps;
 pub mod governance;
 pub mod lock;
