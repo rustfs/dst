@@ -1,0 +1,71 @@
+name: Production bucket resync scan status
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/production-resync-scan-status.yml'
+      - 'scripts/check-resync-scan-status.sh'
+  workflow_dispatch:
+    inputs:
+      rustfs_ref:
+        description: Full RustFS commit SHA containing the resync scan regressions
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      rustfs_ref:
+        description: Full RustFS commit SHA containing the resync scan regressions
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  RUST_MIN_STACK: '4194304'
+  RUSTFS_CANDIDATE_SHA: ${{ inputs.rustfs_ref || (github.event_name == 'pull_request' && '15458847693a1b60c4ff7a88cf93b6c1f3ef008b') }}
+
+jobs:
+  resync-scan-status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Require a full candidate commit SHA
+        shell: bash
+        run: |
+          if [[ ! "$RUSTFS_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "The RustFS candidate must be a full lowercase Git commit SHA" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: rustfs/rustfs
+          ref: ${{ env.RUSTFS_CANDIDATE_SHA }}
+          path: rustfs-under-test
+          persist-credentials: false
+      - name: Verify the RustFS checkout
+        shell: bash
+        run: |
+          checked_out=$(git -C rustfs-under-test rev-parse HEAD)
+          test "$checked_out" = "$RUSTFS_CANDIDATE_SHA"
+          printf '### RustFS candidate\n\n\x60%s\x60\n' "$checked_out" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./rustfs-under-test/.github/actions/setup
+        with:
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'false'
+          cache-save-if: 'false'
+      - name: Verify native resync dispatch and persisted outcomes
+        shell: bash
+        run: |
+          scripts/check-resync-scan-status.sh rustfs-under-test | tee "$RUNNER_TEMP/resync-tests.log"
+          {
+            printf '\n### Native RustFS cases\n\n\x60\x60\x60text\n'
+            grep -E '^test bucket::replication::replication_resyncer::tests::resync_dispatch_[a-z_]+ \.\.\. ok$' "$RUNNER_TEMP/resync-tests.log"
+            printf '\x60\x60\x60\n'
+          } >> "$GITHUB_STEP_SUMMARY"
