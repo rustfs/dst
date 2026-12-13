@@ -136,8 +136,10 @@ Run `cargo test -p rustfs-dst-sim --test delete_log_recovery` for model coverage
 
 The Heal inspection case uses a visible legacy receipt and synced COMMIT bytes with a failed extent sync. It verifies that inspection accepts only receipts covered by the durable extent, defers an older transaction on the same key, and leaves the disk state unchanged.
 
-### Bucket resync scan status
+### MRF checkpoint recovery against a RustFS checkout
 
-Run `cargo test -p rustfs-dst-sim --test bucket_resync_scan` for the [#10283](https://github.com/rustfs/rustfs/issues/10283) model. A second source page goes offline after the first page produces both replica progress and a refused version. The model reboots the status disk and checks that the incomplete-scan reason survives with the partial counts. After the page recovers, the complete scan exposes the refusal, and a successful retry clears the error.
+Run `scripts/check-mrf-checkpoint.sh /path/to/rustfs` against a RustFS checkout containing the native deterministic MRF checkpoint regression. The case admits distinct partial writes whose total heap charge exceeds the serialized journal budget. It checks every durable reply and replaces the consumer, then verifies the exact keys, set scope, and bucket incarnation recovered from the committed checkpoint. The [Production MRF checkpoint recovery workflow](.github/workflows/production-mrf-checkpoint.yml) accepts a candidate RustFS revision. See [rustfs/rustfs#10268](https://github.com/rustfs/rustfs/issues/10268).
 
-The [production workflow](.github/workflows/production-resync-scan-status.yml) runs the native dispatch and persistence regression on a RustFS candidate. Pass the candidate commit SHA as `rustfs_ref` for manual runs or reusable calls.
+### Bucket resync scan status against a RustFS checkout
+
+Run `scripts/check-resync-scan-status.sh /path/to/rustfs` for [rustfs/rustfs#10283](https://github.com/rustfs/rustfs/issues/10283). The native dispatch cases read the production status file and check incomplete scans, object refusals, cancellation during stalled workers, and cancellation during deferred HEAD. The [production workflow](.github/workflows/production-resync-scan-status.yml) accepts a candidate RustFS revision.

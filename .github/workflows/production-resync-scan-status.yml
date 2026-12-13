@@ -21,6 +21,7 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
+  RUST_MIN_STACK: '4194304'
 
 jobs:
   resync-scan-status:
@@ -33,6 +34,9 @@ jobs:
         run: test -n "$RUSTFS_CANDIDATE_REF"
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           repository: rustfs/rustfs
           ref: ${{ inputs.rustfs_ref }}
           path: rustfs-under-test
@@ -40,10 +44,7 @@ jobs:
       - uses: ./rustfs-under-test/.github/actions/setup
         with:
           install-build-packaging-tools: 'false'
-          install-test-tools: 'true'
+          install-test-tools: 'false'
           cache-save-if: 'false'
-      - name: Run the native bucket resync scan regression
-        working-directory: rustfs-under-test
-        run: >-
-          cargo nextest run --locked -p rustfs-ecstore --lib --no-tests fail
-          -E 'test(=bucket::replication::replication_resyncer::tests::resync_dispatch_persists_scan_outcome)'
+      - name: Verify native resync dispatch and persisted outcomes
+        run: scripts/check-resync-scan-status.sh rustfs-under-test
