@@ -31,6 +31,14 @@ use crate::ecstore::{PartChecksum, PutConditions, SimCluster, StoreError};
 use crate::enterprise_data::{
     run_capacity_quota_scenario, run_on_demand_migration_scenario, run_s3_tables_scenario,
 };
+use crate::express_scenarios::{
+    DST01_REQUIRED_PROBES, DST02_REQUIRED_PROBES, DST03_REQUIRED_PROBES, DST04_REQUIRED_PROBES,
+    DST05_REQUIRED_PROBES, DST06_REQUIRED_PROBES, DST07_REQUIRED_PROBES,
+    run_express_append_commit_scenario, run_express_auth_epoch_scenario,
+    run_express_capability_scenario, run_express_maintenance_scenario,
+    run_express_rename_decision_scenario, run_express_torn_record_scenario,
+    run_express_zone_fence_scenario,
+};
 use crate::gaps::{
     run_conditional_etag_scenario, run_delete_legacy_ambiguous_scenario,
     run_ec0_fail_closed_scenario, run_ec1_heal_scenario, run_format_bootstrap_scenario,
@@ -218,6 +226,22 @@ pub enum ScenarioKind {
     RebalanceMpuIncarnation,
     /// Finished delete TxA + unjournaled 1/12 legacy xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on post-resolution recheck (rustfs/rustfs#9669).
     DeleteLegacyAmbiguous,
+
+    // --- S3 Express One Zone (Directory Buckets) Scenarios (7: DST-01..DST-07) ---
+    /// [DST-01] S3 Express streaming append crash-point enumeration, quorum-1 vs quorum, response drop, single winner, and ref-counted GC.
+    ExpressAppendCommit,
+    /// [DST-02] S3 Express atomic RenameObject decision crash points, crash-during-recovery, idempotent replay, recreated-source protection, and zero payload move.
+    ExpressRenameDecision,
+    /// [DST-03] S3 Express session auth virtual clock boundaries (T-1, T, T+1), rollback resistance, monotonic revocation epoch, offline node fail-closed, and bucket incarnation invalidation.
+    ExpressAuthEpoch,
+    /// [DST-04] S3 Express AZ zone fencing: partial A2/B1 bind, B-first pool index renumbering, unreachable primary, interrupted decommission, stale holder fence, and zero cross-AZ writes.
+    ExpressZoneFence,
+    /// [DST-05] S3 Express fleet capability gates: mixed-version write block, announcement expiry, pre/post min_read_version power loss, and old-node replay/heal blocking.
+    ExpressCapability,
+    /// [DST-06] S3 Express ALICE-style arbitrary byte-range torn records on commit log/index/manifest plus dropped file and parent-dir fsync recovery.
+    ExpressTornRecord,
+    /// [DST-07] S3 Express interleaved maintenance & cancel safety across yield boundaries, generation-bound GC, stale RPC fencing, bucket recreate isolation, and zero quiesce orphans.
+    ExpressMaintenance,
 }
 
 impl ScenarioKind {
@@ -259,6 +283,62 @@ impl ScenarioKind {
             "ecstore.buggify_fired",
             AssertionKind::Sometimes,
         ),
+        // S3 Express DST-01..DST-07 mandatory crash-point & invariant reachability probes.
+        (Self::ExpressAppendCommit, "express.dst01.crash_segment_write", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.crash_proof_sync", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.crash_meta_commit", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.crash_response_drop", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.sub_quorum_rejected", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.exact_quorum_committed", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.same_offset_single_winner", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.unreferenced_attempt_gc", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.live_segment_protected", AssertionKind::Reachable),
+        (Self::ExpressAppendCommit, "express.dst01.incremental_crc64nvme_exact", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.crash_dual_lock", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.crash_prepare", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.crash_index_commit", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.crash_cache_invalidate", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.crash_gc_cleanup", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.crash_during_recovery", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.pre_commit_old_view", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.post_commit_new_view_only", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.replay_idempotent_no_rollback", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.recreated_source_protected", AssertionKind::Reachable),
+        (Self::ExpressRenameDecision, "express.dst02.zero_payload_move", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.crash_auth_epoch_publish", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.clock_boundary_t_minus_1_allowed", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.clock_boundary_t_and_t_plus_1_rejected", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.clock_rollback_no_resurrection", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.out_of_order_policy_monotonic_epoch", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.offline_node_fail_closed_and_resync", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.recreate_incarnation_invalidates_old_session", AssertionKind::Reachable),
+        (Self::ExpressAuthEpoch, "express.dst03.inflight_rechecked_at_commit", AssertionKind::Reachable),
+        (Self::ExpressZoneFence, "express.dst04.crash_zone_bind_partial", AssertionKind::Reachable),
+        (Self::ExpressZoneFence, "express.dst04.pool_index_renumbering_b_first_safe", AssertionKind::Reachable),
+        (Self::ExpressZoneFence, "express.dst04.primary_pool_unreachable_no_cross_az", AssertionKind::Reachable),
+        (Self::ExpressZoneFence, "express.dst04.interrupted_decommission_resumes_in_az", AssertionKind::Reachable),
+        (Self::ExpressZoneFence, "express.dst04.last_az_pool_decommission_blocked", AssertionKind::Reachable),
+        (Self::ExpressZoneFence, "express.dst04.stale_holder_delayed_commit_rejected", AssertionKind::Reachable),
+        (Self::ExpressZoneFence, "express.dst04.zero_cross_az_writes", AssertionKind::Reachable),
+        (Self::ExpressCapability, "express.dst05.crash_capability_min_read_persist", AssertionKind::Reachable),
+        (Self::ExpressCapability, "express.dst05.mixed_version_blocks_new_format_write", AssertionKind::Reachable),
+        (Self::ExpressCapability, "express.dst05.capability_announcement_expiry_fenced", AssertionKind::Reachable),
+        (Self::ExpressCapability, "express.dst05.crash_before_min_read_persist_rolls_back", AssertionKind::Reachable),
+        (Self::ExpressCapability, "express.dst05.crash_after_min_read_persist_irreversible", AssertionKind::Reachable),
+        (Self::ExpressCapability, "express.dst05.old_node_rejoin_blocked_from_replay_and_heal", AssertionKind::Reachable),
+        (Self::ExpressCapability, "express.dst05.normal_bucket_control_intact", AssertionKind::Reachable),
+        (Self::ExpressTornRecord, "express.dst06.torn_length_field_rejected", AssertionKind::Reachable),
+        (Self::ExpressTornRecord, "express.dst06.torn_crc_field_rejected", AssertionKind::Reachable),
+        (Self::ExpressTornRecord, "express.dst06.torn_record_tail_rejected", AssertionKind::Reachable),
+        (Self::ExpressTornRecord, "express.dst06.torn_cross_block_boundary_rejected", AssertionKind::Reachable),
+        (Self::ExpressTornRecord, "express.dst06.dropped_file_fsync_recovered_safely", AssertionKind::Reachable),
+        (Self::ExpressTornRecord, "express.dst06.dropped_parent_dir_fsync_recovered_safely", AssertionKind::Reachable),
+        (Self::ExpressTornRecord, "express.dst06.committed_records_digest_preserved", AssertionKind::Reachable),
+        (Self::ExpressMaintenance, "express.dst07.interleaved_ops_cancelled_zero_lock_leaks", AssertionKind::Reachable),
+        (Self::ExpressMaintenance, "express.dst07.generation_bound_gc_protects_live_and_leased", AssertionKind::Reachable),
+        (Self::ExpressMaintenance, "express.dst07.stale_rpc_ignored_after_epoch_advance", AssertionKind::Reachable),
+        (Self::ExpressMaintenance, "express.dst07.bucket_recreate_fences_background_tasks", AssertionKind::Reachable),
+        (Self::ExpressMaintenance, "express.dst07.quiesce_zero_orphans_and_pending_tx", AssertionKind::Reachable),
     ];
 
     pub const CORE: [ScenarioKind; 9] = [
@@ -342,7 +422,17 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 60] = [
+    pub const S3_EXPRESS: [ScenarioKind; 7] = [
+        ScenarioKind::ExpressAppendCommit,
+        ScenarioKind::ExpressRenameDecision,
+        ScenarioKind::ExpressAuthEpoch,
+        ScenarioKind::ExpressZoneFence,
+        ScenarioKind::ExpressCapability,
+        ScenarioKind::ExpressTornRecord,
+        ScenarioKind::ExpressMaintenance,
+    ];
+
+    pub const ALL: [ScenarioKind; 67] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -403,6 +493,13 @@ impl ScenarioKind {
         ScenarioKind::ReplReadProxyDeleteMarker,
         ScenarioKind::RebalanceMpuIncarnation,
         ScenarioKind::DeleteLegacyAmbiguous,
+        ScenarioKind::ExpressAppendCommit,
+        ScenarioKind::ExpressRenameDecision,
+        ScenarioKind::ExpressAuthEpoch,
+        ScenarioKind::ExpressZoneFence,
+        ScenarioKind::ExpressCapability,
+        ScenarioKind::ExpressTornRecord,
+        ScenarioKind::ExpressMaintenance,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -469,6 +566,13 @@ impl ScenarioKind {
             Self::ReplReadProxyDeleteMarker => "repl-read-proxy-delete-marker",
             Self::RebalanceMpuIncarnation => "rebalance-mpu-incarnation",
             Self::DeleteLegacyAmbiguous => "delete-legacy-ambiguous",
+            Self::ExpressAppendCommit => "express-append-commit",
+            Self::ExpressRenameDecision => "express-rename-decision",
+            Self::ExpressAuthEpoch => "express-auth-epoch",
+            Self::ExpressZoneFence => "express-zone-fence",
+            Self::ExpressCapability => "express-capability",
+            Self::ExpressTornRecord => "express-torn-record",
+            Self::ExpressMaintenance => "express-maintenance",
         }
     }
 
@@ -653,6 +757,27 @@ impl ScenarioKind {
             }
             Self::DeleteLegacyAmbiguous => {
                 "[#9669] Finished delete TxA + 1/12 unjournaled xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on recheck"
+            }
+            Self::ExpressAppendCommit => {
+                "[DST-01] S3 Express append crash-point enumeration, quorum-1 vs quorum, response drop, single winner per offset, and ref-counted GC"
+            }
+            Self::ExpressRenameDecision => {
+                "[DST-02] S3 Express atomic RenameObject decision crash points, crash-during-recovery, idempotent replay, recreated-source protection, and zero payload move"
+            }
+            Self::ExpressAuthEpoch => {
+                "[DST-03] S3 Express session virtual clock boundaries (T-1/T/T+1), rollback resistance, monotonic revocation epoch, offline fail-closed, and bucket incarnation isolation"
+            }
+            Self::ExpressZoneFence => {
+                "[DST-04] S3 Express AZ zone fencing: partial A2/B1 bind, B-first pool index renumbering, unreachable primary, interrupted decommission, stale fence, and zero cross-AZ writes"
+            }
+            Self::ExpressCapability => {
+                "[DST-05] S3 Express fleet capability gates: mixed-version write block, announcement expiry, pre/post min_read_version power loss, and old-node replay/heal blocking"
+            }
+            Self::ExpressTornRecord => {
+                "[DST-06] S3 Express ALICE-style arbitrary byte-range torn records on commit log/index/manifest plus dropped file and parent-dir fsync recovery"
+            }
+            Self::ExpressMaintenance => {
+                "[DST-07] S3 Express interleaved maintenance & cancel safety across yield boundaries, generation-bound GC, stale RPC fencing, bucket recreate isolation, and zero quiesce orphans"
             }
         }
     }
@@ -1289,6 +1414,76 @@ async fn run_scenario_async(
             )
             .await;
         }
+        ScenarioKind::ExpressAppendCommit => {
+            ops = run_express_append_commit_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ExpressRenameDecision => {
+            ops = run_express_rename_decision_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ExpressAuthEpoch => {
+            ops = run_express_auth_epoch_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ExpressZoneFence => {
+            ops = run_express_zone_fence_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ExpressCapability => {
+            ops = run_express_capability_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ExpressTornRecord => {
+            ops = run_express_torn_record_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ExpressMaintenance => {
+            ops = run_express_maintenance_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
         ScenarioKind::TurmoilTcpCluster => {}
     }
 
@@ -1307,6 +1502,28 @@ async fn run_scenario_async(
                     detail: "required issue #3412 probe was not hit in this run".to_string(),
                 });
             }
+        }
+    }
+    let express_required: &[&str] = match scenario {
+        ScenarioKind::ExpressAppendCommit => DST01_REQUIRED_PROBES,
+        ScenarioKind::ExpressRenameDecision => DST02_REQUIRED_PROBES,
+        ScenarioKind::ExpressAuthEpoch => DST03_REQUIRED_PROBES,
+        ScenarioKind::ExpressZoneFence => DST04_REQUIRED_PROBES,
+        ScenarioKind::ExpressCapability => DST05_REQUIRED_PROBES,
+        ScenarioKind::ExpressTornRecord => DST06_REQUIRED_PROBES,
+        ScenarioKind::ExpressMaintenance => DST07_REQUIRED_PROBES,
+        _ => &[],
+    };
+    for &required in express_required {
+        if probes
+            .get(required)
+            .is_none_or(|probe| probe.pass_count == 0 || probe.fail_count > 0)
+        {
+            violations.push(InvariantViolation {
+                invariant: "express_required_probe_missing".to_string(),
+                key: required.to_string(),
+                detail: format!("required S3 Express probe '{required}' was not hit cleanly"),
+            });
         }
     }
     for probe in probes.values().filter(|probe| probe.is_violated()) {
