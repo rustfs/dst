@@ -142,4 +142,4 @@ Run `scripts/check-mrf-checkpoint.sh /path/to/rustfs` against a RustFS checkout 
 
 ### Bucket resync scan status against a RustFS checkout
 
-Run `scripts/check-resync-scan-status.sh /path/to/rustfs` for [rustfs/rustfs#10283](https://github.com/rustfs/rustfs/issues/10283). The native dispatch cases read the production status file and check incomplete scans, object refusals, cancellation during stalled workers, and cancellation during deferred HEAD. The [production workflow](.github/workflows/production-resync-scan-status.yml) accepts a candidate RustFS revision.
+Run `scripts/check-resync-scan-status.sh /path/to/rustfs` for [rustfs/rustfs#10283](https://github.com/rustfs/rustfs/issues/10283). The native dispatch cases read the production status file and check incomplete scans, object refusals, cancellation during stalled workers, and cancellation during deferred HEAD. The [production workflow](.github/workflows/production-resync-scan-status.yml) checks the pinned RustFS fix on relevant pull requests. Manual and reusable runs require a full RustFS commit SHA. The job summary records the checked-out SHA and the three native test results.
