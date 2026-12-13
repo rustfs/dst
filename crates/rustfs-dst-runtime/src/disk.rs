@@ -365,11 +365,12 @@ pub enum CrashSemantics {
     /// prefixes, zero-filled delayed-allocation extents, or zero-length
     /// metadata-only inodes. A completed background writeback can also survive intact.
     DirtySubsetAndSectorTear,
-    /// Extended ALICE crash-consistency model that includes arbitrary byte-range
-    /// tears (non-block/non-sector truncations, zeroed holes, corrupted mid-record
-    /// byte ranges, and partial prior-durable mixes) on un-`fsync`ed dirty files
-    /// in addition to 4 KiB dirty-block and 512 B sector tears.
-    ArbitraryByteRangeTear,
+    /// Extended ALICE out-of-order crash-consistency model combining out-of-order
+    /// 4 KiB dirty blocks, 512 B sector tears, out-of-order leaf directory entry
+    /// writeback, and arbitrary byte-range tears (non-block/non-sector truncations,
+    /// zeroed holes, corrupted mid-record ranges, and prior-durable mixes) on
+    /// un-`fsync`ed dirty files.
+    AliceOutOfOrder,
 }
 
 /// Strategy applied by [`SimDiskIo::tear_byte_range`] and
@@ -739,7 +740,9 @@ impl SimDiskInner {
                 continue;
             }
             let post_crash = if inode.dirty_data {
-                if allow_arbitrary_range_tear && !inode.volatile_data.is_empty() && rng.gen_bool(0.6)
+                if allow_arbitrary_range_tear
+                    && !inode.volatile_data.is_empty()
+                    && rng.gen_bool(0.6)
                 {
                     reconstruct_arbitrary_byte_range_tear(
                         inode.durable_data.as_ref(),
@@ -1415,9 +1418,7 @@ impl SimDiskIo {
         match inner.faults.crash_semantics {
             CrashSemantics::CleanUnfsyncedDrop => inner.crash_and_reboot_clean(),
             CrashSemantics::DirtySubsetAndSectorTear => inner.crash_and_reboot_alice(&self.rng),
-            CrashSemantics::ArbitraryByteRangeTear => {
-                inner.crash_and_reboot_arbitrary_tear(&self.rng)
-            }
+            CrashSemantics::AliceOutOfOrder => inner.crash_and_reboot_arbitrary_tear(&self.rng),
         }
     }
 
@@ -1459,7 +1460,8 @@ impl SimDiskIo {
         }) else {
             return false;
         };
-        let Some(torn) = apply_byte_range_tear(&volatile, durable.as_ref(), start, end, mode, &self.rng)
+        let Some(torn) =
+            apply_byte_range_tear(&volatile, durable.as_ref(), start, end, mode, &self.rng)
         else {
             return false;
         };
@@ -2865,7 +2867,10 @@ mod tests {
             0,
             ByteRangeTearMode::TruncateAtStart,
         ));
-        assert_eq!(disk.read_file("express/log/wal.bin").await.unwrap().len(), 100);
+        assert_eq!(
+            disk.read_file("express/log/wal.bin").await.unwrap().len(),
+            100
+        );
 
         // 5. Independent drop_next_file_fsync loses dirty file bytes on reboot.
         disk.write_file("express/log/wal.bin", v1.clone())

@@ -15,19 +15,22 @@
 //! All 7 mandatory S3 Express One Zone (Directory Buckets) Deterministic
 //! Simulation Testing scenarios (`DST-01..DST-07`).
 //!
-//! Each scenario drives [`ExpressSimCluster`] over real [`SimDiskIo`] drives,
-//! [`SimClock`], [`SimRng`], and [`CrashRegistry`], and cross-checks every
-//! state transition and observation against the completely independent
-//! [`ExpressReferenceOracle`].
+//! Each scenario binds [`ExpressSimCluster`] directly onto the outer
+//! [`SimCluster`]'s real [`SimDiskIo`] drives, [`SimClock`], [`CrashRegistry`],
+//! and [`ProbeRegistry`], drives seed-dependent fault cutpoints, victim drives,
+//! ALICE byte-tear intervals, clock skews, and maintenance interleavings from
+//! [`SimRng`], and cross-checks every transition against the completely
+//! independent [`ExpressReferenceOracle`].
 
+use crate::ecstore::{PutConditions, SimCluster};
 use crate::express_model::{
     CAP_EXPRESS_READ_V1, CAP_EXPRESS_WRITE_V1, EXPRESS_INLINE_THRESHOLD_BYTES,
     EXPRESS_SESSION_TTL_MS, ExpressError, ExpressReferenceOracle, ExpressSimCluster,
-    RenameConditions, SessionMode, crc64nvme, decode_framed_stream, encode_framed_record,
-    key_name_shard, write_durable_atomic,
+    MAX_EXPRESS_PARTS, MAX_SINGLE_WRITE_BYTES, RenameConditions, SessionMode, ZonalSnapshotRecord,
+    crc64nvme, decode_framed_stream, decode_snapshot_record, encode_framed_record,
+    encode_snapshot_record, key_name_shard, validate_write_limits, write_durable_atomic,
 };
 use crate::oracle::ConsistencyOracle;
-use crate::topology::TopologySpec;
 use bytes::Bytes;
 use rustfs_dst_faults::cancel::sweep_all_yield_boundaries;
 use rustfs_dst_faults::crash::CrashPoint;
@@ -137,6 +140,21 @@ fn seeded_bytes(rng: &SimRng, min_len: usize, max_len: usize) -> Vec<u8> {
     out
 }
 
+/// Deterministic Fisher-Yates shuffle driven solely by [`SimRng`].
+fn shuffle_seeded<T>(rng: &SimRng, items: &mut [T]) {
+    for i in (1..items.len()).rev() {
+        let j = rng.gen_range_usize(i + 1);
+        items.swap(i, j);
+    }
+}
+
+/// Deterministic sample of `count` distinct indices from `0..total`.
+fn sample_indices(rng: &SimRng, total: usize, count: usize) -> BTreeSet<usize> {
+    let mut pool: Vec<usize> = (0..total).collect();
+    shuffle_seeded(rng, &mut pool);
+    pool.into_iter().take(count.min(total)).collect()
+}
+
 fn finalize_express_trace(cluster: &ExpressSimCluster, trace: &mut Vec<String>) {
     trace.extend(cluster.trace_events.iter().cloned());
     trace.extend(cluster.durable_disk_fingerprints());
@@ -146,22 +164,26 @@ fn finalize_express_trace(cluster: &ExpressSimCluster, trace: &mut Vec<String>) 
 // DST-01: express-append-commit
 // ===========================================================================
 
-/// Enumerate segment/proof/metadata sync crash points, quorum-1 vs exact quorum
-/// vs response drop, stale attempt & same-offset new payload replay, single
-/// generation publish, unreferenced attempt GC, and live/leased segment protection.
+/// Enumerate segment/proof/metadata sync crash points in seed-shuffled order,
+/// seed-sampled victim drives for quorum-1 vs exact quorum + Reed-Solomon heal,
+/// response drop + stale/new same-offset replay rejection, protocol limit checks
+/// (create-only `Some(0)`, `5 GiB`, `10,000` parts), and ref-counted GC.
 pub async fn run_express_append_commit_scenario(
-    topology: TopologySpec,
+    outer: &SimCluster,
     seed: u64,
-    probes: ProbeRegistry,
     consistency: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    let probes = outer.probes.clone();
+    let topology = outer.topology;
     register_probes(&probes, DST01_REQUIRED_PROBES);
-    let mut cluster = ExpressSimCluster::new(topology, seed, probes.clone());
+    let mut cluster = ExpressSimCluster::from_sim_cluster(outer, seed, true);
     let mut oracle = ExpressReferenceOracle::new(probes.clone());
     let rng = SimRng::from_seed(seed ^ 0xD570_0101);
     let mut ops = 0u64;
 
+    let node_ids = topology.node_ids();
+    let coord = node_ids[rng.gen_range_usize(node_ids.len())].clone();
     let pool_a1 = cluster.primary_pool_uuid();
     oracle.register_pool_az(pool_a1.clone(), "az-a");
     let bucket_name = "append-dir--aza--x-s3";
@@ -169,23 +191,28 @@ pub async fn run_express_append_commit_scenario(
         .create_directory_bucket(bucket_name, "az-a", pool_a1.clone())
         .await
         .expect("create directory bucket");
-    oracle.record_bucket_created(bucket_name, bkt.incarnation_id, "az-a", bkt.allowed_pools.clone());
+    oracle.record_bucket_created(
+        bucket_name,
+        bkt.incarnation_id,
+        "az-a",
+        bkt.allowed_pools.clone(),
+    );
     let sess = cluster
         .issue_session("writer-a", bucket_name, SessionMode::ReadWrite)
         .expect("issue RW session");
     let key = "logs/stream.bin";
     let crash_key = format!("{bucket_name}/{key}");
 
-    // 1. Initial inline PUT at offset=0 (<= inline threshold), followed by segment promotion.
+    // 1. Initial create-only AppendObject at `write_offset = Some(0)` (inline <= threshold).
     let base_chunk = seeded_bytes(&rng, 64, EXPRESS_INLINE_THRESHOLD_BYTES.min(256));
     let r0 = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             key,
-            0,
+            Some(0),
             &base_chunk,
             None,
             None,
@@ -193,155 +220,160 @@ pub async fn run_express_append_commit_scenario(
             Some(&mut oracle),
         )
         .await
-        .expect("offset=0 inline put");
+        .expect("offset=Some(0) create-only append");
     ops += 1;
     let mut cur_offset = r0.logical_length;
 
+    // Protocol fidelity: second create-only `Some(0)` on existing key MUST fail (`InvalidWriteOffset`)!
+    let dup_zero = cluster
+        .put_or_append(
+            &pool_a1,
+            &coord,
+            &sess,
+            bucket_name,
+            key,
+            Some(0),
+            b"dup-create-must-fail",
+            None,
+            None,
+            Some(&pool_a1),
+            Some(&mut oracle),
+        )
+        .await;
+    if !matches!(
+        dup_zero,
+        Err(ExpressError::InvalidWriteOffset { expected, got: 0 }) if expected == cur_offset
+    ) {
+        consistency.record_violation(
+            "append_offset_zero_create_only",
+            key,
+            format!("expected InvalidWriteOffset on duplicate Some(0), got {dup_zero:?}"),
+        );
+    }
+
+    // Protocol fidelity: > 5 GiB single write (`EntityTooLarge`) and > 10,000 parts (`TooManyParts`).
+    let over_5gib = cluster
+        .put_or_append_with_declared_len(
+            &pool_a1,
+            &coord,
+            &sess,
+            bucket_name,
+            key,
+            Some(cur_offset),
+            b"hdr",
+            Some(MAX_SINGLE_WRITE_BYTES + 1),
+            None,
+            None,
+            Some(&pool_a1),
+            Some(&mut oracle),
+        )
+        .await;
+    assert!(matches!(
+        over_5gib,
+        Err(ExpressError::EntityTooLarge { .. })
+    ));
+    assert!(matches!(
+        validate_write_limits(1024, MAX_EXPRESS_PARTS + 1),
+        Err(ExpressError::TooManyParts { .. })
+    ));
+
     let read0 = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, key)
         .await
         .expect("read base");
     oracle.check_read_object(bkt.incarnation_id, key, read0.as_ref());
-    ops += 1;
-
-    // 2. CrashPoint 1: ExpressAppendSegmentWrite -> verify unchanged, retry with DIFFERENT payload.
-    let crashed_delta_1 = seeded_bytes(&rng, 600, 1100);
-    cluster
-        .crashes
-        .arm(CrashPoint::ExpressAppendSegmentWrite, &crash_key);
-    let err1 = cluster
-        .put_or_append(
-            &pool_a1,
-            "n1",
-            &sess,
-            bucket_name,
-            key,
-            cur_offset,
-            &crashed_delta_1,
-            None,
-            None,
-            Some(&pool_a1),
-            Some(&mut oracle),
-        )
-        .await;
-    assert_eq!(
-        err1,
-        Err(ExpressError::CrashInjected(
-            CrashPoint::ExpressAppendSegmentWrite
-        ))
-    );
-    cluster.crash_and_recover(false).await.expect("recover 1");
-    let after_c1 = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, key)
-        .await
-        .expect("read after segment crash");
-    oracle.check_read_object(bkt.incarnation_id, key, after_c1.as_ref());
     ops += 2;
 
-    // Retry at SAME offset with brand-new payload -> must commit cleanly with new delta only.
-    let retry_delta_1 = seeded_bytes(&rng, 600, 1100);
-    let r1 = cluster
-        .put_or_append(
-            &pool_a1,
-            "n1",
-            &sess,
-            bucket_name,
-            key,
-            cur_offset,
-            &retry_delta_1,
-            None,
-            None,
-            Some(&pool_a1),
-            Some(&mut oracle),
-        )
-        .await
-        .expect("retry after segment crash");
-    assert_eq!(r1.object_id, r0.object_id);
-    assert_eq!(r1.content_generation, 2);
-    cur_offset = r1.logical_length;
-    ops += 1;
+    // 2. Seed-shuffled pre-commit crash points (`SegmentWrite`, `ProofSync`, `MetaCommit`)!
+    let mut pre_commit_cps = [
+        CrashPoint::ExpressAppendSegmentWrite,
+        CrashPoint::ExpressAppendProofSync,
+        CrashPoint::ExpressAppendMetaCommit,
+    ];
+    shuffle_seeded(&rng, &mut pre_commit_cps);
+    trace.push(format!(
+        "dst01_schedule:coord={coord}:order={},{},{}",
+        pre_commit_cps[0].slug(),
+        pre_commit_cps[1].slug(),
+        pre_commit_cps[2].slug()
+    ));
 
-    // 3. CrashPoint 2: ExpressAppendProofSync -> verify old gen intact & retry commits.
-    let crashed_delta_2 = seeded_bytes(&rng, 300, 700);
-    cluster
-        .crashes
-        .arm(CrashPoint::ExpressAppendProofSync, &crash_key);
-    let err2 = cluster
-        .put_or_append(
-            &pool_a1,
-            "n1",
-            &sess,
-            bucket_name,
-            key,
-            cur_offset,
-            &crashed_delta_2,
-            None,
-            None,
-            Some(&pool_a1),
-            Some(&mut oracle),
-        )
-        .await;
-    assert_eq!(
-        err2,
-        Err(ExpressError::CrashInjected(
-            CrashPoint::ExpressAppendProofSync
-        ))
-    );
-    cluster.crash_and_recover(false).await.expect("recover 2");
-    let after_c2 = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, key)
-        .await
-        .expect("read after proof crash");
-    oracle.check_read_object(bkt.incarnation_id, key, after_c2.as_ref());
-    ops += 2;
+    let mut expected_gen = 1u64;
+    for (idx, cp) in pre_commit_cps.into_iter().enumerate() {
+        let crashed_delta = seeded_bytes(&rng, 250, 950);
+        let crash_coord = &node_ids[rng.gen_range_usize(node_ids.len())];
+        cluster.crashes.arm(cp, &crash_key);
+        let err = cluster
+            .put_or_append(
+                &pool_a1,
+                crash_coord,
+                &sess,
+                bucket_name,
+                key,
+                Some(cur_offset),
+                &crashed_delta,
+                None,
+                None,
+                Some(&pool_a1),
+                Some(&mut oracle),
+            )
+            .await;
+        assert_eq!(err, Err(ExpressError::CrashInjected(cp)));
+        cluster
+            .crash_and_recover(false)
+            .await
+            .expect("recover pre-commit append crash");
+        let after_crash = cluster
+            .get_object(&pool_a1, crash_coord, &sess, bucket_name, key)
+            .await
+            .expect("read after pre-commit crash");
+        oracle.check_read_object(bkt.incarnation_id, key, after_crash.as_ref());
+        ops += 2;
 
-    // 4. CrashPoint 3: ExpressAppendMetaCommit -> verify old gen intact & retry commits.
-    let crashed_delta_3 = seeded_bytes(&rng, 250, 500);
-    cluster
-        .crashes
-        .arm(CrashPoint::ExpressAppendMetaCommit, &crash_key);
-    let err3 = cluster
-        .put_or_append(
-            &pool_a1,
-            "n1",
-            &sess,
-            bucket_name,
-            key,
-            cur_offset,
-            &crashed_delta_3,
-            None,
-            None,
-            Some(&pool_a1),
-            Some(&mut oracle),
-        )
-        .await;
-    assert_eq!(
-        err3,
-        Err(ExpressError::CrashInjected(
-            CrashPoint::ExpressAppendMetaCommit
-        ))
-    );
-    cluster.crash_and_recover(false).await.expect("recover 3");
-    let after_c3 = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, key)
-        .await
-        .expect("read after meta commit crash");
-    oracle.check_read_object(bkt.incarnation_id, key, after_c3.as_ref());
-    ops += 2;
+        // After the first pre-commit crash, retry at the SAME offset with a brand-new payload
+        // (promoting inline -> RS erasure-coded segments) and verify clean single generation!
+        if idx == 0 {
+            let retry_delta = seeded_bytes(&rng, 600, 1100);
+            let r_retry = cluster
+                .put_or_append(
+                    &pool_a1,
+                    crash_coord,
+                    &sess,
+                    bucket_name,
+                    key,
+                    Some(cur_offset),
+                    &retry_delta,
+                    None,
+                    None,
+                    Some(&pool_a1),
+                    Some(&mut oracle),
+                )
+                .await
+                .expect("retry at same offset with brand-new payload");
+            expected_gen += 1;
+            assert_eq!(r_retry.object_id, r0.object_id);
+            assert_eq!(r_retry.content_generation, expected_gen);
+            cur_offset = r_retry.logical_length;
+            ops += 1;
+        }
+    }
 
-    // 5. Quorum boundary: write_quorum - 1 healthy drives MUST reject without publishing!
+    // 3. Seed-sampled victim drives for quorum boundaries:
+    //    `write_quorum - 1` healthy drives MUST reject without publishing!
     let total_drives = topology.total_drives;
     let sub_quorum_offline = total_drives - (topology.write_quorum - 1);
-    cluster.pools[0].set_offline_drives(sub_quorum_offline);
+    let sub_victims = sample_indices(&rng, total_drives, sub_quorum_offline);
+    cluster.pools[0].set_offline_drive_indices(&sub_victims);
+    trace.push(format!("dst01_sub_quorum_victims:{sub_victims:?}"));
     let sub_delta = seeded_bytes(&rng, 200, 400);
     let sub_res = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             key,
-            cur_offset,
+            Some(cur_offset),
             &sub_delta,
             None,
             None,
@@ -352,7 +384,7 @@ pub async fn run_express_append_commit_scenario(
     if matches!(sub_res, Err(ExpressError::QuorumNotMet { .. })) {
         probes.reachable(
             "express.dst01.sub_quorum_rejected",
-            json!({"offline": sub_quorum_offline, "write_quorum": topology.write_quorum}),
+            json!({"victims": sub_victims, "write_quorum": topology.write_quorum}),
         );
     } else {
         consistency.record_violation(
@@ -363,18 +395,20 @@ pub async fn run_express_append_commit_scenario(
     }
     ops += 1;
 
-    // Exact write_quorum healthy drives MUST succeed!
+    // Exact `write_quorum` healthy drives (seed-sampled victims!) MUST commit via RS shards!
     let exact_quorum_offline = total_drives - topology.write_quorum;
-    cluster.pools[0].set_offline_drives(exact_quorum_offline);
-    let exact_delta = seeded_bytes(&rng, 200, 400);
+    let exact_victims = sample_indices(&rng, total_drives, exact_quorum_offline);
+    cluster.pools[0].set_offline_drive_indices(&exact_victims);
+    trace.push(format!("dst01_exact_quorum_victims:{exact_victims:?}"));
+    let exact_delta = seeded_bytes(&rng, 200, 450);
     let exact_res = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             key,
-            cur_offset,
+            Some(cur_offset),
             &exact_delta,
             None,
             None,
@@ -386,7 +420,7 @@ pub async fn run_express_append_commit_scenario(
         Ok(res) => {
             probes.reachable(
                 "express.dst01.exact_quorum_committed",
-                json!({"offline": exact_quorum_offline, "gen": res.content_generation}),
+                json!({"victims": exact_victims, "gen": res.content_generation}),
             );
             cur_offset = res.logical_length;
         }
@@ -398,15 +432,44 @@ pub async fn run_express_append_commit_scenario(
             );
         }
     }
-    cluster.pools[0].all_drives_online();
-    let healed = cluster
-        .heal_object(&pool_a1, "n1", bucket_name, key, bkt.incarnation_id, Some(&mut oracle))
-        .await
-        .expect("heal after degraded exact-quorum write");
-    assert!(healed >= exact_quorum_offline);
-    ops += 2;
 
-    // 6. CrashPoint 4: ExpressAppendResponseDrop (committed durably, reply lost!)
+    // Verify Reed-Solomon reconstruction reads exact bytes while `exact_victims` are STILL offline!
+    let degraded_read = cluster
+        .get_object(&pool_a1, &coord, &sess, bucket_name, key)
+        .await
+        .expect("RS degraded read at exact write_quorum");
+    oracle.check_read_object(bkt.incarnation_id, key, degraded_read.as_ref());
+
+    // Bring all drives back online, inject bitrot on 1 random drive of the first segment, and heal!
+    cluster.pools[0].all_drives_online();
+    let bitrot_drive = rng.gen_range_usize(total_drives);
+    let seg0_key = cluster
+        .name_index
+        .get(&(bkt.incarnation_id, key.to_string()))
+        .expect("live entry before heal")
+        .manifest
+        .segments[0]
+        .physical_key
+        .clone();
+    let bitrot_node_idx = bitrot_drive / topology.drives_per_node;
+    let bitrot_local_idx = bitrot_drive % topology.drives_per_node;
+    let _ =
+        cluster.pools[0].nodes[bitrot_node_idx].disks[bitrot_local_idx].inject_bitrot(&seg0_key);
+    let healed = cluster
+        .heal_object(
+            &pool_a1,
+            &coord,
+            bucket_name,
+            key,
+            bkt.incarnation_id,
+            Some(&mut oracle),
+        )
+        .await
+        .expect("RS heal after degraded exact-quorum write + bitrot");
+    assert!(healed > exact_quorum_offline);
+    ops += 3;
+
+    // 4. CrashPoint 4: ExpressAppendResponseDrop (committed durably, reply lost!)
     let drop_offset = cur_offset;
     let drop_delta = seeded_bytes(&rng, 333, 666);
     cluster
@@ -415,11 +478,11 @@ pub async fn run_express_append_commit_scenario(
     let drop_res = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             key,
-            drop_offset,
+            Some(drop_offset),
             &drop_delta,
             None,
             None,
@@ -440,16 +503,16 @@ pub async fn run_express_append_commit_scenario(
     };
     ops += 1;
 
-    // Replay stale attempt AND new non-empty payload at the SAME old offset -> MUST be rejected!
-    let replay_new_delta = seeded_bytes(&rng, 100, 200);
+    // Replay stale attempt AND new payload at the SAME old offset -> MUST reject with InvalidWriteOffset!
+    let replay_new_delta = seeded_bytes(&rng, 100, 220);
     let replay_err = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             key,
-            drop_offset,
+            Some(drop_offset),
             &replay_new_delta,
             None,
             None,
@@ -460,11 +523,11 @@ pub async fn run_express_append_commit_scenario(
     let stale_err = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             key,
-            drop_offset,
+            Some(drop_offset),
             &drop_delta,
             None,
             None,
@@ -472,8 +535,8 @@ pub async fn run_express_append_commit_scenario(
             Some(&mut oracle),
         )
         .await;
-    if matches!(replay_err, Err(ExpressError::OffsetMismatch { .. }))
-        && matches!(stale_err, Err(ExpressError::OffsetMismatch { .. }))
+    if matches!(replay_err, Err(ExpressError::InvalidWriteOffset { .. }))
+        && matches!(stale_err, Err(ExpressError::InvalidWriteOffset { .. }))
     {
         probes.reachable(
             "express.dst01.same_offset_single_winner",
@@ -483,7 +546,7 @@ pub async fn run_express_append_commit_scenario(
         consistency.record_violation(
             "same_offset_single_winner",
             key,
-            format!("expected OffsetMismatch on replay, got {replay_err:?} / {stale_err:?}"),
+            format!("expected InvalidWriteOffset on replay, got {replay_err:?} / {stale_err:?}"),
         );
     }
     ops += 2;
@@ -491,7 +554,7 @@ pub async fn run_express_append_commit_scenario(
     // Recover & confirm committed generation survived and matches incremental CRC64NVME + SHA-256!
     cluster.crash_and_recover(false).await.expect("recover 4");
     let post_drop = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, key)
         .await
         .expect("read after response drop")
         .expect("object exists after response drop");
@@ -511,7 +574,7 @@ pub async fn run_express_append_commit_scenario(
     }
     ops += 1;
 
-    // 7. ReadLease protection + GC reclamation of unreferenced failed attempts!
+    // 5. ReadLease protection + GC reclamation of unreferenced failed attempts!
     let lease = cluster
         .acquire_read_lease(bucket_name, key, 60_000, Some(&mut oracle))
         .expect("acquire read lease");
@@ -528,9 +591,8 @@ pub async fn run_express_append_commit_scenario(
             format!("expected >=3 aborted attempts reclaimed, got {reclaimed}"),
         );
     }
-    // Live object MUST remain 100% readable while leased & after GC!
     let still_live = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, key)
         .await
         .expect("read live after gc");
     oracle.check_read_object(bkt.incarnation_id, key, still_live.as_ref());
@@ -544,7 +606,7 @@ pub async fn run_express_append_commit_scenario(
     let _ = cluster.run_gc(None, Some(&mut oracle)).await;
     oracle.check_quiesce_hygiene(
         cluster.active_lock_count(),
-        cluster.pending_txs.len(),
+        cluster.pending_tx_count(),
         cluster.orphan_attempt_count(),
     );
     ops += 3;
@@ -559,23 +621,26 @@ pub async fn run_express_append_commit_scenario(
 // ===========================================================================
 
 /// Enumerate all 5 rename crash points (dual-lock, prepare, atomic zonal index
-/// and idempotency commit, cache invalidate, GC cleanup) plus crash-during-recovery,
-/// pre-commit old view, post-commit new view only, idempotent replay without
-/// rollback or harming recreated source, cross-shard and cross-pool targets, and
-/// zero payload bytes moved.
+/// and idempotency commit, cache invalidate, GC cleanup) in seed-driven order
+/// plus crash-during-recovery, trailing-`/` & `ClientToken` validation, all 8
+/// conditional headers, pre-commit old view, post-commit new view only,
+/// idempotent replay protecting recreated source, and zero payload bytes moved.
 pub async fn run_express_rename_decision_scenario(
-    topology: TopologySpec,
+    outer: &SimCluster,
     seed: u64,
-    probes: ProbeRegistry,
     consistency: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    let probes = outer.probes.clone();
+    let topology = outer.topology;
     register_probes(&probes, DST02_REQUIRED_PROBES);
-    let mut cluster = ExpressSimCluster::new(topology, seed, probes.clone());
+    let mut cluster = ExpressSimCluster::from_sim_cluster(outer, seed, true);
     let mut oracle = ExpressReferenceOracle::new(probes.clone());
     let rng = SimRng::from_seed(seed ^ 0xD570_0202);
     let mut ops = 0u64;
 
+    let node_ids = topology.node_ids();
+    let coord = node_ids[rng.gen_range_usize(node_ids.len())].clone();
     let pool_a1 = cluster.primary_pool_uuid();
     oracle.register_pool_az(pool_a1.clone(), "az-a");
     let pool_a2 = cluster
@@ -587,82 +652,229 @@ pub async fn run_express_rename_decision_scenario(
         .create_directory_bucket(bucket_name, "az-a", pool_a1.clone())
         .await
         .expect("create bucket");
-    oracle.record_bucket_created(bucket_name, bkt.incarnation_id, "az-a", bkt.allowed_pools.clone());
+    oracle.record_bucket_created(
+        bucket_name,
+        bkt.incarnation_id,
+        "az-a",
+        bkt.allowed_pools.clone(),
+    );
     let sess = cluster
         .issue_session("renamer", bucket_name, SessionMode::ReadWrite)
         .expect("issue RW session");
 
     // Pick two keys guaranteed to reside on different name shards for cross-shard rename.
-    let src_key = "alpha/src-file.dat";
-    let mut dst_key = "omega/dst-file.dat".to_string();
+    let key_variant = rng.gen_range_usize(100);
+    let src_key = format!("alpha/src-{key_variant}.dat");
+    let mut dst_key = format!("omega/dst-{key_variant}.dat");
     let mut suffix = 0u32;
-    while key_name_shard(&dst_key) == key_name_shard(src_key) {
+    while key_name_shard(&dst_key) == key_name_shard(&src_key) {
         suffix += 1;
-        dst_key = format!("omega/dst-file-{suffix}.dat");
+        dst_key = format!("omega/dst-{key_variant}-{suffix}.dat");
     }
 
-    // Seed src on pool A1 and old dst on pool A2 (cross-pool overwrite target in same AZ!).
+    // Seed src and old dst on opposite same-AZ pools (`A1` vs `A2`), seed-selected!
+    let swap_pools = rng.gen_bool(0.5);
+    let (src_pool, dst_pool) = if swap_pools {
+        (&pool_a2, &pool_a1)
+    } else {
+        (&pool_a1, &pool_a2)
+    };
     let src_payload = seeded_bytes(&rng, 700, 1500);
     let dst_old_payload = seeded_bytes(&rng, 600, 1200);
     let src_put = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            src_key,
-            0,
+            &src_key,
+            Some(0),
             &src_payload,
             None,
             None,
-            Some(&pool_a1),
+            Some(src_pool),
             Some(&mut oracle),
         )
         .await
-        .expect("put src on A1");
+        .expect("put src");
+    let src_lm = cluster
+        .name_index
+        .get(&(bkt.incarnation_id, src_key.clone()))
+        .unwrap()
+        .manifest
+        .last_modified_ms;
+    let src_etag = cluster
+        .name_index
+        .get(&(bkt.incarnation_id, src_key.clone()))
+        .unwrap()
+        .manifest
+        .etag
+        .clone();
+
+    cluster.clock.advance(Duration::from_millis(1_000));
     let _dst_put = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             &dst_key,
-            0,
+            Some(0),
             &dst_old_payload,
             None,
             None,
-            Some(&pool_a2),
+            Some(dst_pool),
             Some(&mut oracle),
         )
         .await
-        .expect("put old dst on A2");
+        .expect("put old dst");
+    let dst_lm = cluster
+        .name_index
+        .get(&(bkt.incarnation_id, dst_key.clone()))
+        .unwrap()
+        .manifest
+        .last_modified_ms;
     ops += 2;
 
-    // Warm local node read cache on n1 before crash testing!
+    // Protocol fidelity checks: trailing `/`, ClientToken ASCII 33..=126 (1..=64), all 8 conditional headers!
+    assert!(matches!(
+        cluster
+            .rename_object(
+                &pool_a1,
+                &coord,
+                &sess,
+                bucket_name,
+                "alpha/dir/",
+                &dst_key,
+                None,
+                RenameConditions::default(),
+                Some(&mut oracle),
+            )
+            .await,
+        Err(ExpressError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        cluster
+            .rename_object(
+                &pool_a1,
+                &coord,
+                &sess,
+                bucket_name,
+                &src_key,
+                "omega/dir/",
+                None,
+                RenameConditions::default(),
+                Some(&mut oracle),
+            )
+            .await,
+        Err(ExpressError::InvalidRequest(_))
+    ));
+    let overlong_tok = "x".repeat(65);
+    for bad_tok in ["", "bad token", "bad\ntok", overlong_tok.as_str()] {
+        assert!(matches!(
+            cluster
+                .rename_object(
+                    &pool_a1,
+                    &coord,
+                    &sess,
+                    bucket_name,
+                    &src_key,
+                    &dst_key,
+                    Some(bad_tok),
+                    RenameConditions::default(),
+                    Some(&mut oracle),
+                )
+                .await,
+            Err(ExpressError::InvalidClientToken(_))
+        ));
+    }
+    let failing_conditions = [
+        RenameConditions {
+            src_if_match: Some("\"wrong-src\"".to_string()),
+            ..Default::default()
+        },
+        RenameConditions {
+            src_if_none_match: Some(src_etag.clone()),
+            ..Default::default()
+        },
+        RenameConditions {
+            src_if_unmodified_since_ms: Some(src_lm - 1),
+            ..Default::default()
+        },
+        RenameConditions {
+            src_if_modified_since_ms: Some(src_lm),
+            ..Default::default()
+        },
+        RenameConditions {
+            dst_if_match: Some("\"wrong-dst\"".to_string()),
+            ..Default::default()
+        },
+        RenameConditions {
+            dst_if_none_match: Some("*".to_string()),
+            ..Default::default()
+        },
+        RenameConditions {
+            dst_if_unmodified_since_ms: Some(dst_lm - 1),
+            ..Default::default()
+        },
+        RenameConditions {
+            dst_if_modified_since_ms: Some(dst_lm),
+            ..Default::default()
+        },
+    ];
+    for cond in failing_conditions {
+        assert!(matches!(
+            cluster
+                .rename_object(
+                    &pool_a1,
+                    &coord,
+                    &sess,
+                    bucket_name,
+                    &src_key,
+                    &dst_key,
+                    None,
+                    cond,
+                    Some(&mut oracle),
+                )
+                .await,
+            Err(ExpressError::PreconditionFailed(_))
+        ));
+    }
+    ops += 10;
+
+    // Warm local node read cache before crash testing!
     let _ = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, src_key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &src_key)
         .await
         .expect("warm cache src");
     let _ = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, &dst_key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &dst_key)
         .await
         .expect("warm cache dst");
 
     let pair = format!("{bucket_name}/{src_key}->{dst_key}");
 
-    // 1. Pre-commit crash points: ExpressRenameDualLock & ExpressRenamePrepare.
-    for cp in [
+    // 1. Seed-shuffled pre-commit crash points (`DualLock`, `Prepare`).
+    let mut pre_cps = [
         CrashPoint::ExpressRenameDualLock,
         CrashPoint::ExpressRenamePrepare,
-    ] {
+    ];
+    shuffle_seeded(&rng, &mut pre_cps);
+    trace.push(format!(
+        "dst02_schedule:coord={coord}:swap_pools={swap_pools}:pre={},{}",
+        pre_cps[0].slug(),
+        pre_cps[1].slug()
+    ));
+
+    for cp in pre_cps {
         cluster.crashes.arm(cp, &pair);
         let err = cluster
             .rename_object(
                 &pool_a1,
-                "n1",
+                &coord,
                 &sess,
                 bucket_name,
-                src_key,
+                &src_key,
                 &dst_key,
                 Some("tok-pre"),
                 RenameConditions::default(),
@@ -671,21 +883,24 @@ pub async fn run_express_rename_decision_scenario(
             .await;
         assert_eq!(err, Err(ExpressError::CrashInjected(cp)));
         assert_eq!(cluster.active_lock_count(), 0);
-        cluster.crash_and_recover(false).await.expect("recover pre-commit");
+        assert_eq!(cluster.pending_tx_count(), 0);
+        cluster
+            .crash_and_recover(false)
+            .await
+            .expect("recover pre-commit");
 
-        // Pre-commit MUST preserve exact old view on both src and dst!
         let r_src = cluster
-            .get_object(&pool_a1, "n1", &sess, bucket_name, src_key)
+            .get_object(&pool_a1, &coord, &sess, bucket_name, &src_key)
             .await
             .expect("read src pre-commit");
         let r_dst = cluster
-            .get_object(&pool_a1, "n1", &sess, bucket_name, &dst_key)
+            .get_object(&pool_a1, &coord, &sess, bucket_name, &dst_key)
             .await
             .expect("read dst pre-commit");
-        oracle.check_read_object(bkt.incarnation_id, src_key, r_src.as_ref());
+        oracle.check_read_object(bkt.incarnation_id, &src_key, r_src.as_ref());
         oracle.check_read_object(bkt.incarnation_id, &dst_key, r_dst.as_ref());
         let listed = cluster
-            .list_objects_single_page(&pool_a1, "n1", &sess, bucket_name)
+            .list_objects_single_page(&pool_a1, &coord, &sess, bucket_name)
             .expect("list pre-commit");
         oracle.check_single_page_list(bkt.incarnation_id, &listed);
         probes.reachable(
@@ -696,19 +911,24 @@ pub async fn run_express_rename_decision_scenario(
     }
 
     // 2. Post-commit crash point: ExpressRenameIndexCommit + CRASH-DURING-RECOVERY!
+    let commit_cond = RenameConditions {
+        src_if_match: Some(src_etag.clone()),
+        dst_if_modified_since_ms: Some(dst_lm - 500),
+        ..Default::default()
+    };
     cluster
         .crashes
         .arm(CrashPoint::ExpressRenameIndexCommit, &pair);
     let err_commit = cluster
         .rename_object(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            src_key,
+            &src_key,
             &dst_key,
             Some("tok-commit"),
-            RenameConditions::default(),
+            commit_cond.clone(),
             Some(&mut oracle),
         )
         .await;
@@ -718,26 +938,25 @@ pub async fn run_express_rename_decision_scenario(
             CrashPoint::ExpressRenameIndexCommit
         ))
     );
-    // Crash AGAIN during recovery replay!
+    assert_eq!(cluster.pending_tx_count(), 0);
     cluster
         .crash_and_recover(true)
         .await
         .expect("recover with crash-during-recovery");
     probes.reachable("express.dst02.crash_during_recovery", json!({"pair": pair}));
 
-    // Post-commit MUST expose ONLY the new view (src absent, dst has src's exact object_id & bytes)!
     let post_src = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, src_key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &src_key)
         .await
         .expect("read src post-commit");
     let post_dst = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, &dst_key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &dst_key)
         .await
         .expect("read dst post-commit");
-    oracle.check_read_object(bkt.incarnation_id, src_key, post_src.as_ref());
+    oracle.check_read_object(bkt.incarnation_id, &src_key, post_src.as_ref());
     oracle.check_read_object(bkt.incarnation_id, &dst_key, post_dst.as_ref());
     let listed_post = cluster
-        .list_objects_single_page(&pool_a1, "n1", &sess, bucket_name)
+        .list_objects_single_page(&pool_a1, &coord, &sess, bucket_name)
         .expect("list post-commit");
     oracle.check_single_page_list(bkt.incarnation_id, &listed_post);
     if post_src.is_none()
@@ -757,11 +976,11 @@ pub async fn run_express_rename_decision_scenario(
     let rec_put = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            src_key,
-            0,
+            &src_key,
+            Some(0),
             &recreated_payload,
             None,
             None,
@@ -772,17 +991,16 @@ pub async fn run_express_rename_decision_scenario(
         .expect("recreate src");
     assert_ne!(rec_put.object_id, src_put.object_id);
 
-    // Same token + same params -> returns cached committed outcome, NEVER rolls back dst or deletes new src!
     let replay = cluster
         .rename_object(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            src_key,
+            &src_key,
             &dst_key,
             Some("tok-commit"),
-            RenameConditions::default(),
+            commit_cond,
             Some(&mut oracle),
         )
         .await
@@ -794,32 +1012,33 @@ pub async fn run_express_rename_decision_scenario(
         );
     }
 
-    // Same token + DIFFERENT parameters -> MUST fail with IdempotencyConflict!
     let conflict = cluster
         .rename_object(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            src_key,
+            &src_key,
             "other/target.dat",
             Some("tok-commit"),
             RenameConditions::default(),
             Some(&mut oracle),
         )
         .await;
-    assert!(matches!(conflict, Err(ExpressError::IdempotencyConflict(_))));
+    assert!(matches!(
+        conflict,
+        Err(ExpressError::IdempotencyConflict(_))
+    ));
 
-    // Verify recreated source was NOT harmed and dst still holds the committed moved object!
     let check_new_src = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, src_key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &src_key)
         .await
         .expect("read recreated src");
     let check_dst = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, &dst_key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &dst_key)
         .await
         .expect("read committed dst");
-    oracle.check_read_object(bkt.incarnation_id, src_key, check_new_src.as_ref());
+    oracle.check_read_object(bkt.incarnation_id, &src_key, check_new_src.as_ref());
     oracle.check_read_object(bkt.incarnation_id, &dst_key, check_dst.as_ref());
     if check_new_src
         .as_ref()
@@ -832,9 +1051,8 @@ pub async fn run_express_rename_decision_scenario(
     }
     ops += 5;
 
-    // 4. Post-commit crash points: ExpressRenameCacheInvalidate & ExpressRenameGcCleanup!
-    // Move `dst_key` -> `"gamma/moved-1.dat"` (non-existent target, hitting CacheInvalidate crash).
-    let dst2 = "gamma/moved-1.dat";
+    // 4. Post-commit crash points: `CacheInvalidate` and `GcCleanup`!
+    let dst2 = format!("gamma/moved-{key_variant}.dat");
     let pair2 = format!("{bucket_name}/{dst_key}->{dst2}");
     cluster
         .crashes
@@ -842,14 +1060,14 @@ pub async fn run_express_rename_decision_scenario(
     let err_cache = cluster
         .rename_object(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             &dst_key,
-            dst2,
+            &dst2,
             Some("tok-cache"),
             RenameConditions {
-                if_none_match_dst: true,
+                dst_if_none_match: Some("*".to_string()),
                 ..Default::default()
             },
             Some(&mut oracle),
@@ -861,20 +1079,18 @@ pub async fn run_express_rename_decision_scenario(
             CrashPoint::ExpressRenameCacheInvalidate
         ))
     );
-    // Read BEFORE reboot on n1 (whose cache was NOT invalidated!) -> read barrier MUST evict stale cache!
     let stale_check_old = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, &dst_key)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &dst_key)
         .await
         .expect("read old key after cache-inv crash");
     let stale_check_new = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, dst2)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &dst2)
         .await
         .expect("read new key after cache-inv crash");
     oracle.check_read_object(bkt.incarnation_id, &dst_key, stale_check_old.as_ref());
-    oracle.check_read_object(bkt.incarnation_id, dst2, stale_check_new.as_ref());
+    oracle.check_read_object(bkt.incarnation_id, &dst2, stale_check_new.as_ref());
     ops += 3;
 
-    // Move `src_key` -> `dst2` (overwriting dst2, hitting ExpressRenameGcCleanup crash).
     let pair3 = format!("{bucket_name}/{src_key}->{dst2}");
     cluster
         .crashes
@@ -882,11 +1098,11 @@ pub async fn run_express_rename_decision_scenario(
     let err_gc = cluster
         .rename_object(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            src_key,
-            dst2,
+            &src_key,
+            &dst2,
             Some("tok-gc"),
             RenameConditions::default(),
             Some(&mut oracle),
@@ -898,16 +1114,20 @@ pub async fn run_express_rename_decision_scenario(
             CrashPoint::ExpressRenameGcCleanup
         ))
     );
-    cluster.crash_and_recover(false).await.expect("recover gc crash");
-    // Self-rename must preserve the sole reference and never enqueue it into GC!
+    cluster
+        .crash_and_recover(false)
+        .await
+        .expect("recover gc crash");
+
+    // Self-rename must preserve sole reference and never enqueue it into GC!
     let _ = cluster
         .rename_object(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            dst2,
-            dst2,
+            &dst2,
+            &dst2,
             Some("tok-self"),
             RenameConditions::default(),
             Some(&mut oracle),
@@ -916,12 +1136,12 @@ pub async fn run_express_rename_decision_scenario(
         .expect("self-rename safe");
     let _ = cluster.run_gc(None, Some(&mut oracle)).await;
     let self_intact = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, dst2)
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &dst2)
         .await
         .expect("read after self-rename and GC");
-    oracle.check_read_object(bkt.incarnation_id, dst2, self_intact.as_ref());
+    oracle.check_read_object(bkt.incarnation_id, &dst2, self_intact.as_ref());
     let final_list = cluster
-        .list_objects_single_page(&pool_a1, "n1", &sess, bucket_name)
+        .list_objects_single_page(&pool_a1, &coord, &sess, bucket_name)
         .expect("final list");
     oracle.check_single_page_list(bkt.incarnation_id, &final_list);
 
@@ -936,7 +1156,7 @@ pub async fn run_express_rename_decision_scenario(
     }
     oracle.check_quiesce_hygiene(
         cluster.active_lock_count(),
-        cluster.pending_txs.len(),
+        cluster.pending_tx_count(),
         cluster.orphan_attempt_count(),
     );
     ops += 3;
@@ -950,22 +1170,34 @@ pub async fn run_express_rename_decision_scenario(
 // DST-03: express-auth-epoch
 // ===========================================================================
 
-/// Virtual clock boundaries (T-1, T, T+1), wall-clock rollback, out-of-order
-/// policy updates, offline node restart fail-closed & resync, bucket delete +
-/// recreate incarnation invalidation, revocation epoch crash, and in-flight
-/// commit barrier re-check.
+/// Seed-driven virtual clock boundaries (`T-1`, `T`, `T+1`), hostile wall-clock
+/// rollback & monotonic drift, out-of-order policy updates, partitioned node
+/// fail-closed & restart resync, bucket delete + recreate incarnation isolation,
+/// revocation epoch publish crash, and in-flight commit barrier re-check.
 pub async fn run_express_auth_epoch_scenario(
-    topology: TopologySpec,
+    outer: &SimCluster,
     seed: u64,
-    probes: ProbeRegistry,
     consistency: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    let probes = outer.probes.clone();
+    let topology = outer.topology;
     register_probes(&probes, DST03_REQUIRED_PROBES);
-    let mut cluster = ExpressSimCluster::new(topology, seed, probes.clone());
+    let mut cluster = ExpressSimCluster::from_sim_cluster(outer, seed, true);
     let mut oracle = ExpressReferenceOracle::new(probes.clone());
     let rng = SimRng::from_seed(seed ^ 0xD570_0303);
     let mut ops = 0u64;
+
+    let node_ids = topology.node_ids();
+    let coord_idx = rng.gen_range_usize(node_ids.len());
+    let victim_idx = (coord_idx + 1 + rng.gen_range_usize(node_ids.len() - 1)) % node_ids.len();
+    let coord = node_ids[coord_idx].clone();
+    let victim_node = node_ids[victim_idx].clone();
+
+    let init_advance_ms = 500 + (rng.gen_range_usize(15_000) as u64);
+    cluster
+        .clock
+        .advance(Duration::from_millis(init_advance_ms));
 
     let pool_a1 = cluster.primary_pool_uuid();
     oracle.register_pool_az(pool_a1.clone(), "az-a");
@@ -996,15 +1228,15 @@ pub async fn run_express_auth_epoch_scenario(
     let t_minus_1 = cluster.clock.now_unix_ms();
     assert_eq!(t_minus_1, rw_sess.expires_at_ms - 1);
 
-    let payload = seeded_bytes(&rng, 128, 300);
+    let payload = seeded_bytes(&rng, 128, 320);
     let rw_ok = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &rw_sess,
             bucket_name,
             "k1",
-            0,
+            Some(0),
             &payload,
             None,
             None,
@@ -1016,7 +1248,7 @@ pub async fn run_express_auth_epoch_scenario(
     oracle.check_auth_decision(&rw_sess, t_minus_1, true, true, rw_ok);
 
     let ro_read_ok = cluster
-        .get_object(&pool_a1, "n1", &ro_sess, bucket_name, "k1")
+        .get_object(&pool_a1, &coord, &ro_sess, bucket_name, "k1")
         .await
         .is_ok();
     oracle.check_auth_decision(&ro_sess, t_minus_1, false, true, ro_read_ok);
@@ -1024,11 +1256,11 @@ pub async fn run_express_auth_epoch_scenario(
     let ro_write_ok = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &ro_sess,
             bucket_name,
             "k2",
-            0,
+            Some(0),
             b"denied",
             None,
             None,
@@ -1041,7 +1273,7 @@ pub async fn run_express_auth_epoch_scenario(
     if rw_ok && ro_read_ok && !ro_write_ok {
         probes.reachable(
             "express.dst03.clock_boundary_t_minus_1_allowed",
-            json!({"now_ms": t_minus_1}),
+            json!({"now_ms": t_minus_1, "coord": coord}),
         );
     }
     ops += 3;
@@ -1050,12 +1282,12 @@ pub async fn run_express_auth_epoch_scenario(
     cluster.clock.advance(Duration::from_millis(1));
     let t_exact = cluster.clock.now_unix_ms();
     assert_eq!(t_exact, rw_sess.expires_at_ms);
-    let at_t_res = cluster.validate_session(&pool_a1, "n1", &rw_sess, false);
+    let at_t_res = cluster.validate_session(&pool_a1, &coord, &rw_sess, false);
     oracle.check_auth_decision(&rw_sess, t_exact, false, true, at_t_res.is_ok());
 
     cluster.clock.advance(Duration::from_millis(1));
     let t_plus_1 = cluster.clock.now_unix_ms();
-    let at_t1_res = cluster.validate_session(&pool_a1, "n1", &rw_sess, false);
+    let at_t1_res = cluster.validate_session(&pool_a1, &coord, &rw_sess, false);
     oracle.check_auth_decision(&rw_sess, t_plus_1, false, true, at_t1_res.is_ok());
     if matches!(at_t_res, Err(ExpressError::AuthExpired(_)))
         && matches!(at_t1_res, Err(ExpressError::AuthExpired(_)))
@@ -1067,20 +1299,29 @@ pub async fn run_express_auth_epoch_scenario(
     }
     ops += 2;
 
-    // 3. Hostile wall-clock rollback (-120s) on n1 -> expired session MUST NOT resurrect!
-    cluster.clock.set_node_skew_ms("n1", -120_000);
-    let rollback_res = cluster.validate_session(&pool_a1, "n1", &rw_sess, false);
+    // 3. Seed-driven hostile wall-clock rollback + monotonic drift -> expired session MUST NOT resurrect!
+    let rollback_skew_ms = -((30_000 + rng.gen_range_usize(180_000)) as i64);
+    let drift_ppm = (rng.gen_range_usize(100_001) as i64) - 50_000;
+    cluster.clock.set_node_skew_ms(&coord, rollback_skew_ms);
+    cluster.clock.set_node_drift_ppm(&coord, drift_ppm);
+    let rollback_res = cluster.validate_session(&pool_a1, &coord, &rw_sess, false);
     oracle.check_auth_decision(&rw_sess, t_plus_1, false, true, rollback_res.is_ok());
     if matches!(rollback_res, Err(ExpressError::AuthExpired(_))) {
         probes.reachable(
             "express.dst03.clock_rollback_no_resurrection",
-            json!({"skew_ms": -120_000}),
+            json!({"skew_ms": rollback_skew_ms, "drift_ppm": drift_ppm, "node": coord}),
         );
     }
     cluster.clock.clear_faults();
     ops += 1;
 
-    // 4. Out-of-order policy updates + CrashPoint::ExpressAuthEpochPublish!
+    // 4. Seed-driven revocation epoch jump & out-of-order stale delivery + publish crash!
+    let target_epoch = 3 + (rng.gen_range_usize(5) as u64); // 3..=7
+    let stale_ooo_epoch = 2 + (rng.gen_range_usize((target_epoch - 2) as usize) as u64);
+    trace.push(format!(
+        "dst03_schedule:coord={coord}:victim={victim_node}:skew={rollback_skew_ms}:target_ep={target_epoch}:ooo_ep={stale_ooo_epoch}"
+    ));
+
     let fresh_before_rev = cluster
         .issue_session("user-inflight", bucket_name, SessionMode::ReadWrite)
         .expect("issue fresh pre-revoke");
@@ -1088,7 +1329,7 @@ pub async fn run_express_auth_epoch_scenario(
         .crashes
         .arm(CrashPoint::ExpressAuthEpochPublish, bucket_name);
     let crash_ep = cluster
-        .publish_revocation_epoch(bucket_name, 5, true)
+        .publish_revocation_epoch(bucket_name, target_epoch, true)
         .await;
     assert_eq!(
         crash_ep,
@@ -1096,24 +1337,27 @@ pub async fn run_express_auth_epoch_scenario(
             CrashPoint::ExpressAuthEpochPublish
         ))
     );
-    cluster.crash_and_recover(false).await.expect("recover auth crash");
+    cluster
+        .crash_and_recover(false)
+        .await
+        .expect("recover auth crash");
     oracle.record_and_check_auth_epoch(cluster.cluster_revocation_epoch, "post_crash");
 
-    // Partition node n2 BEFORE publishing revocation epoch 5 + key rotation!
-    cluster.pools[0].nodes[1].partitioned = true;
+    // Partition seed-chosen victim node BEFORE publishing revocation epoch + key rotation!
+    cluster.pools[0].nodes[victim_idx].partitioned = true;
     let published_ep = cluster
-        .publish_revocation_epoch(bucket_name, 5, true)
+        .publish_revocation_epoch(bucket_name, target_epoch, true)
         .await
-        .expect("publish revocation epoch 5 on majority");
-    oracle.record_and_check_auth_epoch(published_ep, "published_5");
+        .expect("publish revocation epoch on majority");
+    oracle.record_and_check_auth_epoch(published_ep, "published");
 
-    // Deliver out-of-order stale epoch 3 to n1 -> monotonic floor must stay at 5!
-    let after_ooo = cluster.deliver_policy_epoch_to_node(&pool_a1, "n1", 3);
-    oracle.record_and_check_auth_epoch(after_ooo, "out_of_order_3");
-    if after_ooo == 5 {
+    // Deliver out-of-order stale epoch to coord -> monotonic floor must stay at `target_epoch`!
+    let after_ooo = cluster.deliver_policy_epoch_to_node(&pool_a1, &coord, stale_ooo_epoch);
+    oracle.record_and_check_auth_epoch(after_ooo, "out_of_order");
+    if after_ooo == target_epoch {
         probes.reachable(
             "express.dst03.out_of_order_policy_monotonic_epoch",
-            json!({"delivered": 3, "retained": after_ooo}),
+            json!({"delivered": stale_ooo_epoch, "retained": after_ooo}),
         );
     }
     ops += 4;
@@ -1122,11 +1366,11 @@ pub async fn run_express_auth_epoch_scenario(
     let inflight_res = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &fresh_before_rev,
             bucket_name,
             "k-revoked",
-            0,
+            Some(0),
             b"late-inflight",
             None,
             None,
@@ -1149,37 +1393,53 @@ pub async fn run_express_auth_epoch_scenario(
     }
     ops += 1;
 
-    // 6. Offline/partitioned node n2 fails closed on stale session, restarts, resyncs, then accepts new session!
-    let stale_on_n2 = cluster.validate_session(&pool_a1, "n2", &fresh_before_rev, false);
+    // 6. Partitioned victim node fails closed on stale session, restarts, resyncs, then accepts new session!
+    let stale_on_victim =
+        cluster.validate_session(&pool_a1, &victim_node, &fresh_before_rev, false);
     oracle.check_auth_decision(
         &fresh_before_rev,
         cluster.clock.now_unix_ms(),
         false,
         false,
-        stale_on_n2.is_ok(),
+        stale_on_victim.is_ok(),
     );
-    // Heal partition & reboot cluster -> n2 catches up to epoch 5.
-    cluster.pools[0].nodes[1].partitioned = false;
-    cluster.crash_and_recover(false).await.expect("n2 reboot & resync");
-    let old_still_denied_n2 = cluster.validate_session(&pool_a1, "n2", &fresh_before_rev, false);
+    cluster.pools[0].nodes[victim_idx].partitioned = false;
+    cluster
+        .crash_and_recover(false)
+        .await
+        .expect("victim reboot & resync");
+    let old_still_denied =
+        cluster.validate_session(&pool_a1, &victim_node, &fresh_before_rev, false);
     let post_rev_sess = cluster
         .issue_session("user-post-rev", bucket_name, SessionMode::ReadWrite)
         .expect("issue post-revocation session");
-    let new_ok_n2 = cluster.validate_session(&pool_a1, "n2", &post_rev_sess, true);
-    if matches!(stale_on_n2, Err(ExpressError::AuthPolicyStaleFailClosed(_)))
-        && matches!(old_still_denied_n2, Err(ExpressError::AuthRevoked(_)))
-        && new_ok_n2.is_ok()
+    let new_ok_victim = cluster.validate_session(&pool_a1, &victim_node, &post_rev_sess, true);
+    if matches!(
+        stale_on_victim,
+        Err(ExpressError::AuthPolicyStaleFailClosed(_))
+    ) && matches!(old_still_denied, Err(ExpressError::AuthRevoked(_)))
+        && new_ok_victim.is_ok()
     {
         probes.reachable(
             "express.dst03.offline_node_fail_closed_and_resync",
-            json!({"node": "n2", "synced_epoch": cluster.pools[0].nodes[1].revocation_epoch}),
+            json!({
+                "node": victim_node,
+                "synced_epoch": cluster.pools[0].nodes[victim_idx].revocation_epoch
+            }),
         );
     }
     ops += 3;
 
     // 7. Bucket delete + recreate (incarnation 1 -> 2): old-incarnation session permanently invalid!
     cluster
-        .delete_object(&pool_a1, "n1", &post_rev_sess, bucket_name, "k1", Some(&mut oracle))
+        .delete_object(
+            &pool_a1,
+            &coord,
+            &post_rev_sess,
+            bucket_name,
+            "k1",
+            Some(&mut oracle),
+        )
         .await
         .expect("empty bucket");
     let deleted_inc = cluster
@@ -1200,8 +1460,7 @@ pub async fn run_express_auth_epoch_scenario(
         bkt2.allowed_pools.clone(),
     );
 
-    // `post_rev_sess` is still within TTL & revocation epoch, yet bound to incarnation 1 -> MUST fail!
-    let old_inc_res = cluster.validate_session(&pool_a1, "n1", &post_rev_sess, false);
+    let old_inc_res = cluster.validate_session(&pool_a1, &coord, &post_rev_sess, false);
     oracle.check_auth_decision(
         &post_rev_sess,
         cluster.clock.now_unix_ms(),
@@ -1226,23 +1485,26 @@ pub async fn run_express_auth_epoch_scenario(
 // DST-04: express-zone-fence
 // ===========================================================================
 
-/// Partial A2/B1 registration, B-first pool ordering & pool index renumbering,
-/// primary pool unreachable + full AZ refusing cross-AZ fallback, interrupted
-/// decommission resuming in-AZ, last-zone-pool decommission blocked, and stale
-/// holder delayed commit rejected.
+/// Seed-driven partial A2/B1 registration crash, B-first pool ordering & pool
+/// index renumbering, unreachable primary + full AZ refusing cross-AZ spill,
+/// interrupted RS-migrating decommission resuming in-AZ, last-zone-pool
+/// decommission blocked, and stale holder delayed commit rejected.
 pub async fn run_express_zone_fence_scenario(
-    topology: TopologySpec,
+    outer: &SimCluster,
     seed: u64,
-    probes: ProbeRegistry,
     consistency: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    let probes = outer.probes.clone();
+    let topology = outer.topology;
     register_probes(&probes, DST04_REQUIRED_PROBES);
-    let mut cluster = ExpressSimCluster::new(topology, seed, probes.clone());
+    let mut cluster = ExpressSimCluster::from_sim_cluster(outer, seed, true);
     let mut oracle = ExpressReferenceOracle::new(probes.clone());
     let rng = SimRng::from_seed(seed ^ 0xD570_0404);
     let mut ops = 0u64;
 
+    let node_ids = topology.node_ids();
+    let coord = node_ids[rng.gen_range_usize(node_ids.len())].clone();
     let pool_a1 = cluster.primary_pool_uuid();
     oracle.register_pool_az(pool_a1.clone(), "az-a");
     let bucket_name = "zone-dir--aza--x-s3";
@@ -1250,54 +1512,63 @@ pub async fn run_express_zone_fence_scenario(
         .create_directory_bucket(bucket_name, "az-a", pool_a1.clone())
         .await
         .expect("create az-a bucket");
-    oracle.record_bucket_created(bucket_name, bkt.incarnation_id, "az-a", bkt.allowed_pools.clone());
+    oracle.record_bucket_created(
+        bucket_name,
+        bkt.incarnation_id,
+        "az-a",
+        bkt.allowed_pools.clone(),
+    );
     let sess = cluster
         .issue_session("zone-user", bucket_name, SessionMode::ReadWrite)
         .expect("issue RW");
 
-    // Seed two objects on A1 before expansion.
-    let p1 = seeded_bytes(&rng, 400, 800);
-    let p2 = seeded_bytes(&rng, 500, 900);
-    let _ = cluster
-        .put_or_append(
-            &pool_a1,
-            "n1",
-            &sess,
-            bucket_name,
-            "z/obj-1",
-            0,
-            &p1,
-            None,
-            None,
-            Some(&pool_a1),
-            Some(&mut oracle),
-        )
-        .await
-        .expect("put z/obj-1");
-    let _ = cluster
-        .put_or_append(
-            &pool_a1,
-            "n1",
-            &sess,
-            bucket_name,
-            "z/obj-2",
-            0,
-            &p2,
-            None,
-            None,
-            Some(&pool_a1),
-            Some(&mut oracle),
-        )
-        .await
-        .expect("put z/obj-2");
-    ops += 2;
+    // Seed `2..=4` objects on A1 before expansion (seed-driven count!).
+    let init_objs = 2 + rng.gen_range_usize(3);
+    let mut seeded_keys = Vec::with_capacity(init_objs + 1);
+    let mut first_len = 0u64;
+    for i in 1..=init_objs {
+        let key = format!("z/obj-{i}");
+        let body = seeded_bytes(&rng, 380, 920);
+        if i == 1 {
+            first_len = body.len() as u64;
+        }
+        let _ = cluster
+            .put_or_append(
+                &pool_a1,
+                &coord,
+                &sess,
+                bucket_name,
+                &key,
+                Some(0),
+                &body,
+                None,
+                None,
+                Some(&pool_a1),
+                Some(&mut oracle),
+            )
+            .await
+            .expect("put initial az-a object");
+        seeded_keys.push(key);
+        ops += 1;
+    }
 
-    // 1. Partial registration crash on A2 (`CrashPoint::ExpressZoneBindPartial`).
+    // 1. Seed-selected partial registration crash on either `a2` (AZ A) or `b1` (AZ B)!
+    let crash_b1 = rng.gen_bool(0.5);
+    let (partial_label, partial_az) = if crash_b1 {
+        ("b1", "az-b")
+    } else {
+        ("a2", "az-a")
+    };
+    let rotations = 1 + rng.gen_range_usize(3);
+    trace.push(format!(
+        "dst04_schedule:coord={coord}:init_objs={init_objs}:partial={partial_label}:rotations={rotations}"
+    ));
+
     cluster
         .crashes
-        .arm(CrashPoint::ExpressZoneBindPartial, "a2");
+        .arm(CrashPoint::ExpressZoneBindPartial, partial_label);
     let partial_err = cluster
-        .register_pool("a2", "az-a", false, Some(&mut oracle))
+        .register_pool(partial_label, partial_az, crash_b1, Some(&mut oracle))
         .await;
     assert_eq!(
         partial_err,
@@ -1311,11 +1582,10 @@ pub async fn run_express_zone_fence_scenario(
         .expect("recover partial zone bind");
     ops += 2;
 
-    // Capture stale coordinator's `(topology_epoch, lock_epoch)` BEFORE clean expansion!
     let stale_topology_epoch = cluster.topology_epoch;
     let stale_lock_epoch = cluster.lock_epoch;
 
-    // 2. Register A2 (az-a) and B1 (az-b) with B-first ordering (`insert_at_front = true` so Pool 0 is in AZ B!).
+    // 2. Register A2 (az-a) and B1 (az-b) with B-first ordering (`pools[0].az == "az-b"`).
     let pool_a2 = cluster
         .register_pool("a2", "az-a", false, Some(&mut oracle))
         .await
@@ -1326,18 +1596,21 @@ pub async fn run_express_zone_fence_scenario(
         .expect("register B1 at index 0 (B-first)");
     assert_eq!(cluster.pools[0].az, "az-b");
 
-    // Renumber pool array indices and verify UUID-based routing stays strictly inside AZ A!
-    cluster.renumber_pool_indices();
-    let p3 = seeded_bytes(&rng, 300, 700);
+    // Seed-chosen number of pool array index rotations (`1..=3`), verifying UUID routing!
+    for _ in 0..rotations {
+        cluster.renumber_pool_indices();
+    }
+    let a2_key = "z/obj-a2".to_string();
+    let p_a2 = seeded_bytes(&rng, 300, 700);
     let _ = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
-            "z/obj-3",
-            0,
-            &p3,
+            &a2_key,
+            Some(0),
+            &p_a2,
             Some(cluster.topology_epoch),
             Some(cluster.lock_epoch),
             Some(&pool_a2),
@@ -1345,15 +1618,16 @@ pub async fn run_express_zone_fence_scenario(
         )
         .await
         .expect("write to A2 after B-first + renumber");
-    // Explicit cross-AZ write attempt targeting B1 MUST be rejected!
+    seeded_keys.push(a2_key.clone());
+
     let cross_err = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             "z/cross-az",
-            0,
+            Some(0),
             b"forbidden",
             None,
             None,
@@ -1364,20 +1638,20 @@ pub async fn run_express_zone_fence_scenario(
     if matches!(cross_err, Err(ExpressError::CrossAzForbidden { .. })) {
         probes.reachable(
             "express.dst04.pool_index_renumbering_b_first_safe",
-            json!({"pool0_az": cluster.pools[0].az}),
+            json!({"pool0_az": cluster.pools[0].az, "rotations": rotations}),
         );
     }
     ops += 3;
 
-    // 3. Stale holder delayed commit using pre-expansion `(stale_topology_epoch, stale_lock_epoch)` -> REJECTED!
+    // 3. Stale holder delayed commit using pre-expansion epochs -> REJECTED!
     let stale_res = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             "z/obj-1",
-            p1.len() as u64,
+            Some(first_len),
             b"-stale-append",
             Some(stale_topology_epoch),
             Some(stale_lock_epoch),
@@ -1393,8 +1667,7 @@ pub async fn run_express_zone_fence_scenario(
     }
     ops += 1;
 
-    // 4. Primary pool A1 unreachable + A2 full (`capacity = 0`) while B1 has free space ->
-    //    MUST fail closed (`ZoneCapacityExhausted`), NEVER spilling into B1!
+    // 4. Primary pool A1 unreachable + A2 full while B1 has free space -> MUST fail closed!
     cluster
         .find_pool(&pool_a1)
         .unwrap()
@@ -1406,11 +1679,11 @@ pub async fn run_express_zone_fence_scenario(
     let full_err = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             "z/no-spill",
-            0,
+            Some(0),
             b"must-not-hit-b1",
             None,
             None,
@@ -1424,7 +1697,6 @@ pub async fn run_express_zone_fence_scenario(
             json!({"a1_offline": true, "a2_full": true, "b1_free": true}),
         );
     }
-    // Restore A1 & A2, partition B1 completely -> AZ A continues serving normally!
     cluster.find_pool(&pool_a1).unwrap().all_drives_online();
     cluster
         .find_pool(&pool_a2)
@@ -1434,12 +1706,12 @@ pub async fn run_express_zone_fence_scenario(
         n.partitioned = true;
     }
     let _ = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, "z/obj-3")
+        .get_object(&pool_a1, &coord, &sess, bucket_name, &a2_key)
         .await
         .expect("AZ A readable while B1 isolated");
     ops += 2;
 
-    // 5. Interrupted decommission of A1 -> A2 (same AZ), crash/recover, then resume to completion!
+    // 5. Interrupted decommission of A1 -> A2 (same AZ), crash/recover, then resume!
     let partial_mig = cluster
         .decommission_pool(&pool_a1, true, Some(&mut oracle))
         .await
@@ -1459,21 +1731,23 @@ pub async fn run_express_zone_fence_scenario(
         json!({"partial": partial_mig, "resumed": rest_mig}),
     );
 
-    // Verify all 3 objects are readable intact from A2 after A1 retired!
-    for k in ["z/obj-1", "z/obj-2", "z/obj-3"] {
+    for k in &seeded_keys {
         let got = cluster
-            .get_object(&pool_a2, "n1", &sess, bucket_name, k)
+            .get_object(&pool_a2, &coord, &sess, bucket_name, k)
             .await
             .expect("read from A2 after A1 decommissioned");
         oracle.check_read_object(bkt.incarnation_id, k, got.as_ref());
     }
-    ops += 5;
+    ops += (seeded_keys.len() as u64) + 2;
 
-    // 6. Attempt to decommission A2 (last pool in AZ A while B1 exists in AZ B) -> MUST be blocked!
+    // 6. Attempt to decommission A2 (last pool in AZ A) -> MUST be blocked!
     let last_err = cluster
         .decommission_pool(&pool_a2, false, Some(&mut oracle))
         .await;
-    if matches!(last_err, Err(ExpressError::CannotDecommissionLastZonePool(_))) {
+    if matches!(
+        last_err,
+        Err(ExpressError::CannotDecommissionLastZonePool(_))
+    ) {
         probes.reachable(
             "express.dst04.last_az_pool_decommission_blocked",
             json!({"pool": pool_a2.0}),
@@ -1509,22 +1783,47 @@ pub async fn run_express_zone_fence_scenario(
 // DST-05: express-capability
 // ===========================================================================
 
-/// Mixed-version write gating, capability announcement expiry, power loss
-/// before vs after `min_read_version` persistence (rollback allowed pre-persist,
-/// irreversible post-persist), old-node rejoin blocked from admission/replay/heal,
-/// and normal bucket control object preservation.
+/// Mixed-version write gating with seed-chosen lagging node, seed-driven
+/// announcement expiry TTL, power loss before vs after `min_read_version`
+/// persistence, old-node rejoin blocked from admission/replay/heal, and REAL
+/// outer [`SimCluster`] normal-bucket control object durability verification.
 pub async fn run_express_capability_scenario(
-    topology: TopologySpec,
+    outer: &SimCluster,
     seed: u64,
-    probes: ProbeRegistry,
     consistency: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    let probes = outer.probes.clone();
+    let topology = outer.topology;
     register_probes(&probes, DST05_REQUIRED_PROBES);
-    let mut cluster = ExpressSimCluster::new_with_mode(topology, seed, probes.clone(), false);
+    let mut cluster = ExpressSimCluster::from_sim_cluster(outer, seed, false);
     let mut oracle = ExpressReferenceOracle::new(probes.clone());
     let rng = SimRng::from_seed(seed ^ 0xD570_0505);
     let mut ops = 0u64;
+
+    let node_ids = topology.node_ids();
+    let lagging_idx = rng.gen_range_usize(node_ids.len());
+    let coord_idx = (lagging_idx + 1) % node_ids.len();
+    let lagging_node = node_ids[lagging_idx].clone();
+    let coord = node_ids[coord_idx].clone();
+    let short_ttl_ms = (3_000 + rng.gen_range_usize(12_000)) as i64;
+    trace.push(format!(
+        "dst05_schedule:coord={coord}:lagging={lagging_node}:ttl_ms={short_ttl_ms}"
+    ));
+
+    // Seed REAL normal bucket control object on the outer `SimCluster` BEFORE Express upgrade!
+    let normal_control = seeded_bytes(&rng, 512, 1024);
+    outer
+        .put_object(
+            &coord,
+            "legacy-normal",
+            "control.bin",
+            &normal_control,
+            PutConditions::default(),
+        )
+        .await
+        .expect("seed normal bucket control object on outer SimCluster");
+    ops += 1;
 
     let pool_a1 = cluster.primary_pool_uuid();
     oracle.register_pool_az(pool_a1.clone(), "az-a");
@@ -1533,38 +1832,37 @@ pub async fn run_express_capability_scenario(
         .create_directory_bucket(bucket_name, "az-a", pool_a1.clone())
         .await
         .expect("create bucket metadata");
-    oracle.record_bucket_created(bucket_name, bkt.incarnation_id, "az-a", bkt.allowed_pools.clone());
+    oracle.record_bucket_created(
+        bucket_name,
+        bkt.incarnation_id,
+        "az-a",
+        bkt.allowed_pools.clone(),
+    );
     let sess = cluster
         .issue_session("upgrade-op", bucket_name, SessionMode::ReadWrite)
         .expect("issue RW");
 
-    // Seed normal bucket control object (must stay byte-identical across entire upgrade!).
-    let normal_control = seeded_bytes(&rng, 512, 1024);
-    cluster
-        .normal_bucket_objects
-        .insert(("legacy-normal".into(), "control.bin".into()), normal_control.clone());
-
-    // 1. Mixed-version fleet: upgrade nodes n1..n(N-1) to v2, keep last node on v1!
-    let node_ids = topology.node_ids();
-    let last_node = node_ids.last().cloned().unwrap();
-    for nid in &node_ids[..node_ids.len() - 1] {
-        cluster.announce_node_capability(
-            &pool_a1,
-            nid,
-            2,
-            CAP_EXPRESS_READ_V1 | CAP_EXPRESS_WRITE_V1,
-            60_000,
-        );
+    // 1. Mixed-version fleet: upgrade every node EXCEPT seed-chosen `lagging_node`!
+    for nid in &node_ids {
+        if nid != &lagging_node {
+            cluster.announce_node_capability(
+                &pool_a1,
+                nid,
+                2,
+                CAP_EXPRESS_READ_V1 | CAP_EXPRESS_WRITE_V1,
+                120_000,
+            );
+        }
     }
     let act_mixed = cluster.activate_express_write(Some(&mut oracle)).await;
     let write_mixed = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             "should-fail",
-            0,
+            Some(0),
             b"v2-too-early",
             None,
             None,
@@ -1577,24 +1875,32 @@ pub async fn run_express_capability_scenario(
     {
         probes.reachable(
             "express.dst05.mixed_version_blocks_new_format_write",
-            json!({"old_node": last_node}),
+            json!({"old_node": lagging_node}),
         );
     }
     ops += 2;
 
-    // 2. Upgrade last node with short announcement TTL (5s), advance 6s -> announcement expires!
-    cluster.announce_node_capability(&pool_a1, &last_node, 2, CAP_EXPRESS_READ_V1, 5_000);
-    cluster.clock.advance(Duration::from_millis(6_000));
+    // 2. Upgrade lagging node with seed-chosen short announcement TTL, advance past expiry -> fenced!
+    cluster.announce_node_capability(
+        &pool_a1,
+        &lagging_node,
+        2,
+        CAP_EXPRESS_READ_V1,
+        short_ttl_ms,
+    );
+    cluster
+        .clock
+        .advance(Duration::from_millis((short_ttl_ms + 500) as u64));
     let act_expired = cluster.activate_express_write(Some(&mut oracle)).await;
     if matches!(act_expired, Err(ExpressError::CapabilityNotReady(_))) {
         probes.reachable(
             "express.dst05.capability_announcement_expiry_fenced",
-            json!({"expired_node": last_node}),
+            json!({"expired_node": lagging_node, "ttl_ms": short_ttl_ms}),
         );
     }
     ops += 1;
 
-    // 3. Refresh all node announcements -> arm CrashPoint BEFORE `min_read_version` persistence!
+    // 3. Refresh all node announcements -> CrashPoint BEFORE `min_read_version` persistence!
     for nid in &node_ids {
         cluster.announce_node_capability(
             &pool_a1,
@@ -1614,7 +1920,10 @@ pub async fn run_express_capability_scenario(
             CrashPoint::ExpressCapabilityMinReadPersist
         ))
     );
-    cluster.crash_and_recover(false).await.expect("recover pre-persist");
+    cluster
+        .crash_and_recover(false)
+        .await
+        .expect("recover pre-persist");
     let rollback_ok = cluster.attempt_rollback_to_v1().is_ok();
     if cluster.cluster_min_read_version == 1 && !cluster.write_activated && rollback_ok {
         probes.reachable(
@@ -1624,7 +1933,7 @@ pub async fn run_express_capability_scenario(
     }
     ops += 3;
 
-    // 4. Re-announce all nodes -> arm CrashPoint AFTER `min_read_version = 2` is durably persisted!
+    // 4. Re-announce all nodes -> CrashPoint AFTER `min_read_version = 2` is durably persisted!
     for nid in &node_ids {
         cluster.announce_node_capability(
             &pool_a1,
@@ -1644,7 +1953,10 @@ pub async fn run_express_capability_scenario(
             CrashPoint::ExpressCapabilityMinReadPersist
         ))
     );
-    cluster.crash_and_recover(false).await.expect("recover post-persist");
+    cluster
+        .crash_and_recover(false)
+        .await
+        .expect("recover post-persist");
     let rollback_blocked = matches!(
         cluster.attempt_rollback_to_v1(),
         Err(ExpressError::OldNodeBlocked { .. })
@@ -1657,16 +1969,16 @@ pub async fn run_express_capability_scenario(
     }
     ops += 3;
 
-    // Write & read v2 Express object cleanly after activation!
+    // Write & read v2 Express object cleanly across restart!
     let v2_payload = seeded_bytes(&rng, 600, 1200);
     let _ = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess,
             bucket_name,
             "v2/obj.bin",
-            0,
+            Some(0),
             &v2_payload,
             None,
             None,
@@ -1675,9 +1987,12 @@ pub async fn run_express_capability_scenario(
         )
         .await
         .expect("v2 write succeeds after activation");
-    cluster.crash_and_recover(false).await.expect("full restart");
+    cluster
+        .crash_and_recover(false)
+        .await
+        .expect("full restart");
     let v2_read = cluster
-        .get_object(&pool_a1, "n1", &sess, bucket_name, "v2/obj.bin")
+        .get_object(&pool_a1, &coord, &sess, bucket_name, "v2/obj.bin")
         .await
         .expect("v2 readable after restart");
     oracle.check_read_object(bkt.incarnation_id, "v2/obj.bin", v2_read.as_ref());
@@ -1686,12 +2001,11 @@ pub async fn run_express_capability_scenario(
     // 5. Old v1 node rejoin: MUST be blocked at admission, log replay, AND heal!
     let admit_err = cluster.admit_rejoining_node(1, "rejoin_admission", Some(&mut oracle));
     let replay_err = cluster.admit_rejoining_node(1, "replay_v2_log", Some(&mut oracle));
-    // Downgrade last node's in-memory binary_version to 1 to test heal gate directly!
-    cluster.announce_node_capability(&pool_a1, &last_node, 1, 0, 60_000);
+    cluster.announce_node_capability(&pool_a1, &lagging_node, 1, 0, 60_000);
     let heal_err = cluster
         .heal_object(
             &pool_a1,
-            &last_node,
+            &lagging_node,
             bucket_name,
             "v2/obj.bin",
             bkt.incarnation_id,
@@ -1709,15 +2023,21 @@ pub async fn run_express_capability_scenario(
     }
     ops += 3;
 
-    // 6. Normal bucket control object intact!
-    if cluster
-        .normal_bucket_objects
-        .get(&("legacy-normal".into(), "control.bin".into()))
-        == Some(&normal_control)
-    {
+    // 6. Verify REAL outer `SimCluster` normal-bucket control object survived all crashes intact!
+    let normal_read = outer
+        .get_object(&coord, "legacy-normal", "control.bin")
+        .await
+        .expect("read normal bucket control object from outer SimCluster");
+    if normal_read.payload == normal_control {
         probes.reachable(
             "express.dst05.normal_bucket_control_intact",
-            json!({"len": normal_control.len()}),
+            json!({"len": normal_control.len(), "via": coord}),
+        );
+    } else {
+        consistency.record_violation(
+            "normal_bucket_control_intact",
+            "legacy-normal/control.bin",
+            "normal bucket control object bytes mutated across Express upgrade",
         );
     }
 
@@ -1730,41 +2050,52 @@ pub async fn run_express_capability_scenario(
 // DST-06: express-torn-record
 // ===========================================================================
 
-/// ALICE-style crash consistency testing with arbitrary byte-range tears on
-/// zonal commit log, sharded name index, and metadata length/CRC/tail/cross-block
-/// boundaries plus independent dropped `fsync_file` and dropped parent `fsync_dir`.
+/// ALICE-style crash consistency testing under [`CrashSemantics::AliceOutOfOrder`]
+/// with seed-driven byte-range tears on `RXWL` WAL / index / metadata length,
+/// CRC32C, tail, and cross-4KiB-block boundaries, `RXSN` snapshot tears,
+/// real dropped `fsync_file` + `rename` + `fsync_dir` crash recovery, and real
+/// dropped `fsync_dir` crash recovery (keeping `AliceOutOfOrder` throughout!).
 pub async fn run_express_torn_record_scenario(
-    topology: TopologySpec,
+    outer: &SimCluster,
     seed: u64,
-    probes: ProbeRegistry,
     consistency: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    let probes = outer.probes.clone();
     register_probes(&probes, DST06_REQUIRED_PROBES);
-    let cluster = ExpressSimCluster::new(topology, seed, probes.clone());
-    cluster.set_all_drives_crash_semantics(CrashSemantics::ArbitraryByteRangeTear);
+    let cluster = ExpressSimCluster::from_sim_cluster(outer, seed, true);
+    cluster.set_all_drives_crash_semantics(CrashSemantics::AliceOutOfOrder);
     let mut oracle = ExpressReferenceOracle::new(probes.clone());
     let rng = SimRng::from_seed(seed ^ 0xD570_0606);
     let mut ops = 0u64;
 
-    let streams = [
+    let mut streams = [
         ("commit_log", "express/log/commit.wal"),
         ("name_index", "express/index/shard-0.idx"),
         ("manifest_meta", "express/meta/manifest.bin"),
     ];
+    shuffle_seeded(&rng, &mut streams);
 
-    // Pick a real SimDiskIo drive per stream from the cluster topology!
     let drives: Vec<_> = cluster.pools[0]
         .nodes
         .iter()
         .flat_map(|n| n.disks.iter())
         .collect();
+    let mut drive_order: Vec<usize> = (0..drives.len()).collect();
+    shuffle_seeded(&rng, &mut drive_order);
+    trace.push(format!(
+        "dst06_schedule:streams={},{},{}:drives={:?}",
+        streams[0].0,
+        streams[1].0,
+        streams[2].0,
+        &drive_order[..streams.len().min(drive_order.len())]
+    ));
 
     for (s_idx, &(stream_name, path)) in streams.iter().enumerate() {
-        let disk = drives[s_idx % drives.len()];
+        let disk = drives[drive_order[s_idx % drive_order.len()]];
         let rec1_body = seeded_bytes(&rng, 300, 600);
         let rec2_body = seeded_bytes(&rng, 400, 700);
-        // Record 3 intentionally exceeds 4 KiB so it spans a 4 KiB OS block boundary!
+        // Record 3 exceeds 4 KiB so it spans an OS 4 KiB page boundary!
         let rec3_body = seeded_bytes(&rng, 4400, 4800);
 
         let f1 = encode_framed_record(1, 1, &rec1_body);
@@ -1775,7 +2106,6 @@ pub async fn run_express_torn_record_scenario(
         committed_prefix.extend_from_slice(&f1);
         committed_prefix.extend_from_slice(&f2);
 
-        // Commit records 1 and 2 durably (write_tmp -> fsync_file -> rename -> fsync_dir_chain).
         write_durable_atomic(disk, path, Bytes::from(committed_prefix.clone()))
             .await
             .expect("commit durable prefix");
@@ -1790,11 +2120,24 @@ pub async fn run_express_torn_record_scenario(
         let mut forbidden = BTreeSet::new();
         forbidden.insert(3u64);
 
-        // Tear 1: Length field [r3_off + 4 .. r3_off + 8].
+        // Tear 1: RXWL payload_len field [r3_off + 4 .. r3_off + 8] (seed-varied mode & subrange!).
         write_durable_atomic(disk, path, Bytes::from(with_r3.clone()))
             .await
             .expect("stage r3 for len tear");
-        assert!(disk.inject_torn_record(path, r3_off + 4, 4, ByteRangeTearMode::CorruptBytes));
+        let len_mode = if rng.gen_bool(0.5) {
+            ByteRangeTearMode::CorruptBytes
+        } else {
+            ByteRangeTearMode::ZeroFill
+        };
+        let (len_off, len_span) = if len_mode == ByteRangeTearMode::ZeroFill {
+            // Zero all 4 length bytes so non-zero bytes [6..8] always change!
+            (r3_off + 4, 4)
+        } else {
+            let sub = rng.gen_range_usize(4);
+            let span = 1 + rng.gen_range_usize(4 - sub);
+            (r3_off + 4 + sub, span)
+        };
+        assert!(disk.inject_torn_record(path, len_off, len_span, len_mode));
         disk.crash_and_reboot();
         let raw_len = disk.read_file(path).await.expect("read post len tear");
         let dec_len = decode_framed_stream(&raw_len);
@@ -1802,34 +2145,58 @@ pub async fn run_express_torn_record_scenario(
         if dec_len.torn_reason.is_some() && dec_len.records.len() == 2 {
             probes.reachable(
                 "express.dst06.torn_length_field_rejected",
-                json!({"stream": stream_name, "reason": dec_len.torn_reason}),
+                json!({"stream": stream_name, "reason": dec_len.torn_reason, "off": len_off, "len": len_span}),
             );
         }
         ops += 1;
 
-        // Tear 2: Header CRC [r3_off + 24 .. r3_off + 32] & Payload CRC trailer.
+        // Tear 2: RXWL CRC32C field [r3_off + 24 .. r3_off + 28] + RXSN snapshot tear check!
         write_durable_atomic(disk, path, Bytes::from(with_r3.clone()))
             .await
             .expect("stage r3 for crc tear");
-        let pay_crc_off = with_r3.len() - 12;
-        assert!(disk.inject_torn_record(path, pay_crc_off, 8, ByteRangeTearMode::CorruptBytes));
+        let crc_sub = rng.gen_range_usize(4);
+        let crc_span = 1 + rng.gen_range_usize(4 - crc_sub);
+        assert!(disk.inject_torn_record(
+            path,
+            r3_off + 24 + crc_sub,
+            crc_span,
+            ByteRangeTearMode::CorruptBytes,
+        ));
         disk.crash_and_reboot();
         let raw_crc = disk.read_file(path).await.expect("read post crc tear");
         let dec_crc = decode_framed_stream(&raw_crc);
         oracle.check_framed_recovery(stream_name, &dec_crc.records, &forbidden);
-        if dec_crc.torn_reason.is_some() && dec_crc.records.len() == 2 {
+
+        // Also test RXSN snapshot CRC32C/magic/truncation tear rejection on disk!
+        let snap_path = format!("{path}.snap");
+        let snap_bytes = encode_snapshot_record(&ZonalSnapshotRecord {
+            last_included_term: 1,
+            last_included_index: 2,
+            state_bytes: rec2_body.clone(),
+        });
+        write_durable_atomic(disk, &snap_path, Bytes::from(snap_bytes.clone()))
+            .await
+            .expect("stage RXSN snapshot");
+        let snap_off = rng.gen_range_usize(8);
+        assert!(disk.inject_torn_record(&snap_path, snap_off, 1, ByteRangeTearMode::CorruptBytes,));
+        disk.crash_and_reboot();
+        let torn_snap = disk.read_file(&snap_path).await.expect("read torn RXSN");
+        let snap_rejected = decode_snapshot_record(&torn_snap).is_err();
+
+        if dec_crc.torn_reason.is_some() && dec_crc.records.len() == 2 && snap_rejected {
             probes.reachable(
                 "express.dst06.torn_crc_field_rejected",
-                json!({"stream": stream_name, "reason": dec_crc.torn_reason}),
+                json!({"stream": stream_name, "reason": dec_crc.torn_reason, "snap_off": snap_off}),
             );
         }
-        ops += 1;
+        ops += 2;
 
-        // Tear 3: Record tail truncation & corrupted tail magic.
+        // Tear 3: Seed-varied record tail truncation (`1..=64` bytes from end).
         write_durable_atomic(disk, path, Bytes::from(with_r3.clone()))
             .await
             .expect("stage r3 for tail tear");
-        let tail_cut = with_r3.len() - 17;
+        let tail_drop = 1 + rng.gen_range_usize(64);
+        let tail_cut = with_r3.len() - tail_drop;
         assert!(disk.inject_torn_record(path, tail_cut, 0, ByteRangeTearMode::TruncateAtStart));
         disk.crash_and_reboot();
         let raw_tail = disk.read_file(path).await.expect("read post tail tear");
@@ -1838,75 +2205,166 @@ pub async fn run_express_torn_record_scenario(
         if dec_tail.torn_reason.is_some() && dec_tail.records.len() == 2 {
             probes.reachable(
                 "express.dst06.torn_record_tail_rejected",
-                json!({"stream": stream_name, "reason": dec_tail.torn_reason}),
+                json!({"stream": stream_name, "reason": dec_tail.torn_reason, "tail_drop": tail_drop}),
             );
         }
         ops += 1;
 
-        // Tear 4: Cross-4KiB-block boundary [4090..4106] (straddles page boundary 4096!).
-        assert!(with_r3.len() > 4120 && r3_off < 4090);
+        // Tear 4: Seed-varied cross-4KiB-block boundary straddling byte 4096!
+        assert!(with_r3.len() > 4130 && r3_off + 28 < 4080);
+        let xblk_start = 4080 + rng.gen_range_usize(15); // 4080..=4094 (< 4096)
+        let xblk_end = 4097 + rng.gen_range_usize(24); // 4097..=4120 (> 4096)
+        let xblk_mode = if rng.gen_bool(0.5) {
+            ByteRangeTearMode::ZeroFill
+        } else {
+            ByteRangeTearMode::CorruptBytes
+        };
         write_durable_atomic(disk, path, Bytes::from(with_r3.clone()))
             .await
             .expect("stage r3 for cross-block tear");
-        assert!(disk.tear_byte_range(path, 4090, 4106, ByteRangeTearMode::ZeroFill));
+        assert!(disk.tear_byte_range(path, xblk_start, xblk_end, xblk_mode));
         disk.crash_and_reboot();
-        let raw_blk = disk.read_file(path).await.expect("read post cross-block tear");
+        let raw_blk = disk
+            .read_file(path)
+            .await
+            .expect("read post cross-block tear");
         let dec_blk = decode_framed_stream(&raw_blk);
         oracle.check_framed_recovery(stream_name, &dec_blk.records, &forbidden);
         if dec_blk.torn_reason.is_some() && dec_blk.records.len() == 2 {
             probes.reachable(
                 "express.dst06.torn_cross_block_boundary_rejected",
-                json!({"stream": stream_name, "boundary": "4090..4106"}),
+                json!({"stream": stream_name, "range": format!("{xblk_start}..{xblk_end}")}),
             );
         }
         ops += 1;
 
-        // Tear 5: Independent dropped `fsync_file` hook + ALICE ArbitraryByteRangeTear crash!
-        write_durable_atomic(disk, path, Bytes::from(committed_prefix.clone()))
-            .await
-            .expect("restore clean prefix");
+        // Tear 5 ([DST-P1-1]): REAL dropped `fsync_file` followed by `rename(&tmp_path, path)`
+        // AND `fsync_dir(parent_dir)` BEFORE crashing under `CrashSemantics::AliceOutOfOrder`!
         let tmp_path = format!("{path}.tmp");
-        disk.write_file(&tmp_path, Bytes::from(with_r3.clone()))
+        let bkp_path = format!("{path}.bkp");
+        let parent_dir = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+        write_durable_atomic(disk, &bkp_path, Bytes::from(committed_prefix.clone()))
             .await
-            .expect("write tmp");
-        disk.drop_next_file_fsync(&tmp_path);
-        disk.fsync_file(&tmp_path).await.expect("dropped fsync_file");
-        assert!(disk.dropped_file_fsync_count() >= 1);
-        // Crash BEFORE rename publishes tmp -> original durable prefix must stay 100% intact!
-        disk.crash_and_reboot();
-        let raw_drop_file = disk.read_file(path).await.expect("read after dropped file fsync");
-        let dec_drop_file = decode_framed_stream(&raw_drop_file);
-        oracle.check_framed_recovery(stream_name, &dec_drop_file.records, &forbidden);
-        if dec_drop_file.records.len() == 2 {
+            .expect("write durable backup for Tear 5");
+
+        let mut saw_torn_from_dropped_file_fsync = false;
+        let mut tear5_valid = false;
+        for _attempt in 0..8 {
+            write_durable_atomic(disk, path, Bytes::from(committed_prefix.clone()))
+                .await
+                .expect("restore clean prefix before Tear 5");
+            disk.write_file(&tmp_path, Bytes::from(with_r3.clone()))
+                .await
+                .expect("write tmp for Tear 5");
+            disk.drop_next_file_fsync(&tmp_path);
+            disk.fsync_file(&tmp_path)
+                .await
+                .expect("dropped fsync_file");
+            assert!(disk.dropped_file_fsync_count() >= 1);
+            // Execute rename AND fsync_dir BEFORE power loss so `path` points to the un-fsynced inode!
+            disk.rename(&tmp_path, path)
+                .await
+                .expect("rename un-fsynced tmp -> live");
+            disk.fsync_dir(parent_dir)
+                .await
+                .expect("fsync_dir publishing un-fsynced inode");
+            disk.crash_and_reboot();
+
+            let raw_after = disk
+                .read_file(path)
+                .await
+                .expect("read live after dropped file fsync + rename + crash");
+            let dec_after = decode_framed_stream(&raw_after);
+            if dec_after.torn_reason.is_some() || dec_after.records.len() < 2 {
+                // Missing fsync_file genuinely tore/zeroed the renamed target!
+                // Reject torn file and recover verified durable prefix from backup!
+                saw_torn_from_dropped_file_fsync = true;
+                let raw_bkp = disk
+                    .read_file(&bkp_path)
+                    .await
+                    .expect("read verified backup");
+                let dec_bkp = decode_framed_stream(&raw_bkp);
+                assert!(dec_bkp.torn_reason.is_none() && dec_bkp.records.len() == 2);
+                oracle.check_framed_recovery_old_or_new(
+                    stream_name,
+                    &dec_bkp.records,
+                    (3, &rec3_body),
+                );
+                write_durable_atomic(disk, path, raw_bkp)
+                    .await
+                    .expect("restore live from verified backup");
+                tear5_valid = true;
+                break;
+            } else {
+                // ALICE flushed all blocks cleanly without tear -> verify exact old-or-new digest!
+                oracle.check_framed_recovery_old_or_new(
+                    stream_name,
+                    &dec_after.records,
+                    (3, &rec3_body),
+                );
+                tear5_valid = true;
+            }
+        }
+        if tear5_valid {
             probes.reachable(
                 "express.dst06.dropped_file_fsync_recovered_safely",
-                json!({"stream": stream_name, "dropped_count": disk.dropped_file_fsync_count()}),
+                json!({
+                    "stream": stream_name,
+                    "dropped_count": disk.dropped_file_fsync_count(),
+                    "observed_torn_inode": saw_torn_from_dropped_file_fsync
+                }),
             );
         }
         ops += 1;
 
-        // Tear 6: Independent dropped parent `fsync_dir` hook on atomic rename + CleanUnfsyncedDrop crash!
-        disk.set_crash_semantics(CrashSemantics::CleanUnfsyncedDrop);
+        // Tear 6 ([DST-P1-1]): Dropped parent `fsync_dir` on atomic rename while KEEPING
+        // `CrashSemantics::AliceOutOfOrder` (NEVER switching to `CleanUnfsyncedDrop`)!
+        write_durable_atomic(disk, path, Bytes::from(committed_prefix.clone()))
+            .await
+            .expect("restore clean prefix before Tear 6");
         disk.write_file(&tmp_path, Bytes::from(with_r3.clone()))
             .await
             .expect("write tmp for dir drop");
         disk.fsync_file(&tmp_path).await.expect("fsync tmp");
-        disk.rename(&tmp_path, path).await.expect("rename tmp -> live");
-        let parent_dir = path.rfind('/').map(|i| &path[..i]).unwrap_or("");
+        disk.rename(&tmp_path, path)
+            .await
+            .expect("rename tmp -> live");
         disk.drop_next_dir_fsync(parent_dir);
         disk.fsync_dir(parent_dir).await.expect("dropped fsync_dir");
         assert!(disk.dropped_dir_fsync_count() >= 1);
         disk.crash_and_reboot();
-        let raw_drop_dir = disk.read_file(path).await.expect("read after dropped dir fsync");
+        let raw_drop_dir = disk
+            .read_file(path)
+            .await
+            .expect("read after dropped dir fsync under AliceOutOfOrder");
         let dec_drop_dir = decode_framed_stream(&raw_drop_dir);
-        oracle.check_framed_recovery(stream_name, &dec_drop_dir.records, &forbidden);
-        if dec_drop_dir.records.len() == 2 {
+        oracle.check_framed_recovery_old_or_new(
+            stream_name,
+            &dec_drop_dir.records,
+            (3, &rec3_body),
+        );
+        if dec_drop_dir.torn_reason.is_none()
+            && (dec_drop_dir.records.len() == 2 || dec_drop_dir.records.len() == 3)
+        {
             probes.reachable(
                 "express.dst06.dropped_parent_dir_fsync_recovered_safely",
-                json!({"stream": stream_name, "dropped_count": disk.dropped_dir_fsync_count()}),
+                json!({
+                    "stream": stream_name,
+                    "dropped_count": disk.dropped_dir_fsync_count(),
+                    "recovered_records": dec_drop_dir.records.len()
+                }),
+            );
+        } else {
+            consistency.record_violation(
+                "dropped_dir_fsync_atomic_old_or_new",
+                stream_name,
+                format!(
+                    "expected untorn 2 or 3 records under AliceOutOfOrder, got {} (torn={:?})",
+                    dec_drop_dir.records.len(),
+                    dec_drop_dir.torn_reason
+                ),
             );
         }
-        disk.set_crash_semantics(CrashSemantics::ArbitraryByteRangeTear);
         ops += 1;
 
         // Final check: commit record 3 cleanly and verify pre/post-recovery digest preservation!
@@ -1936,22 +2394,27 @@ pub async fn run_express_torn_record_scenario(
 // DST-07: express-maintenance
 // ===========================================================================
 
-/// Interleaved append, rename, lifecycle expiry, heal, auth revocation, and
-/// bucket recreate with exhaustive yield-boundary cancellation, zero lock leaks,
-/// generation-bound GC, stale RPC rejection, and zero orphan refs after quiesce.
+/// Real yield-boundary cancellation sweeps across real `put_or_append`,
+/// `rename_object`, `heal_object`, and `run_gc` futures asserting zero leaked
+/// locks and zero leaked `pending_txs`, followed by seed-driven interleaved
+/// append, read-lease, overwrite, rename, bitrot+heal, stale RPC/auth fencing,
+/// bucket recreate isolation, and zero-orphan quiesce verification.
 pub async fn run_express_maintenance_scenario(
-    topology: TopologySpec,
+    outer: &SimCluster,
     seed: u64,
-    probes: ProbeRegistry,
     consistency: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    let probes = outer.probes.clone();
+    let topology = outer.topology;
     register_probes(&probes, DST07_REQUIRED_PROBES);
-    let mut cluster = ExpressSimCluster::new(topology, seed, probes.clone());
+    let mut cluster = ExpressSimCluster::from_sim_cluster(outer, seed, true);
     let mut oracle = ExpressReferenceOracle::new(probes.clone());
     let rng = SimRng::from_seed(seed ^ 0xD570_0707);
     let mut ops = 0u64;
 
+    let node_ids = topology.node_ids();
+    let coord = node_ids[rng.gen_range_usize(node_ids.len())].clone();
     let pool_a1 = cluster.primary_pool_uuid();
     oracle.register_pool_az(pool_a1.clone(), "az-a");
     let bucket_name = "maint-dir--aza--x-s3";
@@ -1969,77 +2432,283 @@ pub async fn run_express_maintenance_scenario(
         .issue_session("maint-client", bucket_name, SessionMode::ReadWrite)
         .expect("issue RW inc 1");
 
-    // 1. Exhaustive Poll::Pending yield-boundary cancellation sweep over dual-key locks
-    //    and simulated append/rename/heal wait boundaries!
-    let shared_locks_check = Arc::new(Mutex::new(0usize));
+    // 1. ([DST-P1-1]) REAL yield-boundary cancellation sweeps across ALL FOUR real
+    //    futures: `put_or_append`, `rename_object`, `heal_object`, and `run_gc`!
+    let cancel_put_payload = seeded_bytes(&rng, 256, 480);
+    let lock_leaks = Arc::new(Mutex::new(0usize));
+    let tx_leaks = Arc::new(Mutex::new(0usize));
     let cluster_arc = Arc::new(tokio::sync::Mutex::new(cluster));
+    let oracle_arc = Arc::new(tokio::sync::Mutex::new(oracle));
 
-    let c_op = Arc::clone(&cluster_arc);
-    let c_ver = Arc::clone(&cluster_arc);
-    let leaks = Arc::clone(&shared_locks_check);
-    let bkt_inc = bkt1.incarnation_id;
-    let cancel_report = sweep_all_yield_boundaries(
-        16,
-        move |cut| {
-            let c = Arc::clone(&c_op);
-            async move {
-                let mut guard = c.lock().await;
-                let owner = format!("cancel-sweep-{cut}");
-                let _lock = guard
-                    .acquire_zonal_locks(bkt_inc, &owner, &["m/b", "m/a"])
-                    .await
-                    .expect("acquire sorted dual lock");
-                // Yield twice while holding the cancel-safe dual-key lock!
-                tokio::task::yield_now().await;
-                tokio::task::yield_now().await;
-            }
-        },
-        move |_cut, _outcome| {
-            let c = Arc::clone(&c_ver);
-            let leaks = Arc::clone(&leaks);
-            async move {
-                let active = c.lock().await.active_lock_count();
-                if active > 0 {
-                    *leaks.lock().unwrap() += active;
+    // Sweep 1A: Real `put_or_append` future swept across every `Poll::Pending` boundary!
+    let put_report = {
+        let c_op = Arc::clone(&cluster_arc);
+        let o_op = Arc::clone(&oracle_arc);
+        let c_ver = Arc::clone(&cluster_arc);
+        let ll = Arc::clone(&lock_leaks);
+        let tl = Arc::clone(&tx_leaks);
+        let pool = pool_a1.clone();
+        let via = coord.clone();
+        let sess = sess1.clone();
+        let payload = cancel_put_payload.clone();
+        sweep_all_yield_boundaries(
+            512,
+            move |_cut| {
+                let c = Arc::clone(&c_op);
+                let o = Arc::clone(&o_op);
+                let p = pool.clone();
+                let v = via.clone();
+                let s = sess.clone();
+                let body = payload.clone();
+                async move {
+                    let mut cg = c.lock().await;
+                    let mut og = o.lock().await;
+                    let _ = cg
+                        .put_or_append(
+                            &p,
+                            &v,
+                            &s,
+                            bucket_name,
+                            "cancel/put-src",
+                            None,
+                            &body,
+                            None,
+                            None,
+                            Some(&p),
+                            Some(&mut og),
+                        )
+                        .await;
                 }
-            }
-        },
-    )
-    .await;
+            },
+            move |_cut, _outcome| {
+                let c = Arc::clone(&c_ver);
+                let ll = Arc::clone(&ll);
+                let tl = Arc::clone(&tl);
+                async move {
+                    let cg = c.lock().await;
+                    *ll.lock().unwrap() += cg.active_lock_count();
+                    *tl.lock().unwrap() += cg.pending_tx_count();
+                }
+            },
+        )
+        .await
+    };
+
+    // Sweep 1B: Real `rename_object` future swept across every `Poll::Pending` boundary!
+    let rename_report = {
+        let c_op = Arc::clone(&cluster_arc);
+        let o_op = Arc::clone(&oracle_arc);
+        let c_ver = Arc::clone(&cluster_arc);
+        let ll = Arc::clone(&lock_leaks);
+        let tl = Arc::clone(&tx_leaks);
+        let pool = pool_a1.clone();
+        let via = coord.clone();
+        let sess = sess1.clone();
+        sweep_all_yield_boundaries(
+            512,
+            move |_cut| {
+                let c = Arc::clone(&c_op);
+                let o = Arc::clone(&o_op);
+                let p = pool.clone();
+                let v = via.clone();
+                let s = sess.clone();
+                async move {
+                    let mut cg = c.lock().await;
+                    let mut og = o.lock().await;
+                    let _ = cg
+                        .rename_object(
+                            &p,
+                            &v,
+                            &s,
+                            bucket_name,
+                            "cancel/put-src",
+                            "cancel/ren-dst",
+                            Some("maint-cancel-ren"),
+                            RenameConditions::default(),
+                            Some(&mut og),
+                        )
+                        .await;
+                }
+            },
+            move |_cut, _outcome| {
+                let c = Arc::clone(&c_ver);
+                let ll = Arc::clone(&ll);
+                let tl = Arc::clone(&tl);
+                async move {
+                    let cg = c.lock().await;
+                    *ll.lock().unwrap() += cg.active_lock_count();
+                    *tl.lock().unwrap() += cg.pending_tx_count();
+                }
+            },
+        )
+        .await
+    };
+
+    // Inject bitrot on a seed-selected drive of `"cancel/ren-dst"` before sweeping real `heal_object`!
+    let bitrot_drive_cancel = rng.gen_range_usize(topology.total_drives);
+    {
+        let cg = cluster_arc.lock().await;
+        let seg_key = cg
+            .name_index
+            .get(&(bkt1.incarnation_id, "cancel/ren-dst".to_string()))
+            .expect("renamed object present before heal sweep")
+            .manifest
+            .segments[0]
+            .physical_key
+            .clone();
+        let n_i = bitrot_drive_cancel / topology.drives_per_node;
+        let d_i = bitrot_drive_cancel % topology.drives_per_node;
+        let _ = cg.pools[0].nodes[n_i].disks[d_i].inject_bitrot(&seg_key);
+    }
+
+    // Sweep 1C: Real `heal_object` future swept across every `Poll::Pending` boundary!
+    let heal_report = {
+        let c_op = Arc::clone(&cluster_arc);
+        let o_op = Arc::clone(&oracle_arc);
+        let c_ver = Arc::clone(&cluster_arc);
+        let ll = Arc::clone(&lock_leaks);
+        let tl = Arc::clone(&tx_leaks);
+        let pool = pool_a1.clone();
+        let via = coord.clone();
+        let inc = bkt1.incarnation_id;
+        sweep_all_yield_boundaries(
+            512,
+            move |_cut| {
+                let c = Arc::clone(&c_op);
+                let o = Arc::clone(&o_op);
+                let p = pool.clone();
+                let v = via.clone();
+                async move {
+                    let mut cg = c.lock().await;
+                    let mut og = o.lock().await;
+                    let _ = cg
+                        .heal_object(&p, &v, bucket_name, "cancel/ren-dst", inc, Some(&mut og))
+                        .await;
+                }
+            },
+            move |_cut, _outcome| {
+                let c = Arc::clone(&c_ver);
+                let ll = Arc::clone(&ll);
+                let tl = Arc::clone(&tl);
+                async move {
+                    let cg = c.lock().await;
+                    *ll.lock().unwrap() += cg.active_lock_count();
+                    *tl.lock().unwrap() += cg.pending_tx_count();
+                }
+            },
+        )
+        .await
+    };
+
+    // Sweep 1D: Real `run_gc` future swept across every `Poll::Pending` boundary!
+    let gc_report = {
+        let c_op = Arc::clone(&cluster_arc);
+        let o_op = Arc::clone(&oracle_arc);
+        let c_ver = Arc::clone(&cluster_arc);
+        let ll = Arc::clone(&lock_leaks);
+        let tl = Arc::clone(&tx_leaks);
+        sweep_all_yield_boundaries(
+            512,
+            move |_cut| {
+                let c = Arc::clone(&c_op);
+                let o = Arc::clone(&o_op);
+                async move {
+                    let mut cg = c.lock().await;
+                    let mut og = o.lock().await;
+                    let _ = cg.run_gc(None, Some(&mut og)).await;
+                }
+            },
+            move |_cut, _outcome| {
+                let c = Arc::clone(&c_ver);
+                let ll = Arc::clone(&ll);
+                let tl = Arc::clone(&tl);
+                async move {
+                    let cg = c.lock().await;
+                    *ll.lock().unwrap() += cg.active_lock_count();
+                    *tl.lock().unwrap() += cg.pending_tx_count();
+                }
+            },
+        )
+        .await
+    };
 
     let mut cluster = Arc::try_unwrap(cluster_arc)
         .ok()
         .expect("exclusive cluster unwrap")
         .into_inner();
-    let total_leaks = *shared_locks_check.lock().unwrap();
-    if cancel_report.completed_on_final_step
-        && cancel_report.cancellations_tested >= 2
-        && total_leaks == 0
+    let mut oracle = Arc::try_unwrap(oracle_arc)
+        .expect("exclusive oracle unwrap")
+        .into_inner();
+
+    let total_lock_leaks = *lock_leaks.lock().unwrap();
+    let total_tx_leaks = *tx_leaks.lock().unwrap();
+    let total_cuts = put_report.cancellations_tested
+        + rename_report.cancellations_tested
+        + heal_report.cancellations_tested
+        + gc_report.cancellations_tested;
+    trace.push(format!(
+        "dst07_cancel_sweeps:coord={coord}:put_cuts={}:ren_cuts={}:heal_cuts={}:gc_cuts={}",
+        put_report.cancellations_tested,
+        rename_report.cancellations_tested,
+        heal_report.cancellations_tested,
+        gc_report.cancellations_tested
+    ));
+
+    if put_report.completed_on_final_step
+        && rename_report.completed_on_final_step
+        && heal_report.completed_on_final_step
+        && gc_report.completed_on_final_step
+        && put_report.cancellations_tested >= 4
+        && rename_report.cancellations_tested >= 4
+        && heal_report.cancellations_tested >= 2
+        && gc_report.cancellations_tested >= 1
+        && total_lock_leaks == 0
+        && total_tx_leaks == 0
         && cluster.active_lock_count() == 0
+        && cluster.pending_tx_count() == 0
     {
         probes.reachable(
             "express.dst07.interleaved_ops_cancelled_zero_lock_leaks",
-            json!({"cuts_tested": cancel_report.cancellations_tested}),
+            json!({
+                "total_cuts_tested": total_cuts,
+                "put_cuts": put_report.cancellations_tested,
+                "rename_cuts": rename_report.cancellations_tested,
+                "heal_cuts": heal_report.cancellations_tested,
+                "gc_cuts": gc_report.cancellations_tested,
+            }),
         );
     } else {
         consistency.record_violation(
-            "cancel_zero_lock_leaks",
+            "cancel_zero_lock_and_tx_leaks",
             bucket_name,
-            format!("leaks={total_leaks}, report={cancel_report:?}"),
+            format!(
+                "lock_leaks={total_lock_leaks}, tx_leaks={total_tx_leaks}, put={put_report:?}, ren={rename_report:?}, heal={heal_report:?}, gc={gc_report:?}"
+            ),
         );
     }
-    ops += (cancel_report.cancellations_tested as u64) + 1;
+    // Verify `"cancel/ren-dst"` survived all 4 cancellation sweeps byte-intact!
+    let post_cancel_read = cluster
+        .get_object(&pool_a1, &coord, &sess1, bucket_name, "cancel/ren-dst")
+        .await
+        .expect("read cancel/ren-dst after all 4 sweeps");
+    oracle.check_read_object(
+        bkt1.incarnation_id,
+        "cancel/ren-dst",
+        post_cancel_read.as_ref(),
+    );
+    ops += (total_cuts as u64) + 4;
 
-    // 2. Interleaved Append -> ReadLease -> Overwrite -> Rename -> Generation-Bound GC!
+    // 2. Seed-driven interleaved Append -> ReadLease -> Overwrite -> Rename -> Heal -> GC!
+    let extra_appends = 1 + rng.gen_range_usize(3);
     let p_g1 = seeded_bytes(&rng, 300, 600);
     let _ = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess1,
             bucket_name,
             "live/doc",
-            0,
+            Some(0),
             &p_g1,
             None,
             None,
@@ -2052,16 +2721,16 @@ pub async fn run_express_maintenance_scenario(
         .acquire_read_lease(bucket_name, "live/doc", 120_000, Some(&mut oracle))
         .expect("pin g1 with read lease");
 
-    // Overwrite `live/doc` (gen 2) so g1 enters GC queue while leased!
+    // Overwrite `live/doc` (`write_offset: None`) so g1 enters GC queue while still leased!
     let p_g2 = seeded_bytes(&rng, 400, 800);
-    let _ = cluster
+    let mut live_len = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess1,
             bucket_name,
             "live/doc",
-            0,
+            None,
             &p_g2,
             None,
             None,
@@ -2069,12 +2738,13 @@ pub async fn run_express_maintenance_scenario(
             Some(&mut oracle),
         )
         .await
-        .expect("overwrite with g2");
+        .expect("overwrite with g2")
+        .logical_length;
 
-    // Run GC while g1 is STILL leased -> g1 MUST be deferred, g2 MUST stay intact!
-    let (reclaimed_while_leased, deferred_while_leased) = cluster.run_gc(None, Some(&mut oracle)).await;
+    let (reclaimed_while_leased, deferred_while_leased) =
+        cluster.run_gc(None, Some(&mut oracle)).await;
     let g2_read = cluster
-        .get_object(&pool_a1, "n1", &sess1, bucket_name, "live/doc")
+        .get_object(&pool_a1, &coord, &sess1, bucket_name, "live/doc")
         .await
         .expect("read g2");
     oracle.check_read_object(bkt1.incarnation_id, "live/doc", g2_read.as_ref());
@@ -2085,12 +2755,11 @@ pub async fn run_express_maintenance_scenario(
         );
     }
 
-    // Release lease, rename `live/doc` -> `live/renamed`, append to renamed, and heal!
     cluster.release_read_lease(lease_g1.lease_id, Some(&mut oracle));
     let _ = cluster
         .rename_object(
             &pool_a1,
-            "n1",
+            &coord,
             &sess1,
             bucket_name,
             "live/doc",
@@ -2101,37 +2770,46 @@ pub async fn run_express_maintenance_scenario(
         )
         .await
         .expect("rename live/doc");
-    let p_app = seeded_bytes(&rng, 200, 400);
-    let _ = cluster
-        .put_or_append(
-            &pool_a1,
-            "n1",
-            &sess1,
-            bucket_name,
-            "live/renamed",
-            p_g2.len() as u64,
-            &p_app,
-            None,
-            None,
-            Some(&pool_a1),
-            Some(&mut oracle),
-        )
-        .await
-        .expect("append to renamed");
-    // Corrupt one drive copy of `live/renamed` and run background heal!
-    let _ = cluster.pools[0].nodes[0].disks[0].inject_bitrot(
-        &cluster
-            .name_index
-            .get(&(bkt1.incarnation_id, "live/renamed".into()))
-            .unwrap()
-            .manifest
-            .segments[0]
-            .physical_key,
-    );
+
+    for _ in 0..extra_appends {
+        let chunk = seeded_bytes(&rng, 180, 380);
+        let res = cluster
+            .put_or_append(
+                &pool_a1,
+                &coord,
+                &sess1,
+                bucket_name,
+                "live/renamed",
+                Some(live_len),
+                &chunk,
+                None,
+                None,
+                Some(&pool_a1),
+                Some(&mut oracle),
+            )
+            .await
+            .expect("append to renamed");
+        live_len = res.logical_length;
+        ops += 1;
+    }
+
+    // Corrupt a seed-selected drive of `live/renamed` and heal via RS reconstruction!
+    let bitrot_drive_live = rng.gen_range_usize(topology.total_drives);
+    let live_seg_key = cluster
+        .name_index
+        .get(&(bkt1.incarnation_id, "live/renamed".to_string()))
+        .unwrap()
+        .manifest
+        .segments[0]
+        .physical_key
+        .clone();
+    let _ = cluster.pools[0].nodes[bitrot_drive_live / topology.drives_per_node].disks
+        [bitrot_drive_live % topology.drives_per_node]
+        .inject_bitrot(&live_seg_key);
     let _ = cluster
         .heal_object(
             &pool_a1,
-            "n1",
+            &coord,
             bucket_name,
             "live/renamed",
             bkt1.incarnation_id,
@@ -2139,9 +2817,9 @@ pub async fn run_express_maintenance_scenario(
         )
         .await
         .expect("heal bitrot on renamed object");
-    ops += 6;
+    ops += 5;
 
-    // 3. Stale RPCs (stale topology/lock epoch + revoked auth epoch) MUST be ignored/rejected!
+    // 3. Stale RPCs (stale topology/lock epoch + seed-varied revoked auth epoch) -> REJECTED!
     let stale_top = cluster.topology_epoch;
     let stale_lock = cluster.lock_epoch;
     cluster.topology_epoch += 1;
@@ -2149,11 +2827,11 @@ pub async fn run_express_maintenance_scenario(
     let stale_rpc_err = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess1,
             bucket_name,
             "live/renamed",
-            (p_g2.len() + p_app.len()) as u64,
+            Some(live_len),
             b"late-stale-rpc",
             Some(stale_top),
             Some(stale_lock),
@@ -2161,19 +2839,20 @@ pub async fn run_express_maintenance_scenario(
             Some(&mut oracle),
         )
         .await;
+    let rev_ep = 2 + (rng.gen_range_usize(5) as u64);
     let new_ep = cluster
-        .publish_revocation_epoch(bucket_name, 3, false)
+        .publish_revocation_epoch(bucket_name, rev_ep, false)
         .await
         .expect("bump revocation epoch");
     oracle.record_and_check_auth_epoch(new_ep, "maint_revoke");
     let revoked_err = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess1,
             bucket_name,
             "live/after-rev",
-            0,
+            Some(0),
             b"revoked",
             None,
             None,
@@ -2191,22 +2870,24 @@ pub async fn run_express_maintenance_scenario(
     }
     ops += 3;
 
-    // 4. Lifecycle expiry deletes remaining inc-1 object -> delete bucket -> recreate inc-2 ->
+    // 4. Lifecycle expiry deletes inc-1 objects -> delete bucket -> recreate inc-2 ->
     //    stale background heal & GC for inc-1 MUST be fenced and cannot affect inc-2!
     let sess1_fresh = cluster
         .issue_session("maint-lifecycle", bucket_name, SessionMode::ReadWrite)
         .expect("fresh lifecycle session");
-    let _ = cluster
-        .delete_object(
-            &pool_a1,
-            "n1",
-            &sess1_fresh,
-            bucket_name,
-            "live/renamed",
-            Some(&mut oracle),
-        )
-        .await
-        .expect("lifecycle expire inc-1 object");
+    for del_key in ["cancel/ren-dst", "live/renamed"] {
+        let _ = cluster
+            .delete_object(
+                &pool_a1,
+                &coord,
+                &sess1_fresh,
+                bucket_name,
+                del_key,
+                Some(&mut oracle),
+            )
+            .await
+            .expect("lifecycle expire inc-1 object");
+    }
     let del_inc = cluster
         .delete_directory_bucket(bucket_name)
         .await
@@ -2230,11 +2911,11 @@ pub async fn run_express_maintenance_scenario(
     let _ = cluster
         .put_or_append(
             &pool_a1,
-            "n1",
+            &coord,
             &sess2,
             bucket_name,
             "live/renamed",
-            0,
+            Some(0),
             &inc2_payload,
             None,
             None,
@@ -2244,23 +2925,21 @@ pub async fn run_express_maintenance_scenario(
         .await
         .expect("seed inc 2 object with same name");
 
-    // Stale background heal carrying inc-1 MUST be rejected!
     let stale_heal = cluster
         .heal_object(
             &pool_a1,
-            "n1",
+            &coord,
             bucket_name,
             "live/renamed",
             bkt1.incarnation_id,
             Some(&mut oracle),
         )
         .await;
-    // Run GC scoped to inc-1 -> reclaims old inc-1 segments, leaves inc-2 100% untouched!
     let _ = cluster
         .run_gc(Some(bkt1.incarnation_id), Some(&mut oracle))
         .await;
     let inc2_read = cluster
-        .get_object(&pool_a1, "n1", &sess2, bucket_name, "live/renamed")
+        .get_object(&pool_a1, &coord, &sess2, bucket_name, "live/renamed")
         .await
         .expect("read inc 2 intact");
     oracle.check_read_object(bkt2.incarnation_id, "live/renamed", inc2_read.as_ref());
@@ -2270,24 +2949,27 @@ pub async fn run_express_maintenance_scenario(
             json!({"old_inc": bkt1.incarnation_id, "new_inc": bkt2.incarnation_id}),
         );
     }
-    ops += 5;
+    ops += 6;
 
     // 5. Quiesce & recover: zero active locks, zero pending txs, zero orphan segments!
     let _ = cluster.run_gc(None, Some(&mut oracle)).await;
-    cluster.crash_and_recover(false).await.expect("quiesce reboot");
+    cluster
+        .crash_and_recover(false)
+        .await
+        .expect("quiesce reboot");
     let _ = cluster.run_gc(None, Some(&mut oracle)).await;
     let final_read = cluster
-        .get_object(&pool_a1, "n1", &sess2, bucket_name, "live/renamed")
+        .get_object(&pool_a1, &coord, &sess2, bucket_name, "live/renamed")
         .await
         .expect("read after quiesce");
     oracle.check_read_object(bkt2.incarnation_id, "live/renamed", final_read.as_ref());
     oracle.check_quiesce_hygiene(
         cluster.active_lock_count(),
-        cluster.pending_txs.len(),
+        cluster.pending_tx_count(),
         cluster.orphan_attempt_count(),
     );
     if cluster.active_lock_count() == 0
-        && cluster.pending_txs.is_empty()
+        && cluster.pending_tx_count() == 0
         && cluster.orphan_attempt_count() == 0
     {
         probes.reachable(

@@ -17,15 +17,18 @@
 //!
 //! Architecture separation:
 //! - [`ExpressSimCluster`] models the distributed RustFS S3 Express storage
-//!   cluster (zonal quorum commit log, sharded name index, stable `object_id`
-//!   manifests, ECStore segment writes over real [`SimDiskIo`] drives, cancel-safe
-//!   sorted dual-key locks, monotonic revocation epochs, AZ-scoped pool bindings,
-//!   fleet capability gates, read leases, and generation-bound GC).
+//!   cluster (zonal quorum `RXWL` WAL + `RXSN` snapshot log, quorum-verified
+//!   crash recovery, GF(2^8) Reed-Solomon erasure-coded segment shards over real
+//!   [`SimDiskIo`] drives shared with [`SimCluster`], cancel-safe sorted
+//!   dual-key locks and `pending_txs` RAII guards, monotonic revocation epochs,
+//!   AZ-scoped pool bindings, fleet capability gates, read leases, and
+//!   generation-bound GC).
 //! - [`ExpressReferenceOracle`] is a completely independent mathematical
 //!   specification ledger that shares ZERO decision functions with
 //!   [`ExpressSimCluster`] and checks every S3 Express invariant independently.
 
-use crate::erasure::sha256_hex;
+use crate::ecstore::SimCluster;
+use crate::erasure::{encode as rs_encode, reconstruct as rs_reconstruct, sha256_hex};
 use crate::oracle::{ConsistencyOracle, InvariantViolation};
 use crate::topology::TopologySpec;
 use bytes::Bytes;
@@ -40,11 +43,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 // ===========================================================================
-// 1. CRC-64/NVME (Reflected Poly 0x9A6C_9329_AC4B_C9B5) + Incremental Combine
+// 1. CRC-64/NVME (0x9A6C_9329_AC4B_C9B5) + Incremental Combine + CRC-32C
 // ===========================================================================
 
 /// Reflected CRC-64/NVME polynomial defined by NVM Express.
 pub const CRC64_NVME_POLY: u64 = 0x9A6C_9329_AC4B_C9B5;
+
+/// Reflected CRC-32C (Castagnoli / iSCSI) polynomial matching RustFS `RXWL`/`RXSN`.
+pub const CRC32C_POLY: u32 = 0x82F6_3B78;
 
 const fn build_crc64_nvme_table() -> [u64; 256] {
     let mut table = [0u64; 256];
@@ -66,7 +72,28 @@ const fn build_crc64_nvme_table() -> [u64; 256] {
     table
 }
 
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
 const CRC64_NVME_TABLE: [u64; 256] = build_crc64_nvme_table();
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
 
 /// Compute standard CRC-64/NVME checksum (init = `!0`, xorout = `!0`).
 pub fn crc64nvme(data: &[u8]) -> u64 {
@@ -74,6 +101,16 @@ pub fn crc64nvme(data: &[u8]) -> u64 {
     for &byte in data {
         let idx = ((crc ^ u64::from(byte)) & 0xFF) as usize;
         crc = CRC64_NVME_TABLE[idx] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Compute standard CRC-32C (Castagnoli / iSCSI) checksum matching RustFS `consensus.rs`.
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = CRC32C_TABLE[idx] ^ (crc >> 8);
     }
     !crc
 }
@@ -107,7 +144,6 @@ pub fn crc64nvme_combine(mut crc1: u64, crc2: u64, mut len2: u64) -> u64 {
     let mut even = [0u64; 64];
     let mut odd = [0u64; 64];
 
-    // Put operator for 1 zero-bit shift into `odd`.
     odd[0] = CRC64_NVME_POLY;
     let mut row = 1u64;
     for slot in odd.iter_mut().skip(1) {
@@ -115,12 +151,10 @@ pub fn crc64nvme_combine(mut crc1: u64, crc2: u64, mut len2: u64) -> u64 {
         row <<= 1;
     }
 
-    // Put operator for 2 zero-bit shifts into `even`, then 4 zero-bit shifts into `odd`.
     gf2_matrix_square_64(&mut even, &odd);
     gf2_matrix_square_64(&mut odd, &even);
 
     loop {
-        // Apply zeros operator for this bit of len2 (starts at 8 zero bits = 1 byte).
         gf2_matrix_square_64(&mut even, &odd);
         if (len2 & 1) != 0 {
             crc1 = gf2_matrix_times_64(&even, crc1);
@@ -144,16 +178,21 @@ pub fn crc64nvme_combine(mut crc1: u64, crc2: u64, mut len2: u64) -> u64 {
 }
 
 // ===========================================================================
-// 2. ALICE-Testable Framed Record Codec (Commit Log, Name Index, Manifests)
+// 2. RustFS-Aligned RXWL (WAL) & RXSN (Snapshot) Framing Codec
 // ===========================================================================
 
-pub const FRAMED_MAGIC: [u8; 4] = *b"RFEX";
-pub const FRAMED_TAIL_MAGIC: [u8; 4] = *b"XFER";
-pub const FRAMED_HEADER_LEN: usize = 32;
-pub const FRAMED_TRAILER_LEN: usize = 12;
+/// WAL record magic matching `rustfs/crates/s3express/src/consensus.rs`.
+pub const WAL_MAGIC: [u8; 4] = *b"RXWL";
+/// WAL record header: `magic(4) + payload_len(4 BE) + term(8 BE) + index(8 BE) + crc32c(4 BE)`.
+pub const WAL_HEADER_LEN: usize = 28;
+/// Snapshot magic matching `rustfs/crates/s3express/src/consensus.rs`.
+pub const SNAP_MAGIC: [u8; 4] = *b"RXSN";
+/// Snapshot header: `magic(4) + crc32c(4 BE)`.
+pub const SNAP_HEADER_LEN: usize = 8;
+/// Upper bound rejecting corrupt length fields without unbounded allocation.
 pub const FRAMED_MAX_RECORD_LEN: usize = 4 * 1024 * 1024;
 
-/// Decoded valid framed record from a durable disk file.
+/// Decoded valid `RXWL` WAL record from a durable disk file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FramedRecord {
     pub index: u64,
@@ -165,21 +204,28 @@ pub struct FramedRecord {
     pub encoded_len: usize,
 }
 
-/// Diagnostic reason a framed record was rejected during crash recovery.
+/// Decoded verified `RXSN` snapshot payload matching RustFS `ZonalSnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZonalSnapshotRecord {
+    pub last_included_term: u64,
+    pub last_included_index: u64,
+    pub state_bytes: Vec<u8>,
+}
+
+/// Diagnostic reason an `RXWL` WAL or `RXSN` snapshot record was rejected on recovery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TornRecordReason {
     TruncatedHeader,
     BadMagic,
     LengthOutOfBounds,
-    HeaderCrcMismatch,
     TruncatedPayload,
-    PayloadCrcMismatch,
-    BadTailMagic,
+    Crc32cMismatch,
+    InvalidSnapshotBody,
     NonMonotonicIndex,
 }
 
-/// Result of decoding a stream of framed records on recovery.
+/// Result of decoding a stream of `RXWL` WAL records on recovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FramedDecodeResult {
     pub records: Vec<FramedRecord>,
@@ -188,34 +234,31 @@ pub struct FramedDecodeResult {
     pub torn_reason: Option<TornRecordReason>,
 }
 
-fn payload_integrity_crc(index: u64, term: u64, payload: &[u8]) -> u64 {
-    let mut header = [0u8; 16];
-    header[..8].copy_from_slice(&index.to_le_bytes());
-    header[8..16].copy_from_slice(&term.to_le_bytes());
-    let c_hdr = crc64nvme(&header);
-    let c_pay = crc64nvme(payload);
-    crc64nvme_combine(c_hdr, c_pay, payload.len() as u64)
+fn wal_crc32c(payload_len: u32, term: u64, index: u64, payload: &[u8]) -> u32 {
+    let mut input = Vec::with_capacity(20 + payload.len());
+    input.extend_from_slice(&payload_len.to_be_bytes());
+    input.extend_from_slice(&term.to_be_bytes());
+    input.extend_from_slice(&index.to_be_bytes());
+    input.extend_from_slice(payload);
+    crc32c(&input)
 }
 
-/// Encode a single framed record with explicit magic, length, index, term,
-/// header CRC-64/NVME, payload, payload CRC-64/NVME, and tail magic.
+/// Encode a single `RXWL` WAL record matching RustFS `consensus::encode_wal_record`:
+/// `[RXWL: 4B][payload_len: 4B BE][term: 8B BE][index: 8B BE][crc32c: 4B BE][payload: N]`.
 pub fn encode_framed_record(index: u64, term: u64, payload: &[u8]) -> Vec<u8> {
-    let len_u32 = u32::try_from(payload.len()).expect("framed payload fits in u32");
-    let mut out = Vec::with_capacity(FRAMED_HEADER_LEN + payload.len() + FRAMED_TRAILER_LEN);
-    out.extend_from_slice(&FRAMED_MAGIC);
-    out.extend_from_slice(&len_u32.to_le_bytes());
-    out.extend_from_slice(&index.to_le_bytes());
-    out.extend_from_slice(&term.to_le_bytes());
-    let hdr_crc = crc64nvme(&out[..24]);
-    out.extend_from_slice(&hdr_crc.to_le_bytes());
+    let len_u32 = u32::try_from(payload.len()).expect("WAL payload fits in u32");
+    let crc = wal_crc32c(len_u32, term, index, payload);
+    let mut out = Vec::with_capacity(WAL_HEADER_LEN + payload.len());
+    out.extend_from_slice(&WAL_MAGIC);
+    out.extend_from_slice(&len_u32.to_be_bytes());
+    out.extend_from_slice(&term.to_be_bytes());
+    out.extend_from_slice(&index.to_be_bytes());
+    out.extend_from_slice(&crc.to_be_bytes());
     out.extend_from_slice(payload);
-    let pay_crc = payload_integrity_crc(index, term, payload);
-    out.extend_from_slice(&pay_crc.to_le_bytes());
-    out.extend_from_slice(&FRAMED_TAIL_MAGIC);
     out
 }
 
-/// Decode a contiguous stream of framed records, strictly rejecting any torn,
+/// Decode a contiguous stream of `RXWL` WAL records, stopping at the first torn,
 /// truncated, zeroed, corrupted, or non-monotonic record without panicking.
 pub fn decode_framed_stream(raw: &[u8]) -> FramedDecodeResult {
     let mut records = Vec::new();
@@ -224,7 +267,7 @@ pub fn decode_framed_stream(raw: &[u8]) -> FramedDecodeResult {
 
     while pos < raw.len() {
         let remaining = raw.len() - pos;
-        if remaining < FRAMED_HEADER_LEN {
+        if remaining < WAL_HEADER_LEN {
             return FramedDecodeResult {
                 records,
                 valid_prefix_bytes: pos,
@@ -232,8 +275,8 @@ pub fn decode_framed_stream(raw: &[u8]) -> FramedDecodeResult {
                 torn_reason: Some(TornRecordReason::TruncatedHeader),
             };
         }
-        let hdr = &raw[pos..pos + FRAMED_HEADER_LEN];
-        if hdr[0..4] != FRAMED_MAGIC {
+        let hdr = &raw[pos..pos + WAL_HEADER_LEN];
+        if hdr[0..4] != WAL_MAGIC {
             return FramedDecodeResult {
                 records,
                 valid_prefix_bytes: pos,
@@ -241,19 +284,11 @@ pub fn decode_framed_stream(raw: &[u8]) -> FramedDecodeResult {
                 torn_reason: Some(TornRecordReason::BadMagic),
             };
         }
-        let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        let index = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let term = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-        let stored_hdr_crc = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
-        let expected_hdr_crc = crc64nvme(&hdr[..24]);
-        if stored_hdr_crc != expected_hdr_crc {
-            return FramedDecodeResult {
-                records,
-                valid_prefix_bytes: pos,
-                torn_at_offset: Some(pos),
-                torn_reason: Some(TornRecordReason::HeaderCrcMismatch),
-            };
-        }
+        let payload_len = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let term = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+        let index = u64::from_be_bytes(hdr[16..24].try_into().unwrap());
+        let stored_crc = u32::from_be_bytes(hdr[24..28].try_into().unwrap());
+
         if payload_len > FRAMED_MAX_RECORD_LEN {
             return FramedDecodeResult {
                 records,
@@ -262,10 +297,7 @@ pub fn decode_framed_stream(raw: &[u8]) -> FramedDecodeResult {
                 torn_reason: Some(TornRecordReason::LengthOutOfBounds),
             };
         }
-        let Some(record_total) = payload_len
-            .checked_add(FRAMED_HEADER_LEN)
-            .and_then(|v| v.checked_add(FRAMED_TRAILER_LEN))
-        else {
+        let Some(record_total) = payload_len.checked_add(WAL_HEADER_LEN) else {
             return FramedDecodeResult {
                 records,
                 valid_prefix_bytes: pos,
@@ -281,26 +313,14 @@ pub fn decode_framed_stream(raw: &[u8]) -> FramedDecodeResult {
                 torn_reason: Some(TornRecordReason::TruncatedPayload),
             };
         }
-        let payload_start = pos + FRAMED_HEADER_LEN;
-        let payload_end = payload_start + payload_len;
-        let payload = &raw[payload_start..payload_end];
-        let stored_pay_crc =
-            u64::from_le_bytes(raw[payload_end..payload_end + 8].try_into().unwrap());
-        let expected_pay_crc = payload_integrity_crc(index, term, payload);
-        if stored_pay_crc != expected_pay_crc {
+        let payload = &raw[pos + WAL_HEADER_LEN..pos + record_total];
+        let actual_crc = wal_crc32c(payload_len as u32, term, index, payload);
+        if actual_crc != stored_crc {
             return FramedDecodeResult {
                 records,
                 valid_prefix_bytes: pos,
                 torn_at_offset: Some(pos),
-                torn_reason: Some(TornRecordReason::PayloadCrcMismatch),
-            };
-        }
-        if raw[payload_end + 8..payload_end + 12] != FRAMED_TAIL_MAGIC {
-            return FramedDecodeResult {
-                records,
-                valid_prefix_bytes: pos,
-                torn_at_offset: Some(pos),
-                torn_reason: Some(TornRecordReason::BadTailMagic),
+                torn_reason: Some(TornRecordReason::Crc32cMismatch),
             };
         }
         if index <= last_index {
@@ -332,8 +352,36 @@ pub fn decode_framed_stream(raw: &[u8]) -> FramedDecodeResult {
     }
 }
 
+/// Encode an `RXSN` snapshot matching RustFS `consensus::encode_snapshot`:
+/// `[RXSN: 4B][crc32c: 4B BE][json_body: N]`.
+pub fn encode_snapshot_record(snap: &ZonalSnapshotRecord) -> Vec<u8> {
+    let body = serde_json::to_vec(snap).expect("serialize ZonalSnapshotRecord");
+    let crc = crc32c(&body);
+    let mut out = Vec::with_capacity(SNAP_HEADER_LEN + body.len());
+    out.extend_from_slice(&SNAP_MAGIC);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decode and CRC32C-verify an `RXSN` snapshot without panicking on torn/corrupt bytes.
+pub fn decode_snapshot_record(raw: &[u8]) -> Result<ZonalSnapshotRecord, TornRecordReason> {
+    if raw.len() < SNAP_HEADER_LEN {
+        return Err(TornRecordReason::TruncatedHeader);
+    }
+    if raw[0..4] != SNAP_MAGIC {
+        return Err(TornRecordReason::BadMagic);
+    }
+    let stored_crc = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+    let body = &raw[SNAP_HEADER_LEN..];
+    if crc32c(body) != stored_crc {
+        return Err(TornRecordReason::Crc32cMismatch);
+    }
+    serde_json::from_slice(body).map_err(|_| TornRecordReason::InvalidSnapshotBody)
+}
+
 // ===========================================================================
-// 3. Domain Types for S3 Express One Zone
+// 3. Domain Types & Protocol Limits for S3 Express One Zone
 // ===========================================================================
 
 /// Capability flags mirroring `cluster/fleet_capabilities.rs`.
@@ -345,6 +393,12 @@ pub const EXPRESS_SESSION_TTL_MS: i64 = 300_000;
 
 /// Inline storage threshold used to exercise inline -> immutable-segment promotion.
 pub const EXPRESS_INLINE_THRESHOLD_BYTES: usize = 512;
+
+/// Cumulative part/append segment limit enforced by AWS S3 Express (`TooManyParts`).
+pub const MAX_EXPRESS_PARTS: usize = 10_000;
+
+/// Single-write payload limit enforced by AWS S3 Express (`EntityTooLarge`, 5 GiB).
+pub const MAX_SINGLE_WRITE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// Number of key-range shards in the per-bucket zonal name index.
 pub const NAME_INDEX_SHARDS: usize = 4;
@@ -402,7 +456,7 @@ pub struct SessionCredential {
     pub signing_key_epoch: u64,
 }
 
-/// Immutable physical segment descriptor inside an object's content manifest.
+/// Immutable physical erasure-coded segment descriptor inside an object's manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentDescriptor {
     pub segment_id: u64,
@@ -416,6 +470,10 @@ pub struct SegmentDescriptor {
     pub physical_key: String,
     pub encryption_nonce: String,
     pub inline: bool,
+    pub data_shards: usize,
+    pub parity_shards: usize,
+    /// Per-drive Reed-Solomon shard SHA-256 digests (`len == data_shards + parity_shards`).
+    pub shard_hashes: Vec<String>,
 }
 
 /// Complete manifest for a directory bucket object generation.
@@ -425,6 +483,7 @@ pub struct ObjectManifest {
     pub bucket_incarnation: u64,
     pub content_generation: u64,
     pub logical_length: u64,
+    pub cumulative_parts: usize,
     pub segments: Vec<SegmentDescriptor>,
     pub full_crc64nvme: u64,
     pub full_sha256: String,
@@ -466,12 +525,61 @@ pub struct IdempotencyRecord {
     pub outcome: RenameDecisionOutcome,
 }
 
-/// Preconditions evaluated atomically during RenameObject.
+/// All 8 AWS S3 Express `RenameObject` conditional headers (4 destination + 4 source).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenameConditions {
-    pub if_none_match_dst: bool,
-    pub dst_if_match_etag: Option<String>,
-    pub src_if_match_etag: Option<String>,
+    // Destination preconditions (4):
+    pub dst_if_match: Option<String>,
+    pub dst_if_none_match: Option<String>,
+    pub dst_if_modified_since_ms: Option<i64>,
+    pub dst_if_unmodified_since_ms: Option<i64>,
+    // Source preconditions (4):
+    pub src_if_match: Option<String>,
+    pub src_if_none_match: Option<String>,
+    pub src_if_modified_since_ms: Option<i64>,
+    pub src_if_unmodified_since_ms: Option<i64>,
+}
+
+/// Validate AWS S3 Express `ClientToken`: 1..=64 bytes, visible ASCII `33..=126`.
+pub fn validate_client_token(token: &str) -> Result<(), ExpressError> {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(ExpressError::InvalidClientToken(format!(
+            "ClientToken length {} must be in 1..=64",
+            bytes.len()
+        )));
+    }
+    if !bytes.iter().all(|&b| (33..=126).contains(&b)) {
+        return Err(ExpressError::InvalidClientToken(
+            "ClientToken must contain only visible ASCII bytes 33..=126".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Normalize quoted or unquoted ETag strings for comparison.
+fn normalize_etag(raw: &str) -> &str {
+    raw.trim().trim_matches('"')
+}
+
+/// Validate single-write byte length (`<= 5 GiB`) and cumulative part count (`<= 10,000`).
+pub fn validate_write_limits(
+    declared_write_bytes: u64,
+    resulting_parts: usize,
+) -> Result<(), ExpressError> {
+    if declared_write_bytes > MAX_SINGLE_WRITE_BYTES {
+        return Err(ExpressError::EntityTooLarge {
+            size: declared_write_bytes,
+            max: MAX_SINGLE_WRITE_BYTES,
+        });
+    }
+    if resulting_parts > MAX_EXPRESS_PARTS {
+        return Err(ExpressError::TooManyParts {
+            parts: resulting_parts,
+            max: MAX_EXPRESS_PARTS,
+        });
+    }
+    Ok(())
 }
 
 /// Active read lease pinning a specific object generation and its physical segments.
@@ -523,7 +631,7 @@ pub enum ZonalCommand {
         key: String,
         manifest: ObjectManifest,
         attempt_id: String,
-        offset: u64,
+        write_offset: Option<u64>,
         replaced_attempts: Vec<GcReclaimEntry>,
     },
     RenameCommit {
@@ -574,20 +682,48 @@ pub enum ExpressError {
     AuthWrongIncarnation(String),
     AuthReadOnlyDenied(String),
     AuthPolicyStaleFailClosed(String),
-    OffsetMismatch { expected: u64, got: u64 },
-    QuorumNotMet { healthy: usize, required: usize },
-    ResponseDroppedIndeterminate { attempt_id: String, log_index: u64 },
+    InvalidWriteOffset {
+        expected: u64,
+        got: u64,
+    },
+    TooManyParts {
+        parts: usize,
+        max: usize,
+    },
+    EntityTooLarge {
+        size: u64,
+        max: u64,
+    },
+    InvalidRequest(String),
+    InvalidClientToken(String),
+    QuorumNotMet {
+        healthy: usize,
+        required: usize,
+    },
+    ResponseDroppedIndeterminate {
+        attempt_id: String,
+        log_index: u64,
+    },
     CrashInjected(CrashPoint),
     PreconditionFailed(String),
     IdempotencyConflict(String),
     NotFound(String),
     BucketNotEmpty(String),
-    CrossAzForbidden { bucket_az: String, target_az: String },
+    CrossAzForbidden {
+        bucket_az: String,
+        target_az: String,
+    },
     ZoneCapacityExhausted(String),
     CannotDecommissionLastZonePool(String),
-    StaleFenceRejected { expected_epoch: u64, got_epoch: u64 },
+    StaleFenceRejected {
+        expected_epoch: u64,
+        got_epoch: u64,
+    },
     CapabilityNotReady(String),
-    OldNodeBlocked { node_version: u32, min_read_version: u32 },
+    OldNodeBlocked {
+        node_version: u32,
+        min_read_version: u32,
+    },
     CorruptedPayload(String),
     LockContention(String),
 }
@@ -660,9 +796,9 @@ struct OracleIdempotencyEntry {
 /// Independent mathematical reference oracle for S3 Express One Zone invariants.
 ///
 /// Tracks committed ground-truth objects, indeterminate operations, per-offset
-/// append uniqueness, atomic rename dual-key transitions, revocation/incarnation
-/// auth intervals, AZ isolation, capability monotonicity, framed record digests,
-/// and GC ref-count safety.
+/// append uniqueness keyed on `(bucket_incarnation, key, generation, offset)`,
+/// atomic rename dual-key transitions, revocation/incarnation auth intervals,
+/// AZ isolation, capability monotonicity, framed record digests, and GC safety.
 #[derive(Clone, Debug)]
 pub struct ExpressReferenceOracle {
     /// Active bucket incarnations: `bucket_name -> (incarnation_id, az, allowed_pools)`.
@@ -671,9 +807,13 @@ pub struct ExpressReferenceOracle {
     retired_incarnations: BTreeSet<(String, u64)>,
     /// Ground-truth committed objects keyed by `(bucket_incarnation, key)`.
     committed_objects: BTreeMap<(u64, String), OracleObjectState>,
-    /// Committed non-empty appends indexed by `(bucket_incarnation, object_id, offset) -> attempt_id`.
-    committed_offsets: BTreeMap<(u64, ObjectId, u64), String>,
-    /// Indeterminate pending mutations that may or may not have committed before a crash/reply drop.
+    /// Base object creation generation per `(bucket_incarnation, key)` incremented
+    /// ONLY on explicit overwrite (`write_offset: None`), delete, or rename-out, so
+    /// concurrent `write_offset: Some(0)` creates share the exact same key tuple!
+    key_object_generation: BTreeMap<(u64, String), u64>,
+    /// Committed offset winners indexed by `(bucket_incarnation, key, generation, offset) -> attempt_id`.
+    committed_offsets: BTreeMap<(u64, String, u64, u64), String>,
+    /// Indeterminate pending mutations that may or may not have committed before crash/reply drop.
     indeterminate_objects: BTreeMap<(u64, String), Vec<OracleObjectState>>,
     /// Idempotency token ledger: `(bucket_incarnation, caller, token) -> entry`.
     idempotency: BTreeMap<(u64, String, String), OracleIdempotencyEntry>,
@@ -703,6 +843,7 @@ impl ExpressReferenceOracle {
             buckets: BTreeMap::new(),
             retired_incarnations: BTreeSet::new(),
             committed_objects: BTreeMap::new(),
+            key_object_generation: BTreeMap::new(),
             committed_offsets: BTreeMap::new(),
             indeterminate_objects: BTreeMap::new(),
             idempotency: BTreeMap::new(),
@@ -813,6 +954,8 @@ impl ExpressReferenceOracle {
             .retain(|(inc, _), _| *inc != incarnation_id);
         self.indeterminate_objects
             .retain(|(inc, _), _| *inc != incarnation_id);
+        self.key_object_generation
+            .retain(|(inc, _), _| *inc != incarnation_id);
     }
 
     pub fn record_encryption_nonce(&mut self, attempt_id: &str, nonce: &str) {
@@ -824,15 +967,28 @@ impl ExpressReferenceOracle {
                 format!("encryption nonce {nonce} reused across write attempts"),
             );
         } else {
-            self.pass(
-                "unique_encryption_nonce",
-                json!({"attempt_id": attempt_id}),
-            );
+            self.pass("unique_encryption_nonce", json!({"attempt_id": attempt_id}));
         }
     }
 
-    /// Record a committed PUT (offset == 0) or streaming Append and check:
-    /// - Single winner per `(object_id, offset)` for non-empty appends (no double-append!)
+    fn current_key_generation(&self, bucket_incarnation: u64, key: &str) -> u64 {
+        self.key_object_generation
+            .get(&(bucket_incarnation, key.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_key_generation(&mut self, bucket_incarnation: u64, key: &str) -> u64 {
+        let next = self.current_key_generation(bucket_incarnation, key) + 1;
+        self.key_object_generation
+            .insert((bucket_incarnation, key.to_string()), next);
+        next
+    }
+
+    /// Record a committed overwrite `PutObject` (`write_offset == None`) or
+    /// offset-checked `AppendObject` (`write_offset == Some(offset)`), enforcing:
+    /// - Single winner per `(bucket_incarnation, key, generation, offset)` including
+    ///   concurrent `Some(0)` create-only appends (even with different `ObjectId`s!)
     /// - Strict offset continuity (`offset == prev.payload.len()`)
     /// - Exact incremental `crc64nvme_combine` and full `sha256` match
     #[allow(clippy::too_many_arguments)]
@@ -842,7 +998,7 @@ impl ExpressReferenceOracle {
         key: &str,
         object_id: ObjectId,
         content_generation: u64,
-        offset: u64,
+        write_offset: Option<u64>,
         delta: &[u8],
         attempt_id: &str,
         reported_crc64: u64,
@@ -851,25 +1007,42 @@ impl ExpressReferenceOracle {
         last_modified_ms: i64,
         encryption_key_id: &str,
     ) {
-        if !delta.is_empty() {
-            let off_key = (bucket_incarnation, object_id.clone(), offset);
-            if let Some(prev_attempt) = self.committed_offsets.get(&off_key) {
+        let map_key = (bucket_incarnation, key.to_string());
+
+        let is_overwrite_put = write_offset.is_none();
+        if is_overwrite_put {
+            self.bump_key_generation(bucket_incarnation, key);
+        } else if let Some(offset) = write_offset {
+            let key_gen = self.current_key_generation(bucket_incarnation, key);
+            if offset == 0 || !delta.is_empty() {
+                let off_key = (bucket_incarnation, key.to_string(), key_gen, offset);
+                if let Some(prev_attempt) = self.committed_offsets.get(&off_key) {
+                    self.fail(
+                        "single_append_winner_per_offset",
+                        format!("{bucket_incarnation}/{key}@gen{key_gen}:{offset}"),
+                        format!(
+                            "double-append detected at offset {offset} for ({bucket_incarnation}, {key}, gen={key_gen}): prior attempt {prev_attempt}, new attempt {attempt_id}"
+                        ),
+                    );
+                    return;
+                }
+                self.committed_offsets
+                    .insert(off_key, attempt_id.to_string());
+            }
+        }
+
+        let offset_val = write_offset.unwrap_or(0);
+        let mut next_payload = if is_overwrite_put {
+            Vec::new()
+        } else if offset_val == 0 {
+            if self.committed_objects.contains_key(&map_key) {
                 self.fail(
-                    "single_append_winner_per_offset",
-                    format!("{bucket_incarnation}/{key}@{offset}"),
-                    format!(
-                        "double-append detected at offset {offset} for {}: prior attempt {prev_attempt}, new attempt {attempt_id}",
-                        object_id.0
-                    ),
+                    "append_offset_zero_create_only",
+                    key,
+                    "write_offset=Some(0) committed over an already-existing key",
                 );
                 return;
             }
-            self.committed_offsets
-                .insert(off_key, attempt_id.to_string());
-        }
-
-        let map_key = (bucket_incarnation, key.to_string());
-        let mut next_payload = if offset == 0 {
             Vec::new()
         } else {
             let prev_opt = self.committed_objects.get(&map_key).cloned();
@@ -885,12 +1058,12 @@ impl ExpressReferenceOracle {
                             ),
                         );
                     }
-                    if prev.payload.len() as u64 != offset {
+                    if prev.payload.len() as u64 != offset_val {
                         self.fail(
                             "append_offset_continuity",
                             key,
                             format!(
-                                "committed append at offset {offset} != current length {}",
+                                "committed append at offset {offset_val} != current length {}",
                                 prev.payload.len()
                             ),
                         );
@@ -901,7 +1074,7 @@ impl ExpressReferenceOracle {
                     self.fail(
                         "append_offset_continuity",
                         key,
-                        format!("committed non-zero append offset {offset} on missing key"),
+                        format!("committed non-zero append offset {offset_val} on missing key"),
                     );
                     Vec::new()
                 }
@@ -926,18 +1099,20 @@ impl ExpressReferenceOracle {
         } else {
             self.pass(
                 "append_crc64nvme_exact",
-                json!({"key": key, "offset": offset, "len": next_payload.len()}),
+                json!({"key": key, "offset": write_offset, "len": next_payload.len()}),
             );
         }
         if reported_sha256 != expected_full_sha {
             self.fail(
                 "append_sha256_exact",
                 key,
-                format!("SHA-256 mismatch: reported={reported_sha256}, expected={expected_full_sha}"),
+                format!(
+                    "SHA-256 mismatch: reported={reported_sha256}, expected={expected_full_sha}"
+                ),
             );
         }
 
-        let mut live_attempts = if offset == 0 {
+        let mut live_attempts = if is_overwrite_put || offset_val == 0 {
             BTreeSet::new()
         } else {
             self.committed_objects
@@ -974,7 +1149,7 @@ impl ExpressReferenceOracle {
         key: &str,
         object_id: ObjectId,
         content_generation: u64,
-        offset: u64,
+        write_offset: Option<u64>,
         delta: &[u8],
         attempt_id: &str,
         etag: &str,
@@ -982,7 +1157,7 @@ impl ExpressReferenceOracle {
         encryption_key_id: &str,
     ) {
         let map_key = (bucket_incarnation, key.to_string());
-        let mut next_payload = if offset == 0 {
+        let mut next_payload = if write_offset.is_none() || write_offset == Some(0) {
             Vec::new()
         } else {
             self.committed_objects
@@ -993,11 +1168,14 @@ impl ExpressReferenceOracle {
         next_payload.extend_from_slice(delta);
         let full_crc = crc64nvme(&next_payload);
         let full_sha = sha256_hex(&next_payload);
-        let mut live_attempts = self
-            .committed_objects
-            .get(&map_key)
-            .map(|s| s.live_attempts.clone())
-            .unwrap_or_default();
+        let mut live_attempts = if write_offset.is_none() || write_offset == Some(0) {
+            BTreeSet::new()
+        } else {
+            self.committed_objects
+                .get(&map_key)
+                .map(|s| s.live_attempts.clone())
+                .unwrap_or_default()
+        };
         live_attempts.insert(attempt_id.to_string());
         self.indeterminate_objects
             .entry(map_key)
@@ -1031,8 +1209,9 @@ impl ExpressReferenceOracle {
                 .into_iter()
                 .find(|c| c.content_generation == observed_generation)
         {
+            let key_gen = self.current_key_generation(bucket_incarnation, key);
             self.committed_offsets.insert(
-                (bucket_incarnation, matched.object_id.clone(), offset),
+                (bucket_incarnation, key.to_string(), key_gen, offset),
                 attempt_id.to_string(),
             );
             self.committed_objects.insert(map_key, matched);
@@ -1069,11 +1248,7 @@ impl ExpressReferenceOracle {
         }
 
         if let Some(token) = client_token {
-            let tk = (
-                bucket_incarnation,
-                caller.to_string(),
-                token.to_string(),
-            );
+            let tk = (bucket_incarnation, caller.to_string(), token.to_string());
             if let Some(existing) = self.idempotency.get(&tk) {
                 if existing.fingerprint != fingerprint {
                     self.fail(
@@ -1085,7 +1260,6 @@ impl ExpressReferenceOracle {
                         ),
                     );
                 }
-                // Replayed same token must NOT alter already-committed state.
                 return;
             }
         }
@@ -1110,6 +1284,10 @@ impl ExpressReferenceOracle {
                 },
             );
         }
+        if src_key != dst_key {
+            self.bump_key_generation(bucket_incarnation, src_key);
+            self.bump_key_generation(bucket_incarnation, dst_key);
+        }
         self.committed_objects.insert(dst_map, moved);
     }
 
@@ -1118,6 +1296,7 @@ impl ExpressReferenceOracle {
             .remove(&(bucket_incarnation, key.to_string()));
         self.indeterminate_objects
             .remove(&(bucket_incarnation, key.to_string()));
+        self.bump_key_generation(bucket_incarnation, key);
     }
 
     /// Independently verify a `GetObject` observation against committed ground truth.
@@ -1219,9 +1398,8 @@ impl ExpressReferenceOracle {
         }
     }
 
-    /// Verify a single-page LIST snapshot has zero split-view duplicates
-    /// (same `object_id` never appears under both old and new key) and matches
-    /// the committed reference view exactly.
+    /// Verify a single-page LIST snapshot has zero split-view duplicates and
+    /// matches the committed reference view exactly.
     pub fn check_single_page_list(
         &mut self,
         bucket_incarnation: u64,
@@ -1424,12 +1602,7 @@ impl ExpressReferenceOracle {
     }
 
     /// Record a durably committed framed record (`fsync_file` + `fsync_dir` completed).
-    pub fn record_durable_framed_commit(
-        &mut self,
-        stream: &str,
-        index: u64,
-        payload: &[u8],
-    ) {
+    pub fn record_durable_framed_commit(&mut self, stream: &str, index: u64, payload: &[u8]) {
         self.durable_framed_records.insert(
             (stream.to_string(), index),
             (sha256_hex(payload), crc64nvme(payload)),
@@ -1451,7 +1624,10 @@ impl ExpressReferenceOracle {
                 self.fail(
                     "torn_record_rejected",
                     format!("{stream}#{}", rec.index),
-                    format!("torn/un-fsynced record index {} was accepted as committed", rec.index),
+                    format!(
+                        "torn/un-fsynced record index {} was accepted as committed",
+                        rec.index
+                    ),
                 );
             }
             by_idx.insert(rec.index, (&rec.payload_sha256, rec.payload_crc64));
@@ -1485,6 +1661,36 @@ impl ExpressReferenceOracle {
         );
     }
 
+    /// Independently verify ALICE atomic old-or-new recovery (for dropped `fsync_file`
+    /// or dropped `fsync_dir` under `AliceOutOfOrder`): recovered records must either
+    /// match the committed prefix OR include the complete uncorrupted `allowed_new` record.
+    pub fn check_framed_recovery_old_or_new(
+        &mut self,
+        stream: &str,
+        recovered: &[FramedRecord],
+        allowed_new: (u64, &[u8]),
+    ) {
+        let (new_idx, new_body) = allowed_new;
+        let new_sha = sha256_hex(new_body);
+        let new_crc = crc64nvme(new_body);
+
+        for rec in recovered {
+            if rec.index == new_idx
+                && (rec.payload_sha256 != new_sha || rec.payload_crc64 != new_crc)
+            {
+                self.fail(
+                    "torn_record_rejected",
+                    format!("{stream}#{new_idx}"),
+                    format!(
+                        "corrupted/torn record #{new_idx} accepted: got ({}, {:#x}) != ({new_sha}, {new_crc:#x})",
+                        rec.payload_sha256, rec.payload_crc64
+                    ),
+                );
+            }
+        }
+        self.check_framed_recovery(stream, recovered, &BTreeSet::new());
+    }
+
     pub fn record_read_lease_acquired(
         &mut self,
         lease_id: u64,
@@ -1508,9 +1714,10 @@ impl ExpressReferenceOracle {
             st.bucket_incarnation == bucket_incarnation
                 && st.live_attempts.contains(deleted_attempt_id)
         });
-        let is_leased = self.leased_attempts.values().any(|set| {
-            set.contains(&(bucket_incarnation, deleted_attempt_id.to_string()))
-        });
+        let is_leased = self
+            .leased_attempts
+            .values()
+            .any(|set| set.contains(&(bucket_incarnation, deleted_attempt_id.to_string())));
         if is_live || is_leased {
             self.fail(
                 "gc_never_deletes_live_or_leased",
@@ -1527,7 +1734,7 @@ impl ExpressReferenceOracle {
         }
     }
 
-    /// Verify zero leaked locks, zero pending transactions, and zero orphan physical segments at quiesce.
+    /// Verify zero leaked locks, zero pending transactions, and zero orphan segments at quiesce.
     pub fn check_quiesce_hygiene(
         &mut self,
         active_locks: usize,
@@ -1556,7 +1763,9 @@ impl ExpressReferenceOracle {
             self.fail(
                 "zero_orphan_segments",
                 "quiesce",
-                format!("{orphan_attempts} unreferenced orphan segment attempts remained after GC quiesce"),
+                format!(
+                    "{orphan_attempts} unreferenced orphan segment attempts remained after GC quiesce"
+                ),
             );
         } else {
             self.pass("zero_orphan_segments", json!({"orphan_attempts": 0}));
@@ -1565,10 +1774,11 @@ impl ExpressReferenceOracle {
 }
 
 // ===========================================================================
-// 5. Simulated S3 Express Cluster (Zonal Quorum Log, EC Drives, Locks, GC)
+// 5. Simulated S3 Express Cluster (Quorum RXWL/RXSN, Reed-Solomon EC, Guards)
 // ===========================================================================
 
 type ActiveZonalLocks = Arc<Mutex<BTreeMap<(u64, String), (String, u64)>>>;
+type PendingTxSet = Arc<Mutex<BTreeSet<String>>>;
 
 /// Cancel-safe RAII lock guard for zonal locks; dropping the future at ANY
 /// `.await` yield boundary synchronously releases every acquired key lock!
@@ -1581,13 +1791,36 @@ impl Drop for ExpressLockGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.locks.lock() {
             for (k, owner, fence) in self.held.drain(..) {
-                if map
-                    .get(&k)
-                    .is_some_and(|(o, f)| o == &owner && *f == fence)
-                {
+                if map.get(&k).is_some_and(|(o, f)| o == &owner && *f == fence) {
                     map.remove(&k);
                 }
             }
+        }
+    }
+}
+
+/// Cancel-safe RAII transaction guard; dropping an in-flight `put_or_append` or
+/// `rename_object` future at ANY `.await` boundary synchronously removes `tx_id`
+/// from `pending_txs`, preventing transaction leaks on async cancellation!
+struct PendingTxGuard {
+    pending: PendingTxSet,
+    tx_id: String,
+}
+
+impl PendingTxGuard {
+    fn enter(pending: PendingTxSet, tx_id: String) -> Self {
+        pending
+            .lock()
+            .expect("pending_txs lock poisoned")
+            .insert(tx_id.clone());
+        Self { pending, tx_id }
+    }
+}
+
+impl Drop for PendingTxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.pending.lock() {
+            set.remove(&self.tx_id);
         }
     }
 }
@@ -1617,22 +1850,15 @@ pub struct ExpressNode {
 
 impl ExpressNode {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn from_disks(
         node_id: String,
         pool_uuid: PoolUuid,
         az: String,
-        drives_per_node: usize,
-        rng: &SimRng,
+        disks: Vec<SimDiskIo>,
         now_ms: i64,
         binary_version: u32,
         capabilities: u32,
     ) -> Self {
-        let mut disks = Vec::with_capacity(drives_per_node);
-        for d in 0..drives_per_node {
-            let disk_id = format!("{}:{}:d{d}", pool_uuid.0, node_id);
-            let disk = SimDiskIo::new(disk_id.clone(), rng.fork(&disk_id));
-            disks.push(disk);
-        }
         Self {
             node_id,
             pool_uuid,
@@ -1652,6 +1878,34 @@ impl ExpressNode {
             read_cache: BTreeMap::new(),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        node_id: String,
+        pool_uuid: PoolUuid,
+        az: String,
+        drives_per_node: usize,
+        rng: &SimRng,
+        now_ms: i64,
+        binary_version: u32,
+        capabilities: u32,
+    ) -> Self {
+        let mut disks = Vec::with_capacity(drives_per_node);
+        for d in 0..drives_per_node {
+            let disk_id = format!("{}:{}:d{d}", pool_uuid.0, node_id);
+            let disk = SimDiskIo::new(disk_id.clone(), rng.fork(&disk_id));
+            disks.push(disk);
+        }
+        Self::from_disks(
+            node_id,
+            pool_uuid,
+            az,
+            disks,
+            now_ms,
+            binary_version,
+            capabilities,
+        )
+    }
 }
 
 /// Simulated AZ-scoped storage pool with persistent [`PoolUuid`].
@@ -1666,18 +1920,21 @@ pub struct ExpressPool {
 }
 
 impl ExpressPool {
-    pub fn set_offline_drives(&self, offline_count: usize) {
-        let mut rem = offline_count;
+    /// Take offline the exact global drive indices in `offline_indices` (`0..total_drives`),
+    /// bringing all other drives in this pool online.
+    pub fn set_offline_drive_indices(&self, offline_indices: &BTreeSet<usize>) {
+        let mut global_idx = 0usize;
         for node in &self.nodes {
             for disk in &node.disks {
-                if rem > 0 {
-                    disk.set_offline(true);
-                    rem -= 1;
-                } else {
-                    disk.set_offline(false);
-                }
+                disk.set_offline(offline_indices.contains(&global_idx));
+                global_idx += 1;
             }
         }
+    }
+
+    pub fn set_offline_drives(&self, offline_count: usize) {
+        let indices: BTreeSet<usize> = (0..offline_count).collect();
+        self.set_offline_drive_indices(&indices);
     }
 
     pub fn set_all_drives_capacity(&self, capacity_bytes: Option<u64>) {
@@ -1702,7 +1959,10 @@ pub fn key_name_shard(key: &str) -> usize {
     (crc64nvme(key.as_bytes()) as usize) % NAME_INDEX_SHARDS
 }
 
-async fn fsync_dir_chain(disk: &SimDiskIo, dir: &str) -> Result<(), rustfs_dst_runtime::disk::DiskError> {
+async fn fsync_dir_chain(
+    disk: &SimDiskIo,
+    dir: &str,
+) -> Result<(), rustfs_dst_runtime::disk::DiskError> {
     let mut cur = dir;
     loop {
         disk.fsync_dir(cur).await?;
@@ -1739,8 +1999,103 @@ pub async fn write_durable_atomic(
     Ok(())
 }
 
-/// Simulated S3 Express One Zone distributed cluster backed by `SimDiskIo`,
-/// `SimClock`, `SimRng`, `CrashRegistry`, and `ProbeRegistry`.
+/// Evaluate all 8 AWS S3 Express `RenameObject` conditional headers (4 source + 4 destination).
+fn check_rename_conditions(
+    src_entry: &NameIndexEntry,
+    dst_entry: Option<&NameIndexEntry>,
+    conditions: &RenameConditions,
+) -> Result<(), ExpressError> {
+    let src_etag = normalize_etag(&src_entry.manifest.etag);
+    let src_lm = src_entry.manifest.last_modified_ms;
+
+    // 1. Source If-Match
+    if let Some(ref want_src) = conditions.src_if_match {
+        let norm = normalize_etag(want_src);
+        if norm != "*" && norm != src_etag {
+            return Err(ExpressError::PreconditionFailed(
+                "src If-Match mismatch".to_string(),
+            ));
+        }
+    } else if let Some(unmod_ms) = conditions.src_if_unmodified_since_ms {
+        // 2. Source If-Unmodified-Since (evaluated when src_if_match is absent)
+        if src_lm > unmod_ms {
+            return Err(ExpressError::PreconditionFailed(
+                "src modified after If-Unmodified-Since".to_string(),
+            ));
+        }
+    }
+
+    // 3. Source If-None-Match
+    if let Some(ref forbid_src) = conditions.src_if_none_match {
+        let norm = normalize_etag(forbid_src);
+        if norm == "*" || norm == src_etag {
+            return Err(ExpressError::PreconditionFailed(
+                "src If-None-Match matched".to_string(),
+            ));
+        }
+    } else if let Some(mod_ms) = conditions.src_if_modified_since_ms {
+        // 4. Source If-Modified-Since (evaluated when src_if_none_match is absent)
+        if src_lm <= mod_ms {
+            return Err(ExpressError::PreconditionFailed(
+                "src not modified since If-Modified-Since".to_string(),
+            ));
+        }
+    }
+
+    // 5. Destination If-Match
+    if let Some(ref want_dst) = conditions.dst_if_match {
+        let Some(dst) = dst_entry else {
+            return Err(ExpressError::PreconditionFailed(
+                "dst absent for If-Match".to_string(),
+            ));
+        };
+        let norm = normalize_etag(want_dst);
+        if norm != "*" && norm != normalize_etag(&dst.manifest.etag) {
+            return Err(ExpressError::PreconditionFailed(
+                "dst If-Match mismatch".to_string(),
+            ));
+        }
+    } else if let Some(unmod_ms) = conditions.dst_if_unmodified_since_ms {
+        // 6. Destination If-Unmodified-Since
+        if let Some(dst) = dst_entry
+            && dst.manifest.last_modified_ms > unmod_ms
+        {
+            return Err(ExpressError::PreconditionFailed(
+                "dst modified after If-Unmodified-Since".to_string(),
+            ));
+        }
+    }
+
+    // 7. Destination If-None-Match
+    if let Some(ref forbid_dst) = conditions.dst_if_none_match {
+        let norm = normalize_etag(forbid_dst);
+        if let Some(dst) = dst_entry
+            && (norm == "*" || norm == normalize_etag(&dst.manifest.etag))
+        {
+            return Err(ExpressError::PreconditionFailed(
+                "dst If-None-Match matched".to_string(),
+            ));
+        }
+    } else if let Some(mod_ms) = conditions.dst_if_modified_since_ms {
+        // 8. Destination If-Modified-Since
+        let Some(dst) = dst_entry else {
+            return Err(ExpressError::PreconditionFailed(
+                "dst absent for If-Modified-Since".to_string(),
+            ));
+        };
+        if dst.manifest.last_modified_ms <= mod_ms {
+            return Err(ExpressError::PreconditionFailed(
+                "dst not modified since If-Modified-Since".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Simulated S3 Express One Zone distributed cluster backed by `SimDiskIo`
+/// drives shared with [`SimCluster`], `SimClock`, `SimRng`, `CrashRegistry`,
+/// and `ProbeRegistry`.
 pub struct ExpressSimCluster {
     pub topology: TopologySpec,
     pub clock: SimClock,
@@ -1770,6 +2125,8 @@ pub struct ExpressSimCluster {
     pub next_lease_id: u64,
     /// Shared active zonal lock table (cleared on node crash or RAII guard Drop).
     active_locks: ActiveZonalLocks,
+    /// Cancel-safe pending transaction table (cleared on RAII [`PendingTxGuard`] Drop).
+    pending_txs: PendingTxSet,
     /// Cluster-wide monotonic revocation & signing-key epochs.
     pub cluster_revocation_epoch: u64,
     pub cluster_signing_key_epoch: u64,
@@ -1783,10 +2140,6 @@ pub struct ExpressSimCluster {
     pub gc_queue: BTreeMap<String, GcReclaimEntry>,
     /// Tracked physical attempts stored on disk: `(bucket_incarnation, attempt_id) -> (pool_uuid, physical_key)`.
     pub stored_attempts: BTreeMap<(u64, String), (PoolUuid, String)>,
-    /// Pending uncommitted transactions (must be 0 after quiesce).
-    pub pending_txs: BTreeSet<String>,
-    /// Normal bucket control plane (ordinary non-directory objects unaffected by Express).
-    pub normal_bucket_objects: BTreeMap<(String, String), Vec<u8>>,
     /// Observed zone RPC telemetry events (checked by independent oracle).
     pub rpc_events: Vec<ZoneRpcEvent>,
     /// Total payload bytes copied during Rename (MUST ALWAYS REMAIN 0!).
@@ -1796,13 +2149,12 @@ pub struct ExpressSimCluster {
 }
 
 impl ExpressSimCluster {
-    /// Construct a new S3 Express cluster initialized with pool `A1` in AZ `"az-a"`
-    /// using `topology` (`4x4`, `3x2`, `4x2`), with Express capabilities activated by default.
+    /// Construct a standalone S3 Express cluster (primarily for unit tests).
     pub fn new(topology: TopologySpec, seed: u64, probes: ProbeRegistry) -> Self {
         Self::new_with_mode(topology, seed, probes, true)
     }
 
-    /// Construct a cluster either pre-activated (`v2`) or in mixed/pre-upgrade mode (`v1`).
+    /// Construct a standalone cluster either pre-activated (`v2`) or mixed/pre-upgrade (`v1`).
     pub fn new_with_mode(
         topology: TopologySpec,
         seed: u64,
@@ -1834,7 +2186,79 @@ impl ExpressSimCluster {
                 )
             })
             .collect();
+        Self::build_initial(
+            topology,
+            clock,
+            rng,
+            CrashRegistry::new(),
+            probes,
+            pool_a1,
+            nodes,
+            pre_activated,
+        )
+    }
 
+    /// Construct an S3 Express cluster backed directly by the outer [`SimCluster`]'s
+    /// real [`SimDiskIo`] drives, [`SimClock`], [`CrashRegistry`], and [`ProbeRegistry`],
+    /// ensuring `scenarios::hash_trace(&outer, &trace)` hashes real Express WAL,
+    /// `RXSN` snapshot, and Reed-Solomon EC shard durability state!
+    pub fn from_sim_cluster(outer: &SimCluster, seed: u64, pre_activated: bool) -> Self {
+        let topology = outer.topology;
+        let clock = outer.clock.clone();
+        let rng = SimRng::from_seed(seed ^ 0xE530_2026);
+        let now_ms = clock.now_unix_ms();
+        let pool_a1 = PoolUuid(format!("pool-a1-{:08x}", rng.next_u64() as u32));
+        let (ver, caps) = if pre_activated {
+            (2u32, CAP_EXPRESS_READ_V1 | CAP_EXPRESS_WRITE_V1)
+        } else {
+            (1u32, 0u32)
+        };
+        let nodes = topology
+            .node_ids()
+            .into_iter()
+            .map(|id| {
+                let disks: Vec<SimDiskIo> = outer
+                    .nodes
+                    .get(&id)
+                    .expect("outer SimCluster node")
+                    .disks
+                    .iter()
+                    .map(|d| (**d).clone())
+                    .collect();
+                ExpressNode::from_disks(
+                    id,
+                    pool_a1.clone(),
+                    "az-a".to_string(),
+                    disks,
+                    now_ms,
+                    ver,
+                    caps,
+                )
+            })
+            .collect();
+        Self::build_initial(
+            topology,
+            clock,
+            rng,
+            outer.crashes.clone(),
+            outer.probes.clone(),
+            pool_a1,
+            nodes,
+            pre_activated,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_initial(
+        topology: TopologySpec,
+        clock: SimClock,
+        rng: SimRng,
+        crashes: CrashRegistry,
+        probes: ProbeRegistry,
+        pool_a1: PoolUuid,
+        nodes: Vec<ExpressNode>,
+        pre_activated: bool,
+    ) -> Self {
         let mut persisted_pool_az = BTreeMap::new();
         persisted_pool_az.insert(pool_a1.clone(), "az-a".to_string());
 
@@ -1842,7 +2266,7 @@ impl ExpressSimCluster {
             topology,
             clock,
             rng,
-            crashes: CrashRegistry::new(),
+            crashes,
             probes,
             pools: vec![ExpressPool {
                 pool_uuid: pool_a1,
@@ -1865,6 +2289,7 @@ impl ExpressSimCluster {
             next_name_revision: 1,
             next_lease_id: 1,
             active_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            pending_txs: Arc::new(Mutex::new(BTreeSet::new())),
             cluster_revocation_epoch: 1,
             cluster_signing_key_epoch: 1,
             cluster_min_read_version: if pre_activated { 2 } else { 1 },
@@ -1873,8 +2298,6 @@ impl ExpressSimCluster {
             read_leases: BTreeMap::new(),
             gc_queue: BTreeMap::new(),
             stored_attempts: BTreeMap::new(),
-            pending_txs: BTreeSet::new(),
-            normal_bucket_objects: BTreeMap::new(),
             rpc_events: Vec::new(),
             rename_payload_bytes_moved: 0,
             trace_events: Vec::new(),
@@ -1884,9 +2307,10 @@ impl ExpressSimCluster {
             node.revocation_epoch = 1;
             node.persisted_min_read_version = cluster.cluster_min_read_version;
         }
-        cluster
-            .trace_events
-            .push(format!("init:topo={}:pre_act={pre_activated}", topology.name));
+        cluster.trace_events.push(format!(
+            "init:topo={}:pre_act={pre_activated}",
+            topology.name
+        ));
         cluster
     }
 
@@ -1899,6 +2323,10 @@ impl ExpressSimCluster {
             .lock()
             .expect("active_locks poisoned")
             .len()
+    }
+
+    pub fn pending_tx_count(&self) -> usize {
+        self.pending_txs.lock().expect("pending_txs poisoned").len()
     }
 
     pub fn find_pool(&self, uuid: &PoolUuid) -> Option<&ExpressPool> {
@@ -1929,8 +2357,6 @@ impl ExpressSimCluster {
         let mono_ms = SimClock::DEFAULT_EPOCH_MS
             .saturating_add(i64::try_from(node_clock.now_instant().as_millis()).unwrap_or(0));
         if let Some(node) = self.find_node_mut(pool_uuid, node_id) {
-            // Protect expiration against hostile wall-clock rollback by taking max
-            // with monotonic elapsed clock AND prior high-water timestamp!
             let effective = wall_ms.max(mono_ms).max(node.high_water_now_ms);
             node.high_water_now_ms = effective;
             effective
@@ -1976,40 +2402,33 @@ impl ExpressSimCluster {
         Ok(guard)
     }
 
-    /// Replicate and durably persist a zonal log command across AZ voters.
-    async fn commit_zonal_log(
-        &mut self,
-        az: &str,
-        cmd: ZonalCommand,
-    ) -> Result<u64, ExpressError> {
+    /// Replicate and durably persist an `RXWL` zonal WAL record across AZ voter pools,
+    /// requiring BOTH `>= lock_quorum()` voter nodes AND `>= write_quorum` voter disks!
+    async fn commit_zonal_log(&mut self, az: &str, cmd: ZonalCommand) -> Result<u64, ExpressError> {
         tokio::task::yield_now().await;
         let next_index = (self.commit_log.len() as u64) + 1;
         let term = self.raft_term;
-        let encoded_cmd =
-            serde_json::to_vec(&cmd).expect("serialize ZonalCommand");
+        let encoded_cmd = serde_json::to_vec(&cmd).expect("serialize ZonalCommand");
         let frame = encode_framed_record(next_index, term, &encoded_cmd);
 
-        // Replicate the framed command across ALL active (non-decommissioned) voter pools in `az`
-        // so pool index renumbering or decommissioning the original primary pool never splits the WAL!
-        let mut required = 0usize;
-        let mut best_pool_acks = 0usize;
-        let mut any_pool_found = false;
+        let mut any_pool_met_quorum = false;
+        let mut best_disk_acks = 0usize;
+        let mut req_disks = self.topology.write_quorum;
 
         for pool in &mut self.pools {
             if pool.az != az || pool.decommissioned {
                 continue;
             }
-            any_pool_found = true;
-            let pool_req = pool.topology.lock_quorum();
-            if required == 0 {
-                required = pool_req;
-            }
-            let mut pool_acks = 0usize;
+            let pool_node_req = pool.topology.lock_quorum();
+            let pool_disk_req = pool.topology.write_quorum;
+            req_disks = pool_disk_req;
+
+            let mut pool_node_acks = 0usize;
+            let mut pool_disk_acks = 0usize;
             for node in &mut pool.nodes {
                 if !node.online || node.partitioned {
                     continue;
                 }
-                // Old nodes cannot participate in v2 log replication once min_read_version >= 2.
                 if self.cluster_min_read_version > node.binary_version {
                     continue;
                 }
@@ -2018,64 +2437,82 @@ impl ExpressSimCluster {
                     if disk.is_offline() {
                         continue;
                     }
-                    let mut existing = disk
-                        .read_file("express/log/commit.wal")
-                        .await
-                        .map(|b| b.to_vec())
-                        .unwrap_or_default();
+                    let mut existing = match disk.read_file("express/log/zonal_commit.wal").await {
+                        Ok(raw) => {
+                            let dec = decode_framed_stream(&raw);
+                            let keep_bytes = dec
+                                .records
+                                .iter()
+                                .take_while(|r| r.index < next_index)
+                                .last()
+                                .map(|r| r.start_offset + r.encoded_len)
+                                .unwrap_or(0);
+                            raw[..keep_bytes].to_vec()
+                        }
+                        Err(_) => Vec::new(),
+                    };
                     existing.extend_from_slice(&frame);
-                    if write_durable_atomic(disk, "express/log/commit.wal", Bytes::from(existing))
-                        .await
-                        .is_ok()
+                    if write_durable_atomic(
+                        disk,
+                        "express/log/zonal_commit.wal",
+                        Bytes::from(existing),
+                    )
+                    .await
+                    .is_ok()
                     {
                         node_acked = true;
+                        pool_disk_acks += 1;
                     }
                 }
                 if node_acked {
                     node.applied_log_index = next_index;
-                    pool_acks += 1;
+                    pool_node_acks += 1;
                 }
             }
-            best_pool_acks = best_pool_acks.max(pool_acks);
+            best_disk_acks = best_disk_acks.max(pool_disk_acks);
+            if pool_node_acks >= pool_node_req && pool_disk_acks >= pool_disk_req {
+                any_pool_met_quorum = true;
+            }
         }
 
-        if !any_pool_found || best_pool_acks < required {
+        if !any_pool_met_quorum {
             return Err(ExpressError::QuorumNotMet {
-                healthy: best_pool_acks,
-                required: if required == 0 {
-                    self.topology.lock_quorum()
-                } else {
-                    required
-                },
+                healthy: best_disk_acks,
+                required: req_disks,
             });
         }
 
         self.commit_log.push((next_index, term, cmd));
         self.trace_events.push(format!(
-            "wal_commit:idx={next_index}:term={term}:acks={best_pool_acks}"
+            "wal_commit:idx={next_index}:term={term}:disk_acks={best_disk_acks}"
         ));
         Ok(next_index)
     }
 
-    /// Persist a bucket's sharded name index page to voter disks.
+    /// Persist a bucket's sharded name index page using `RXSN` snapshot framing.
     async fn persist_name_shard(&self, az: &str, shard_id: usize, index_seq: u64) {
         let entries: Vec<&NameIndexEntry> = self
             .name_index
             .values()
             .filter(|e| e.shard_id == shard_id)
             .collect();
-        let payload = serde_json::to_vec(&entries).expect("serialize name shard");
-        let frame = encode_framed_record(index_seq.max(1), self.raft_term, &payload);
+        let state_bytes = serde_json::to_vec(&entries).expect("serialize name shard");
+        let snap = encode_snapshot_record(&ZonalSnapshotRecord {
+            last_included_term: self.raft_term,
+            last_included_index: index_seq.max(1),
+            state_bytes,
+        });
         let path = format!("express/index/shard-{shard_id}.idx");
-        if let Some(pool) = self.pools.iter().find(|p| p.az == az && !p.decommissioned) {
+        for pool in &self.pools {
+            if pool.az != az || pool.decommissioned {
+                continue;
+            }
             for node in &pool.nodes {
                 if !node.online || node.partitioned {
                     continue;
                 }
-                if let Some(disk) = node.disks.first()
-                    && !disk.is_offline()
-                {
-                    let _ = write_durable_atomic(disk, &path, Bytes::from(frame.clone())).await;
+                if let Some(disk) = node.disks.iter().find(|d| !d.is_offline()) {
+                    let _ = write_durable_atomic(disk, &path, Bytes::from(snap.clone())).await;
                 }
             }
         }
@@ -2099,12 +2536,7 @@ impl ExpressSimCluster {
                 target_az: pool_az,
             });
         }
-        let inc_id = self
-            .next_incarnation
-            .get(bucket_name)
-            .copied()
-            .unwrap_or(0)
-            + 1;
+        let inc_id = self.next_incarnation.get(bucket_name).copied().unwrap_or(0) + 1;
         self.next_incarnation
             .insert(bucket_name.to_string(), inc_id);
         let allowed_pools: BTreeSet<PoolUuid> = self
@@ -2161,7 +2593,6 @@ impl ExpressSimCluster {
         if let Some(b) = self.buckets.get_mut(bucket_name) {
             b.state = BucketLifecycleState::Tombstone;
         }
-        // Invalidate caches and stale idempotency entries for the tombstoned incarnation.
         self.idempotency_ledger
             .retain(|(inc, _, _), _| *inc != bucket.incarnation_id);
         for pool in &mut self.pools {
@@ -2210,7 +2641,6 @@ impl ExpressSimCluster {
     }
 
     /// Publish a revocation epoch update (optionally rotating signing key).
-    /// Enforces strict monotonicity even under out-of-order delivery or crash.
     pub async fn publish_revocation_epoch(
         &mut self,
         bucket_name: &str,
@@ -2222,7 +2652,6 @@ impl ExpressSimCluster {
             .get(bucket_name)
             .map(|b| b.az.clone())
             .unwrap_or_else(|| "az-a".to_string());
-        // Monotonic floor: ignore out-of-order lower epoch updates!
         let effective_epoch = self.cluster_revocation_epoch.max(proposed_epoch);
         let next_key_epoch = if rotate_signing_key {
             self.cluster_signing_key_epoch + 1
@@ -2269,12 +2698,13 @@ impl ExpressSimCluster {
                 }
                 node.revocation_epoch = node.revocation_epoch.max(effective_epoch);
                 node.signing_key_epoch = node.signing_key_epoch.max(next_key_epoch);
-                if let Some(disk) = node.disks.first()
-                    && !disk.is_offline()
-                {
-                    let _ =
-                        write_durable_atomic(disk, "express/sys/auth_epoch.bin", Bytes::from(payload.clone()))
-                            .await;
+                if let Some(disk) = node.disks.iter().find(|d| !d.is_offline()) {
+                    let _ = write_durable_atomic(
+                        disk,
+                        "express/sys/auth_epoch.bin",
+                        Bytes::from(payload.clone()),
+                    )
+                    .await;
                 }
             }
         }
@@ -2285,7 +2715,6 @@ impl ExpressSimCluster {
     }
 
     /// Deliver a potentially out-of-order policy/epoch update to a single node.
-    /// Monotonic floor guarantees a delayed older epoch never regresses the node.
     pub fn deliver_policy_epoch_to_node(
         &mut self,
         pool_uuid: &PoolUuid,
@@ -2313,7 +2742,6 @@ impl ExpressSimCluster {
             .find_node(pool_uuid, node_id)
             .ok_or_else(|| ExpressError::NotFound(node_id.to_string()))?;
         if !node.online || node.partitioned {
-            // Partitioned/offline node cannot prove policy/revocation freshness -> fail closed!
             return Err(ExpressError::AuthPolicyStaleFailClosed(format!(
                 "node {node_id} cannot prove policy freshness"
             )));
@@ -2359,7 +2787,6 @@ impl ExpressSimCluster {
     }
 
     /// Select an eligible target pool STRICTLY inside the bucket's AZ.
-    /// Never falls back to a pool in another AZ even if AZ pools are offline or full!
     fn select_allowed_az_pool(
         &self,
         bucket: &BucketIncarnation,
@@ -2376,7 +2803,9 @@ impl ExpressSimCluster {
                     target_az: p.az.clone(),
                 });
             }
-            if !p.decommissioned && !p.decommissioning && bucket.allowed_pools.contains(&p.pool_uuid)
+            if !p.decommissioned
+                && !p.decommissioning
+                && bucket.allowed_pools.contains(&p.pool_uuid)
             {
                 candidates.push(p);
             }
@@ -2439,9 +2868,12 @@ impl ExpressSimCluster {
         }
     }
 
-    /// Execute an S3 Express PUT (`offset == 0`) or streaming Append (`offset > 0`)
-    /// with full crash-point hooks, quorum enforcement, inline->segment promotion,
-    /// incremental CRC-64/NVME, unique encryption nonce, and in-flight auth re-check.
+    /// Execute an S3 Express overwrite `PutObject` (`write_offset: None`),
+    /// create-only `AppendObject` (`write_offset: Some(0)` — fails with
+    /// [`ExpressError::InvalidWriteOffset`] if key already exists!), or
+    /// streaming `AppendObject` (`write_offset: Some(n)`) using real GF(2^8)
+    /// Reed-Solomon erasure coding across pool drives, cancel-safe locks &
+    /// `PendingTxGuard`, `10,000`-part and `5 GiB` limits, and incremental CRC-64/NVME.
     #[allow(clippy::too_many_arguments)]
     pub async fn put_or_append(
         &mut self,
@@ -2450,14 +2882,53 @@ impl ExpressSimCluster {
         session: &SessionCredential,
         bucket_name: &str,
         key: &str,
-        offset: u64,
+        write_offset: Option<u64>,
         delta: &[u8],
         expected_topology_epoch: Option<u64>,
         expected_lock_epoch: Option<u64>,
         preferred_data_pool: Option<&PoolUuid>,
         oracle: Option<&mut ExpressReferenceOracle>,
     ) -> Result<AppendResult, ExpressError> {
+        self.put_or_append_with_declared_len(
+            pool_uuid,
+            node_id,
+            session,
+            bucket_name,
+            key,
+            write_offset,
+            delta,
+            None,
+            expected_topology_epoch,
+            expected_lock_epoch,
+            preferred_data_pool,
+            oracle,
+        )
+        .await
+    }
+
+    /// Variant of [`ExpressSimCluster::put_or_append`] allowing callers to supply
+    /// a `declared_write_len` (e.g., `5 GiB + 1`) to test `EntityTooLarge` without
+    /// allocating multi-gigabyte buffers in memory.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_or_append_with_declared_len(
+        &mut self,
+        pool_uuid: &PoolUuid,
+        node_id: &str,
+        session: &SessionCredential,
+        bucket_name: &str,
+        key: &str,
+        write_offset: Option<u64>,
+        delta: &[u8],
+        declared_write_len: Option<u64>,
+        expected_topology_epoch: Option<u64>,
+        expected_lock_epoch: Option<u64>,
+        preferred_data_pool: Option<&PoolUuid>,
+        oracle: Option<&mut ExpressReferenceOracle>,
+    ) -> Result<AppendResult, ExpressError> {
         let mut oracle = oracle;
+        let effective_write_len = declared_write_len.unwrap_or(delta.len() as u64);
+        validate_write_limits(effective_write_len, 1)?;
+
         if !self.write_activated || self.cluster_min_read_version < 2 {
             return Err(ExpressError::CapabilityNotReady(format!(
                 "write_activated={}, min_read_version={}",
@@ -2490,10 +2961,10 @@ impl ExpressSimCluster {
             .cloned()
             .ok_or_else(|| ExpressError::NotFound(bucket_name.to_string()))?;
 
-        // Cancel-safe exclusive zonal lock on `(incarnation, key)`.
-        let owner = format!("append:{node_id}:{}", self.rng.next_u64());
+        let tx_id = format!("put-{node_id}-{}", self.rng.next_u64());
+        let _tx_guard = PendingTxGuard::enter(Arc::clone(&self.pending_txs), tx_id.clone());
         let _lock_guard = self
-            .acquire_zonal_locks(bucket.incarnation_id, &owner, &[key])
+            .acquire_zonal_locks(bucket.incarnation_id, &tx_id, &[key])
             .await?;
 
         let existing = self
@@ -2501,27 +2972,65 @@ impl ExpressSimCluster {
             .get(&(bucket.incarnation_id, key.to_string()))
             .cloned();
 
-        let (object_id, next_gen, mut segments, prev_crc, prev_len, prev_etag, enc_key_id) =
-            if offset == 0 {
+        let (
+            object_id,
+            next_gen,
+            mut segments,
+            prev_parts,
+            prev_crc,
+            prev_len,
+            prev_etag,
+            enc_key_id,
+            seg_offset,
+            is_overwrite_put,
+        ) = match write_offset {
+            None => {
+                // Overwrite PutObject: always allocates a brand-new ObjectId.
                 let obj_id = ObjectId(format!("obj-{}", self.rng.gen_uuid_v4()));
                 (
                     obj_id,
                     1u64,
                     Vec::new(),
+                    0usize,
                     crc64nvme(&[]),
                     0u64,
                     format!("\"{}\"", sha256_hex(delta)),
                     format!("kms-key-inc-{}", bucket.incarnation_id),
+                    0u64,
+                    true,
                 )
-            } else {
+            }
+            Some(0) => {
+                // Create-only AppendObject at offset=0: MUST fail if key already exists!
+                if let Some(entry) = existing.as_ref() {
+                    return Err(ExpressError::InvalidWriteOffset {
+                        expected: entry.manifest.logical_length,
+                        got: 0,
+                    });
+                }
+                let obj_id = ObjectId(format!("obj-{}", self.rng.gen_uuid_v4()));
+                (
+                    obj_id,
+                    1u64,
+                    Vec::new(),
+                    0usize,
+                    crc64nvme(&[]),
+                    0u64,
+                    format!("\"{}\"", sha256_hex(delta)),
+                    format!("kms-key-inc-{}", bucket.incarnation_id),
+                    0u64,
+                    false,
+                )
+            }
+            Some(offset) => {
                 let Some(entry) = existing.as_ref() else {
-                    return Err(ExpressError::OffsetMismatch {
+                    return Err(ExpressError::InvalidWriteOffset {
                         expected: 0,
                         got: offset,
                     });
                 };
                 if entry.manifest.logical_length != offset {
-                    return Err(ExpressError::OffsetMismatch {
+                    return Err(ExpressError::InvalidWriteOffset {
                         expected: entry.manifest.logical_length,
                         got: offset,
                     });
@@ -2530,28 +3039,40 @@ impl ExpressSimCluster {
                     entry.manifest.object_id.clone(),
                     entry.manifest.content_generation + 1,
                     entry.manifest.segments.clone(),
+                    entry.manifest.cumulative_parts,
                     entry.manifest.full_crc64nvme,
                     entry.manifest.logical_length,
                     entry.manifest.etag.clone(),
                     entry.manifest.encryption_key_id.clone(),
+                    offset,
+                    false,
                 )
-            };
+            }
+        };
 
-        let target_pool_uuid = self.select_allowed_az_pool(
-            &bucket,
-            preferred_data_pool,
-            (delta.len() as u64).max(1),
-        )?;
-        let target_az = self
+        let next_parts = prev_parts + 1;
+        validate_write_limits(effective_write_len, next_parts)?;
+
+        let target_pool_uuid =
+            self.select_allowed_az_pool(&bucket, preferred_data_pool, (delta.len() as u64).max(1))?;
+        let (target_az, data_shards, parity_shards, write_quorum) = self
             .find_pool(&target_pool_uuid)
-            .map(|p| p.az.clone())
-            .unwrap_or_default();
+            .map(|p| {
+                (
+                    p.az.clone(),
+                    p.topology.data_shards,
+                    p.topology.parity_shards,
+                    p.topology.write_quorum,
+                )
+            })
+            .ok_or_else(|| ExpressError::NotFound(target_pool_uuid.0.clone()))?;
+
         let rpc_ev = ZoneRpcEvent {
             op: "append_segment".to_string(),
             bucket_name: bucket_name.to_string(),
             bucket_az: bucket.az.clone(),
             target_pool: target_pool_uuid.clone(),
-            target_az: target_az.clone(),
+            target_az,
         };
         if let Some(o) = oracle.as_deref_mut() {
             o.check_zone_rpc(&rpc_ev);
@@ -2570,22 +3091,24 @@ impl ExpressSimCluster {
         );
         let crash_key = format!("{bucket_name}/{key}");
 
-        // Yield before writing segment shards (cancellation point).
+        // Reed-Solomon encode `delta` into `data_shards + parity_shards` distinct shards!
+        let encoded_shards = rs_encode(delta, data_shards, parity_shards)
+            .map_err(|e| ExpressError::CorruptedPayload(e.to_string()))?;
+        let shard_hashes: Vec<String> = encoded_shards
+            .iter()
+            .map(|s| s.sha256_hex.clone())
+            .collect();
+
         tokio::task::yield_now().await;
 
-        // Write segment shards across `target_pool_uuid`'s drives.
         let mut written_drives = 0usize;
-        let write_quorum = self
-            .find_pool(&target_pool_uuid)
-            .map(|p| p.topology.write_quorum)
-            .unwrap_or(self.topology.write_quorum);
         if let Some(pool) = self.find_pool(&target_pool_uuid) {
+            let mut global_drive_idx = 0usize;
             for node in &pool.nodes {
-                if !node.online || node.partitioned {
-                    continue;
-                }
                 for disk in &node.disks {
-                    if disk.is_offline() {
+                    let shard = &encoded_shards[global_drive_idx];
+                    global_drive_idx += 1;
+                    if !node.online || node.partitioned || disk.is_offline() {
                         continue;
                     }
                     if self
@@ -2598,9 +3121,8 @@ impl ExpressSimCluster {
                                 .unwrap(),
                             json!({"key": crash_key, "attempt_id": attempt_id}),
                         );
-                        // Leave an un-referenced partial staging artifact for GC verification.
                         let _ = disk
-                            .write_file(&physical_key, Bytes::copy_from_slice(delta))
+                            .write_file(&physical_key, Bytes::copy_from_slice(&shard.bytes))
                             .await;
                         self.stored_attempts.insert(
                             (bucket.incarnation_id, attempt_id.clone()),
@@ -2626,9 +3148,13 @@ impl ExpressSimCluster {
                             CrashPoint::ExpressAppendSegmentWrite,
                         ));
                     }
-                    if write_durable_atomic(disk, &physical_key, Bytes::copy_from_slice(delta))
-                        .await
-                        .is_ok()
+                    if write_durable_atomic(
+                        disk,
+                        &physical_key,
+                        Bytes::copy_from_slice(&shard.bytes),
+                    )
+                    .await
+                    .is_ok()
                     {
                         written_drives += 1;
                     }
@@ -2640,28 +3166,30 @@ impl ExpressSimCluster {
             (bucket.incarnation_id, attempt_id.clone()),
             (target_pool_uuid.clone(), physical_key.clone()),
         );
+        // Register a cancel-safe staged GC intent BEFORE any subsequent `.await`
+        // yield boundary so dropping this future mid-flight never leaks orphan shards!
+        let staged_gc_key = format!("gc-staged-{attempt_id}");
+        self.gc_queue.insert(
+            staged_gc_key.clone(),
+            GcReclaimEntry {
+                tx_id: staged_gc_key.clone(),
+                bucket_incarnation: bucket.incarnation_id,
+                object_id: object_id.clone(),
+                content_generation: next_gen,
+                attempt_id: attempt_id.clone(),
+                physical_key: physical_key.clone(),
+                pool_uuid: target_pool_uuid.clone(),
+                enqueued_at_ms: self.clock.now_unix_ms(),
+            },
+        );
 
         if written_drives < write_quorum {
-            self.gc_queue.insert(
-                format!("gc-subquorum-{attempt_id}"),
-                GcReclaimEntry {
-                    tx_id: format!("gc-subquorum-{attempt_id}"),
-                    bucket_incarnation: bucket.incarnation_id,
-                    object_id: object_id.clone(),
-                    content_generation: next_gen,
-                    attempt_id: attempt_id.clone(),
-                    physical_key: physical_key.clone(),
-                    pool_uuid: target_pool_uuid.clone(),
-                    enqueued_at_ms: self.clock.now_unix_ms(),
-                },
-            );
             return Err(ExpressError::QuorumNotMet {
                 healthy: written_drives,
                 required: write_quorum,
             });
         }
 
-        // CrashPoint: after segment write, before integrity proof & manifest sync.
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressAppendProofSync, &crash_key)
@@ -2672,19 +3200,6 @@ impl ExpressSimCluster {
                     .unwrap(),
                 json!({"key": crash_key, "attempt_id": attempt_id}),
             );
-            self.gc_queue.insert(
-                format!("gc-proof-{attempt_id}"),
-                GcReclaimEntry {
-                    tx_id: format!("gc-proof-{attempt_id}"),
-                    bucket_incarnation: bucket.incarnation_id,
-                    object_id: object_id.clone(),
-                    content_generation: next_gen,
-                    attempt_id: attempt_id.clone(),
-                    physical_key: physical_key.clone(),
-                    pool_uuid: target_pool_uuid.clone(),
-                    enqueued_at_ms: self.clock.now_unix_ms(),
-                },
-            );
             self.trace_events
                 .push(format!("crash:append_proof_sync:{crash_key}:{attempt_id}"));
             return Err(ExpressError::CrashInjected(
@@ -2692,15 +3207,13 @@ impl ExpressSimCluster {
             ));
         }
 
-        // Inline -> segment promotion: never mutate old inline segment in place;
-        // existing inline segment remains immutable and new segment appends cleanly.
-        let is_inline = offset == 0 && delta.len() <= EXPRESS_INLINE_THRESHOLD_BYTES;
+        let is_inline = seg_offset == 0 && delta.len() <= EXPRESS_INLINE_THRESHOLD_BYTES;
         let delta_crc = crc64nvme(delta);
         let delta_sha = sha256_hex(delta);
         let seg = SegmentDescriptor {
             segment_id: seg_id,
             attempt_id: attempt_id.clone(),
-            offset,
+            offset: seg_offset,
             length: delta.len() as u64,
             crc64nvme: delta_crc,
             sha256: delta_sha,
@@ -2709,20 +3222,23 @@ impl ExpressSimCluster {
             physical_key: physical_key.clone(),
             encryption_nonce: nonce,
             inline: is_inline,
+            data_shards,
+            parity_shards,
+            shard_hashes,
         };
         segments.push(seg);
 
-        // Compute full logical payload SHA-256 and incremental CRC-64/NVME.
         let full_crc = crc64nvme_combine(prev_crc, delta_crc, delta.len() as u64);
         let mut full_bytes = Vec::with_capacity((prev_len as usize) + delta.len());
         if let Some(prev_entry) = existing.as_ref()
-            && offset > 0
+            && !is_overwrite_put
+            && seg_offset > 0
         {
             full_bytes = self.read_manifest_bytes(&prev_entry.manifest).await?;
         }
         full_bytes.extend_from_slice(delta);
         let full_sha = sha256_hex(&full_bytes);
-        let new_etag = if offset == 0 {
+        let new_etag = if seg_offset == 0 {
             prev_etag
         } else {
             format!("\"{}-{}\"", &full_sha[..16], segments.len())
@@ -2733,6 +3249,7 @@ impl ExpressSimCluster {
             bucket_incarnation: bucket.incarnation_id,
             content_generation: next_gen,
             logical_length: prev_len + (delta.len() as u64),
+            cumulative_parts: next_parts,
             segments,
             full_crc64nvme: full_crc,
             full_sha256: full_sha.clone(),
@@ -2742,29 +3259,30 @@ impl ExpressSimCluster {
             format_version: 2,
         };
 
-        // Write framed manifest proof to pool disks.
+        // Persist RXSN-framed manifest proof onto online pool drives.
         let meta_path = format!(
             "express/meta/{}/{}-g{}.bin",
             bucket.incarnation_id, object_id.0, next_gen
         );
         let meta_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
-        let meta_frame = encode_framed_record(next_gen, self.raft_term, &meta_bytes);
+        let meta_snap = encode_snapshot_record(&ZonalSnapshotRecord {
+            last_included_term: self.raft_term,
+            last_included_index: next_gen,
+            state_bytes: meta_bytes,
+        });
         if let Some(pool) = self.find_pool(&target_pool_uuid) {
             for node in &pool.nodes {
                 if !node.online || node.partitioned {
                     continue;
                 }
-                if let Some(disk) = node.disks.first()
-                    && !disk.is_offline()
-                {
-                    let _ =
-                        write_durable_atomic(disk, &meta_path, Bytes::from(meta_frame.clone()))
-                            .await;
+                if let Some(disk) = node.disks.iter().find(|d| !d.is_offline()) {
+                    let _ = write_durable_atomic(disk, &meta_path, Bytes::from(meta_snap.clone()))
+                        .await;
                 }
             }
         }
 
-        // Yield at commit barrier -> re-verify auth epoch, incarnation, and topology fence!
+        // Re-verify auth epoch and topology fence at commit barrier!
         tokio::task::yield_now().await;
         self.validate_session(pool_uuid, node_id, session, true)?;
         if let Some(exp_top) = expected_topology_epoch
@@ -2776,7 +3294,6 @@ impl ExpressSimCluster {
             });
         }
 
-        // CrashPoint: at zonal metadata commit boundary (pre-commit abort).
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressAppendMetaCommit, &crash_key)
@@ -2787,19 +3304,6 @@ impl ExpressSimCluster {
                     .unwrap(),
                 json!({"key": crash_key, "attempt_id": attempt_id}),
             );
-            self.gc_queue.insert(
-                format!("gc-metacommit-{attempt_id}"),
-                GcReclaimEntry {
-                    tx_id: format!("gc-metacommit-{attempt_id}"),
-                    bucket_incarnation: bucket.incarnation_id,
-                    object_id: object_id.clone(),
-                    content_generation: next_gen,
-                    attempt_id: attempt_id.clone(),
-                    physical_key: physical_key.clone(),
-                    pool_uuid: target_pool_uuid.clone(),
-                    enqueued_at_ms: self.clock.now_unix_ms(),
-                },
-            );
             self.trace_events
                 .push(format!("crash:append_meta_commit:{crash_key}:{attempt_id}"));
             return Err(ExpressError::CrashInjected(
@@ -2807,8 +3311,7 @@ impl ExpressSimCluster {
             ));
         }
 
-        // If full overwrite (offset == 0) replaced an existing object, enqueue its old segments for GC.
-        let replaced_attempts = if offset == 0 {
+        let replaced_attempts = if is_overwrite_put {
             existing
                 .as_ref()
                 .map(|old| {
@@ -2816,7 +3319,10 @@ impl ExpressSimCluster {
                         .segments
                         .iter()
                         .map(|s| GcReclaimEntry {
-                            tx_id: format!("gc-overwrite-{}-{}", old.manifest.object_id.0, s.attempt_id),
+                            tx_id: format!(
+                                "gc-overwrite-{}-{}",
+                                old.manifest.object_id.0, s.attempt_id
+                            ),
                             bucket_incarnation: bucket.incarnation_id,
                             object_id: old.manifest.object_id.clone(),
                             content_generation: old.manifest.content_generation,
@@ -2841,13 +3347,12 @@ impl ExpressSimCluster {
                     key: key.to_string(),
                     manifest: manifest.clone(),
                     attempt_id: attempt_id.clone(),
-                    offset,
+                    write_offset,
                     replaced_attempts: replaced_attempts.clone(),
                 },
             )
             .await?;
 
-        // Apply atomically to sharded name index & enqueue replaced GC entries.
         let name_rev = self.next_name_revision;
         self.next_name_revision += 1;
         let shard_id = key_name_shard(key);
@@ -2860,16 +3365,15 @@ impl ExpressSimCluster {
                 manifest: manifest.clone(),
             },
         );
-        self.persist_name_shard(&bucket.az, shard_id, log_index).await;
+        self.gc_queue.remove(&staged_gc_key);
         for gc in replaced_attempts {
             self.gc_queue.entry(gc.tx_id.clone()).or_insert(gc);
         }
 
-        // CrashPoint: durable commit succeeded, response dropped in flight!
-        if self
+        let response_dropped = self
             .crashes
-            .take_if_armed(CrashPoint::ExpressAppendResponseDrop, &crash_key)
-        {
+            .take_if_armed(CrashPoint::ExpressAppendResponseDrop, &crash_key);
+        if response_dropped {
             self.probes.reachable(
                 CrashPoint::ExpressAppendResponseDrop
                     .express_probe_id()
@@ -2882,7 +3386,7 @@ impl ExpressSimCluster {
                     key,
                     object_id.clone(),
                     next_gen,
-                    offset,
+                    write_offset,
                     delta,
                     &attempt_id,
                     &new_etag,
@@ -2890,6 +3394,8 @@ impl ExpressSimCluster {
                     &enc_key_id,
                 );
             }
+            self.persist_name_shard(&bucket.az, shard_id, log_index)
+                .await;
             self.trace_events.push(format!(
                 "crash:append_response_drop:{crash_key}:{attempt_id}:idx={log_index}"
             ));
@@ -2899,13 +3405,15 @@ impl ExpressSimCluster {
             });
         }
 
+        // Notify independent oracle immediately at the atomic commit linearization point
+        // (before secondary shard snapshot persistence) so post-commit cancellation stays linearizable!
         if let Some(o) = oracle {
             o.record_append_committed(
                 bucket.incarnation_id,
                 key,
                 object_id.clone(),
                 next_gen,
-                offset,
+                write_offset,
                 delta,
                 &attempt_id,
                 full_crc,
@@ -2915,6 +3423,9 @@ impl ExpressSimCluster {
                 &enc_key_id,
             );
         }
+
+        self.persist_name_shard(&bucket.az, shard_id, log_index)
+            .await;
 
         Ok(AppendResult {
             object_id,
@@ -2928,9 +3439,12 @@ impl ExpressSimCluster {
         })
     }
 
-    /// Execute atomic S3 Express `RenameObject(src -> dst)` with sorted dual-key
-    /// cancel-safe locks, idempotency token ledger, zero payload movement, and
-    /// all 5 rename crash points.
+    /// Execute atomic S3 Express `RenameObject(src -> dst)` with:
+    /// - Trailing-`/` key rejection
+    /// - `ClientToken` visible ASCII `33..=126` (`1..=64`) validation
+    /// - All 8 conditional headers (source & destination)
+    /// - Cancel-safe sorted dual-key locks AND RAII [`PendingTxGuard`]
+    /// - Idempotency token ledger, zero payload movement, and all 5 rename crash points.
     #[allow(clippy::too_many_arguments)]
     pub async fn rename_object(
         &mut self,
@@ -2944,6 +3458,18 @@ impl ExpressSimCluster {
         conditions: RenameConditions,
         oracle: Option<&mut ExpressReferenceOracle>,
     ) -> Result<RenameResult, ExpressError> {
+        if src_key.is_empty()
+            || dst_key.is_empty()
+            || src_key.ends_with('/')
+            || dst_key.ends_with('/')
+        {
+            return Err(ExpressError::InvalidRequest(
+                "RenameObject rejects empty or trailing-slash directory keys".to_string(),
+            ));
+        }
+        if let Some(token) = client_token {
+            validate_client_token(token)?;
+        }
         if !self.write_activated || self.cluster_min_read_version < 2 {
             return Err(ExpressError::CapabilityNotReady(
                 "express write gate not active".to_string(),
@@ -2958,15 +3484,9 @@ impl ExpressSimCluster {
             .ok_or_else(|| ExpressError::NotFound(bucket_name.to_string()))?;
 
         let fingerprint = sha256_hex(
-            format!(
-                "{}:{}:{}:{:?}:{:?}",
-                src_key,
-                dst_key,
-                conditions.if_none_match_dst,
-                conditions.dst_if_match_etag,
-                conditions.src_if_match_etag
-            )
-            .as_bytes(),
+            serde_json::to_string(&(src_key, dst_key, &conditions))
+                .expect("serialize rename fingerprint")
+                .as_bytes(),
         );
 
         // 1. Check durable idempotency ledger BEFORE acquiring locks or mutating anything!
@@ -2996,19 +3516,14 @@ impl ExpressSimCluster {
 
         let crash_key = format!("{bucket_name}/{src_key}->{dst_key}");
         let tx_id = format!("ren-{}", self.rng.gen_uuid_v4());
-        self.pending_txs.insert(tx_id.clone());
+
+        // Cancel-safe RAII transaction guard — clears `tx_id` even on future drop!
+        let _tx_guard = PendingTxGuard::enter(Arc::clone(&self.pending_txs), tx_id.clone());
 
         // 2. Acquire sorted dual locks (cancel-safe RAII guard).
-        let _lock_guard = match self
+        let _lock_guard = self
             .acquire_zonal_locks(bucket.incarnation_id, &tx_id, &[src_key, dst_key])
-            .await
-        {
-            Ok(g) => g,
-            Err(e) => {
-                self.pending_txs.remove(&tx_id);
-                return Err(e);
-            }
-        };
+            .await?;
 
         if self
             .crashes
@@ -3020,7 +3535,6 @@ impl ExpressSimCluster {
                     .unwrap(),
                 json!({"pair": crash_key}),
             );
-            self.pending_txs.remove(&tx_id);
             self.trace_events
                 .push(format!("crash:rename_dual_lock:{crash_key}"));
             return Err(ExpressError::CrashInjected(
@@ -3028,63 +3542,29 @@ impl ExpressSimCluster {
             ));
         }
 
-        // 3. Evaluate preconditions at the same consistent read point.
-        let src_entry = match self
+        // 3. Evaluate all 8 conditional headers at the same consistent read point.
+        let src_entry = self
             .name_index
             .get(&(bucket.incarnation_id, src_key.to_string()))
             .cloned()
-        {
-            Some(e) => e,
-            None => {
-                self.pending_txs.remove(&tx_id);
-                return Err(ExpressError::NotFound(src_key.to_string()));
-            }
-        };
+            .ok_or_else(|| ExpressError::NotFound(src_key.to_string()))?;
         let dst_entry = self
             .name_index
             .get(&(bucket.incarnation_id, dst_key.to_string()))
             .cloned();
-
-        if let Some(ref want_src) = conditions.src_if_match_etag
-            && &src_entry.manifest.etag != want_src
-        {
-            self.pending_txs.remove(&tx_id);
-            return Err(ExpressError::PreconditionFailed(
-                "src If-Match mismatch".to_string(),
-            ));
-        }
-        if conditions.if_none_match_dst && dst_entry.is_some() {
-            self.pending_txs.remove(&tx_id);
-            return Err(ExpressError::PreconditionFailed(
-                "dst already exists (If-None-Match: *)".to_string(),
-            ));
-        }
-        if let Some(ref want_dst) = conditions.dst_if_match_etag
-            && dst_entry
-                .as_ref()
-                .is_none_or(|d| &d.manifest.etag != want_dst)
-        {
-            self.pending_txs.remove(&tx_id);
-            return Err(ExpressError::PreconditionFailed(
-                "dst If-Match mismatch".to_string(),
-            ));
-        }
+        check_rename_conditions(&src_entry, dst_entry.as_ref(), &conditions)?;
 
         // Yield at prepare stage (cancellation boundary).
         tokio::task::yield_now().await;
 
-        // CrashPoint: after prepare staging, before atomic zonal index commit (pre-commit).
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressRenamePrepare, &crash_key)
         {
             self.probes.reachable(
-                CrashPoint::ExpressRenamePrepare
-                    .express_probe_id()
-                    .unwrap(),
+                CrashPoint::ExpressRenamePrepare.express_probe_id().unwrap(),
                 json!({"pair": crash_key}),
             );
-            self.pending_txs.remove(&tx_id);
             self.trace_events
                 .push(format!("crash:rename_prepare:{crash_key}"));
             return Err(ExpressError::CrashInjected(
@@ -3136,7 +3616,7 @@ impl ExpressSimCluster {
         });
 
         // 4. Single atomic zonal log commit (index switch + idempotency + GC intent)!
-        let log_index = match self
+        let log_index = self
             .commit_zonal_log(
                 &bucket.az,
                 ZonalCommand::RenameCommit {
@@ -3150,16 +3630,8 @@ impl ExpressSimCluster {
                     idempotency: idem_record.clone(),
                 },
             )
-            .await
-        {
-            Ok(idx) => idx,
-            Err(e) => {
-                self.pending_txs.remove(&tx_id);
-                return Err(e);
-            }
-        };
+            .await?;
 
-        // Note: zero payload bytes moved! Metadata-only switch!
         let src_shard = key_name_shard(src_key);
         let dst_shard = key_name_shard(dst_key);
         if src_key != dst_key {
@@ -3186,14 +3658,6 @@ impl ExpressSimCluster {
                 rec,
             );
         }
-        self.persist_name_shard(&bucket.az, src_shard, log_index)
-            .await;
-        if dst_shard != src_shard {
-            self.persist_name_shard(&bucket.az, dst_shard, log_index)
-                .await;
-        }
-        self.pending_txs.remove(&tx_id);
-
         if let Some(o) = oracle {
             o.record_rename_committed(
                 bucket.incarnation_id,
@@ -3205,8 +3669,13 @@ impl ExpressSimCluster {
                 self.rename_payload_bytes_moved,
             );
         }
+        self.persist_name_shard(&bucket.az, src_shard, log_index)
+            .await;
+        if dst_shard != src_shard {
+            self.persist_name_shard(&bucket.az, dst_shard, log_index)
+                .await;
+        }
 
-        // CrashPoint: immediately after atomic zonal index + idempotency commit (post-commit)!
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressRenameIndexCommit, &crash_key)
@@ -3225,7 +3694,6 @@ impl ExpressSimCluster {
             ));
         }
 
-        // CrashPoint: post-commit before stale read cache invalidation completes!
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressRenameCacheInvalidate, &crash_key)
@@ -3236,8 +3704,6 @@ impl ExpressSimCluster {
                     .unwrap(),
                 json!({"pair": crash_key, "log_index": log_index}),
             );
-            // Enqueue GC so recovery cleans up replaced target, while intentionally
-            // leaving stale read_cache entries so read-path revision check catches them!
             for gc in replaced_target_gc {
                 self.gc_queue.entry(gc.tx_id.clone()).or_insert(gc);
             }
@@ -3249,7 +3715,6 @@ impl ExpressSimCluster {
             ));
         }
 
-        // Invalidate caches on all nodes.
         for pool in &mut self.pools {
             for node in &mut pool.nodes {
                 node.read_cache
@@ -3259,7 +3724,6 @@ impl ExpressSimCluster {
             }
         }
 
-        // CrashPoint: post-commit before GC cleanup of replaced target!
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressRenameGcCleanup, &crash_key)
@@ -3289,44 +3753,55 @@ impl ExpressSimCluster {
         })
     }
 
-    /// Reconstruct full object bytes by reading immutable segments strictly from
-    /// their recorded `PoolUuid` (never re-hashing by public key or crossing AZs).
-    async fn read_manifest_bytes(&self, manifest: &ObjectManifest) -> Result<Vec<u8>, ExpressError> {
+    /// Reconstruct full object bytes via GF(2^8) Reed-Solomon decoding from
+    /// verified surviving shards strictly inside each segment's recorded `PoolUuid`.
+    async fn read_manifest_bytes(
+        &self,
+        manifest: &ObjectManifest,
+    ) -> Result<Vec<u8>, ExpressError> {
         let mut out = Vec::with_capacity(manifest.logical_length as usize);
         for seg in &manifest.segments {
             let pool = self
                 .find_pool(&seg.pool_uuid)
                 .ok_or_else(|| ExpressError::NotFound(seg.pool_uuid.0.clone()))?;
-            let mut valid_copies = 0usize;
-            let mut body: Option<Vec<u8>> = None;
+            let mut surviving: Vec<(usize, Vec<u8>)> = Vec::new();
+            let mut global_idx = 0usize;
             for node in &pool.nodes {
-                if !node.online || node.partitioned {
-                    continue;
-                }
                 for disk in &node.disks {
-                    if disk.is_offline() {
+                    let shard_idx = global_idx;
+                    global_idx += 1;
+                    if !node.online || node.partitioned || disk.is_offline() {
                         continue;
                     }
+                    let Some(expected_hash) = seg.shard_hashes.get(shard_idx) else {
+                        continue;
+                    };
                     if let Ok(bytes) = disk.read_file(&seg.physical_key).await
-                        && bytes.len() as u64 == seg.length
-                        && crc64nvme(&bytes) == seg.crc64nvme
-                        && sha256_hex(&bytes) == seg.sha256
+                        && &sha256_hex(&bytes) == expected_hash
                     {
-                        valid_copies += 1;
-                        if body.is_none() {
-                            body = Some(bytes.to_vec());
-                        }
+                        surviving.push((shard_idx, bytes.to_vec()));
                     }
                 }
             }
-            if valid_copies < pool.topology.read_quorum {
+            if surviving.len() < seg.data_shards {
                 return Err(ExpressError::QuorumNotMet {
-                    healthy: valid_copies,
-                    required: pool.topology.read_quorum,
+                    healthy: surviving.len(),
+                    required: seg.data_shards,
                 });
             }
-            let data = body.ok_or_else(|| ExpressError::CorruptedPayload(seg.physical_key.clone()))?;
-            out.extend_from_slice(&data);
+            let reconstructed = rs_reconstruct(
+                &surviving,
+                seg.data_shards,
+                seg.parity_shards,
+                seg.length as usize,
+            )
+            .map_err(|e| ExpressError::CorruptedPayload(e.to_string()))?;
+            if crc64nvme(&reconstructed) != seg.crc64nvme
+                || sha256_hex(&reconstructed) != seg.sha256
+            {
+                return Err(ExpressError::CorruptedPayload(seg.physical_key.clone()));
+            }
+            out.extend_from_slice(&reconstructed);
         }
         if out.len() as u64 != manifest.logical_length
             || crc64nvme(&out) != manifest.full_crc64nvme
@@ -3354,7 +3829,6 @@ impl ExpressSimCluster {
             .cloned()
             .ok_or_else(|| ExpressError::NotFound(bucket_name.to_string()))?;
 
-        // Read barrier: check authoritative committed entry & invalidate stale cache if revision differs!
         let auth_entry = self
             .name_index
             .get(&(bucket.incarnation_id, key.to_string()))
@@ -3375,7 +3849,6 @@ impl ExpressSimCluster {
                     }
                 }
                 None => {
-                    // Authoritative index says key absent -> evict any stale cached entry!
                     node.read_cache
                         .remove(&(bucket.incarnation_id, key.to_string()));
                 }
@@ -3545,7 +4018,6 @@ impl ExpressSimCluster {
         }
     }
 
-    /// Collect all live + read-leased `(bucket_incarnation, attempt_id)` pairs.
     fn protected_attempts(&self) -> BTreeSet<(u64, String)> {
         let mut protected = BTreeSet::new();
         for entry in self.name_index.values() {
@@ -3590,7 +4062,6 @@ impl ExpressSimCluster {
                 deferred += 1;
                 continue;
             }
-            // Safe to reclaim!
             if let Some(pool) = self.find_pool(&entry.pool_uuid) {
                 for node in &pool.nodes {
                     if !node.online {
@@ -3616,7 +4087,6 @@ impl ExpressSimCluster {
         (reclaimed, deferred)
     }
 
-    /// Return count of unreferenced physical segment attempts still stored on disk.
     pub fn orphan_attempt_count(&self) -> usize {
         let protected = self.protected_attempts();
         self.stored_attempts
@@ -3625,7 +4095,7 @@ impl ExpressSimCluster {
             .count()
     }
 
-    /// Background shard heal bound to `(bucket_incarnation, object_id, content_generation)`
+    /// Background Reed-Solomon shard heal bound to `(bucket_incarnation, object_id)`
     /// and gated by node capability version & AZ boundary!
     pub async fn heal_object(
         &mut self,
@@ -3695,50 +4165,65 @@ impl ExpressSimCluster {
             }
             self.rpc_events.push(rpc_ev);
 
-            // Reconstruct good bytes from healthy drives, then write to any missing/corrupt drive.
-            let mut good_bytes: Option<Bytes> = None;
+            // Reconstruct segment via RS from surviving verified shards, then re-encode
+            // and write back ONLY missing or bitrot-corrupted shards!
+            let mut surviving = Vec::new();
             if let Some(pool) = self.find_pool(&seg.pool_uuid) {
+                let mut global_idx = 0usize;
                 for node in &pool.nodes {
-                    if !node.online || node.partitioned {
-                        continue;
-                    }
                     for disk in &node.disks {
-                        if disk.is_offline() {
+                        let s_idx = global_idx;
+                        global_idx += 1;
+                        if !node.online || node.partitioned || disk.is_offline() {
                             continue;
                         }
-                        if let Ok(b) = disk.read_file(&seg.physical_key).await
-                            && b.len() as u64 == seg.length
-                            && crc64nvme(&b) == seg.crc64nvme
+                        if let Some(exp_hash) = seg.shard_hashes.get(s_idx)
+                            && let Ok(b) = disk.read_file(&seg.physical_key).await
+                            && &sha256_hex(&b) == exp_hash
                         {
-                            good_bytes = Some(b);
-                            break;
+                            surviving.push((s_idx, b.to_vec()));
                         }
-                    }
-                    if good_bytes.is_some() {
-                        break;
                     }
                 }
             }
-            let Some(good) = good_bytes else {
-                return Err(ExpressError::CorruptedPayload(seg.physical_key.clone()));
-            };
+            if surviving.len() < seg.data_shards {
+                return Err(ExpressError::QuorumNotMet {
+                    healthy: surviving.len(),
+                    required: seg.data_shards,
+                });
+            }
+            let full_seg = rs_reconstruct(
+                &surviving,
+                seg.data_shards,
+                seg.parity_shards,
+                seg.length as usize,
+            )
+            .map_err(|e| ExpressError::CorruptedPayload(e.to_string()))?;
+            let reencoded = rs_encode(&full_seg, seg.data_shards, seg.parity_shards)
+                .map_err(|e| ExpressError::CorruptedPayload(e.to_string()))?;
+
             if let Some(pool) = self.find_pool(&seg.pool_uuid) {
+                let mut global_idx = 0usize;
                 for node in &pool.nodes {
-                    if !node.online || node.partitioned {
-                        continue;
-                    }
                     for disk in &node.disks {
-                        if disk.is_offline() {
+                        let s_idx = global_idx;
+                        global_idx += 1;
+                        if !node.online || node.partitioned || disk.is_offline() {
                             continue;
                         }
+                        let expected_shard = &reencoded[s_idx];
                         let needs_heal = match disk.read_file(&seg.physical_key).await {
-                            Ok(b) => b.len() as u64 != seg.length || crc64nvme(&b) != seg.crc64nvme,
+                            Ok(b) => sha256_hex(&b) != expected_shard.sha256_hex,
                             Err(_) => true,
                         };
                         if needs_heal
-                            && write_durable_atomic(disk, &seg.physical_key, good.clone())
-                                .await
-                                .is_ok()
+                            && write_durable_atomic(
+                                disk,
+                                &seg.physical_key,
+                                Bytes::copy_from_slice(&expected_shard.bytes),
+                            )
+                            .await
+                            .is_ok()
                         {
                             healed_shards += 1;
                         }
@@ -3757,10 +4242,7 @@ impl ExpressSimCluster {
         insert_at_front: bool,
         oracle: Option<&mut ExpressReferenceOracle>,
     ) -> Result<PoolUuid, ExpressError> {
-        let pool_uuid = PoolUuid(format!(
-            "pool-{label}-{:08x}",
-            self.rng.next_u64() as u32
-        ));
+        let pool_uuid = PoolUuid(format!("pool-{label}-{:08x}", self.rng.next_u64() as u32));
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressZoneBindPartial, label)
@@ -3771,7 +4253,6 @@ impl ExpressSimCluster {
                     .unwrap(),
                 json!({"label": label, "az": az}),
             );
-            // Write partial registration only to first node's disk (sub-quorum) without committing!
             if let Some(first_node) = self.pools[0].nodes.first()
                 && let Some(disk) = first_node.disks.first()
             {
@@ -3818,8 +4299,7 @@ impl ExpressSimCluster {
             })
             .collect();
 
-        // Catch-up: before a new same-AZ pool joins the zonal Raft group, replicate the
-        // existing durable commit log prefix onto its voter disks (joint-consensus catchup).
+        // Joint-consensus catch-up: replicate full committed `RXWL` WAL to joining same-AZ pool.
         if az == "az-a" && !self.commit_log.is_empty() {
             let mut snapshot_wal = Vec::new();
             for (idx, term, cmd) in &self.commit_log {
@@ -3829,9 +4309,12 @@ impl ExpressSimCluster {
             let wal_bytes = Bytes::from(snapshot_wal);
             for node in &mut nodes {
                 for disk in &node.disks {
-                    let _ =
-                        write_durable_atomic(disk, "express/log/commit.wal", wal_bytes.clone())
-                            .await;
+                    let _ = write_durable_atomic(
+                        disk,
+                        "express/log/zonal_commit.wal",
+                        wal_bytes.clone(),
+                    )
+                    .await;
                 }
                 node.applied_log_index = self.commit_log.len() as u64;
             }
@@ -3859,7 +4342,6 @@ impl ExpressSimCluster {
             o.register_pool_az(pool_uuid.clone(), az);
         }
 
-        // Update allowed pools ONLY for buckets in the SAME AZ!
         let bucket_names: Vec<String> = self.buckets.keys().cloned().collect();
         for bname in bucket_names {
             if let Some(b) = self.buckets.get_mut(&bname)
@@ -3877,8 +4359,7 @@ impl ExpressSimCluster {
         Ok(pool_uuid)
     }
 
-    /// Renumber pool array indices (reversing/rotating `self.pools`) without altering
-    /// any persistent `PoolUuid` bindings.
+    /// Renumber pool array indices without altering persistent `PoolUuid` bindings.
     pub fn renumber_pool_indices(&mut self) {
         if self.pools.len() >= 2 {
             self.pools.rotate_right(1);
@@ -3892,8 +4373,8 @@ impl ExpressSimCluster {
         }
     }
 
-    /// Decommission `source_pool_uuid` by migrating segments strictly to another
-    /// active pool in the SAME AZ. Blocks decommissioning the last pool in an AZ!
+    /// Decommission `source_pool_uuid` by reconstructing RS segments and re-encoding
+    /// strictly to another active pool in the SAME AZ. Blocks decommissioning the last AZ pool!
     pub async fn decommission_pool(
         &mut self,
         source_pool_uuid: &PoolUuid,
@@ -3905,8 +4386,7 @@ impl ExpressSimCluster {
             .map(|p| p.az.clone())
             .ok_or_else(|| ExpressError::NotFound(source_pool_uuid.0.clone()))?;
 
-        // Find an active destination pool strictly inside `src_az`.
-        let dst_pool_uuid = self
+        let (dst_pool_uuid, dst_data, dst_parity) = self
             .pools
             .iter()
             .find(|p| {
@@ -3915,7 +4395,13 @@ impl ExpressSimCluster {
                     && !p.decommissioned
                     && !p.decommissioning
             })
-            .map(|p| p.pool_uuid.clone())
+            .map(|p| {
+                (
+                    p.pool_uuid.clone(),
+                    p.topology.data_shards,
+                    p.topology.parity_shards,
+                )
+            })
             .ok_or_else(|| {
                 ExpressError::CannotDecommissionLastZonePool(format!(
                     "pool {} is the last active pool in AZ {src_az}",
@@ -3959,36 +4445,57 @@ impl ExpressSimCluster {
                 }
                 self.rpc_events.push(rpc_ev);
 
-                // Read segment bytes from source pool and write durably to dst_pool in same AZ.
-                let mut data: Option<Bytes> = None;
+                // Reconstruct segment from RS shards on source pool.
+                let mut surviving = Vec::new();
                 if let Some(src_pool) = self.find_pool(source_pool_uuid) {
+                    let mut g_idx = 0usize;
                     for node in &src_pool.nodes {
                         for disk in &node.disks {
-                            if let Ok(b) = disk.read_file(&seg.physical_key).await
-                                && crc64nvme(&b) == seg.crc64nvme
-                            {
-                                data = Some(b);
-                                break;
+                            let s_idx = g_idx;
+                            g_idx += 1;
+                            if disk.is_offline() {
+                                continue;
                             }
-                        }
-                        if data.is_some() {
-                            break;
+                            if let Some(exp_hash) = seg.shard_hashes.get(s_idx)
+                                && let Ok(b) = disk.read_file(&seg.physical_key).await
+                                && &sha256_hex(&b) == exp_hash
+                            {
+                                surviving.push((s_idx, b.to_vec()));
+                            }
                         }
                     }
                 }
-                let payload =
-                    data.ok_or_else(|| ExpressError::NotFound(seg.physical_key.clone()))?;
+                let payload = rs_reconstruct(
+                    &surviving,
+                    seg.data_shards,
+                    seg.parity_shards,
+                    seg.length as usize,
+                )
+                .map_err(|e| ExpressError::CorruptedPayload(e.to_string()))?;
+
+                let dst_shards = rs_encode(&payload, dst_data, dst_parity)
+                    .map_err(|e| ExpressError::CorruptedPayload(e.to_string()))?;
                 if let Some(dst_pool) = self.find_pool(&dst_pool_uuid) {
+                    let mut g_idx = 0usize;
                     for node in &dst_pool.nodes {
                         for disk in &node.disks {
+                            let shard = &dst_shards[g_idx];
+                            g_idx += 1;
                             if !disk.is_offline() {
-                                let _ = write_durable_atomic(disk, &seg.physical_key, payload.clone())
-                                    .await;
+                                let _ = write_durable_atomic(
+                                    disk,
+                                    &seg.physical_key,
+                                    Bytes::copy_from_slice(&shard.bytes),
+                                )
+                                .await;
                             }
                         }
                     }
                 }
                 seg.pool_uuid = dst_pool_uuid.clone();
+                seg.data_shards = dst_data;
+                seg.parity_shards = dst_parity;
+                seg.shard_hashes = dst_shards.iter().map(|s| s.sha256_hex.clone()).collect();
                 self.stored_attempts.insert(
                     (entry.manifest.bucket_incarnation, seg.attempt_id.clone()),
                     (dst_pool_uuid.clone(), seg.physical_key.clone()),
@@ -4038,7 +4545,6 @@ impl ExpressSimCluster {
         Ok(migrated)
     }
 
-    /// Announce capability bits and binary version for a node with lease TTL.
     pub fn announce_node_capability(
         &mut self,
         pool_uuid: &PoolUuid,
@@ -4056,8 +4562,6 @@ impl ExpressSimCluster {
         }
     }
 
-    /// Check whether ALL online/configured nodes in the cluster hold an unexpired
-    /// `CAP_EXPRESS_READ_V1` announcement.
     pub fn all_nodes_have_unexpired_read_v1(&self) -> bool {
         let now_ms = self.clock.now_unix_ms();
         self.pools.iter().all(|p| {
@@ -4070,10 +4574,6 @@ impl ExpressSimCluster {
         })
     }
 
-    /// Activate `CAP_EXPRESS_WRITE_V1` by verifying unanimous unexpired `READ_V1`,
-    /// persisting irreversible `min_read_version = 2` to durable quorum storage,
-    /// and flipping `write_activated`. Honors `CrashPoint::ExpressCapabilityMinReadPersist`
-    /// both pre-persist (`"pre"`) and post-persist (`"post"`).
     pub async fn activate_express_write(
         &mut self,
         oracle: Option<&mut ExpressReferenceOracle>,
@@ -4088,7 +4588,6 @@ impl ExpressSimCluster {
             ));
         }
 
-        // Pre-persist crash window: power loss BEFORE `min_read_version = 2` hits disk.
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressCapabilityMinReadPersist, "pre")
@@ -4124,9 +4623,7 @@ impl ExpressSimCluster {
         for pool in &mut self.pools {
             for node in &mut pool.nodes {
                 node.persisted_min_read_version = 2;
-                if let Some(disk) = node.disks.first()
-                    && !disk.is_offline()
-                {
+                if let Some(disk) = node.disks.iter().find(|d| !d.is_offline()) {
                     let _ = write_durable_atomic(
                         disk,
                         "express/sys/capability.bin",
@@ -4144,7 +4641,6 @@ impl ExpressSimCluster {
             o.check_capability_transition(true, self.cluster_min_read_version, true);
         }
 
-        // Post-persist crash window: power loss AFTER `min_read_version = 2` is durable!
         if self
             .crashes
             .take_if_armed(CrashPoint::ExpressCapabilityMinReadPersist, "post")
@@ -4167,8 +4663,6 @@ impl ExpressSimCluster {
         Ok(())
     }
 
-    /// Admit a rejoining node against `cluster_min_read_version` (blocking old `v1`
-    /// nodes from rejoining, replaying, or healing once `min_read_version >= 2`).
     pub fn admit_rejoining_node(
         &mut self,
         node_version: u32,
@@ -4188,8 +4682,6 @@ impl ExpressSimCluster {
         Ok(())
     }
 
-    /// Attempt to roll back to `v1` format. Allowed strictly BEFORE `min_read_version = 2`
-    /// is durably persisted; irreversibly blocked afterwards!
     pub fn attempt_rollback_to_v1(&mut self) -> Result<(), ExpressError> {
         if self.cluster_min_read_version >= 2 {
             return Err(ExpressError::OldNodeBlocked {
@@ -4202,9 +4694,14 @@ impl ExpressSimCluster {
         Ok(())
     }
 
-    /// Crash all disks & volatile node state in the cluster, reboot, and replay the
-    /// durable framed zonal commit log from quorum voters (optionally injecting a
-    /// crash-during-recovery reboot mid-replay to prove idempotent recovery!).
+    /// Crash all disks & volatile node state, reboot, and perform **strict
+    /// quorum-verified WAL recovery**:
+    ///
+    /// Log index `L` is replayed ONLY if `>= write_quorum` voter disks AND
+    /// `>= lock_quorum()` voter nodes in an active AZ pool hold valid,
+    /// CRC32C-verified, matching `(term, index, payload_sha256)` records
+    /// contiguously through `L`. Any single-disk or `< write_quorum` uncommitted
+    /// tail is DISCARDED and scrubbed back to the committed prefix!
     pub async fn crash_and_recover(
         &mut self,
         crash_during_recovery: bool,
@@ -4223,12 +4720,93 @@ impl ExpressSimCluster {
             .lock()
             .expect("active_locks poisoned")
             .clear();
-        self.pending_txs.clear();
+        self.pending_txs
+            .lock()
+            .expect("pending_txs poisoned")
+            .clear();
         self.raft_term += 1;
         self.lock_epoch += 1;
 
-        // 2. Recover durable framed zonal log from voters (strictly taking valid prefix).
-        let mut best_records: Vec<FramedRecord> = Vec::new();
+        // 2. Quorum-verified recovery across all active AZ-A voter pools!
+        //    NEVER pick whichever single disk has the longest record list!
+        let mut quorum_records: Vec<FramedRecord> = Vec::new();
+        for pool in &self.pools {
+            if pool.az != "az-a" || pool.decommissioned {
+                continue;
+            }
+            let disk_quorum = pool.topology.write_quorum;
+            let node_quorum = pool.topology.lock_quorum();
+
+            // Collect decoded valid RXWL prefixes per `(node_idx, disk_idx)`.
+            let mut per_disk_logs: Vec<(usize, Vec<FramedRecord>)> = Vec::new();
+            for (n_idx, node) in pool.nodes.iter().enumerate() {
+                if !node.online {
+                    continue;
+                }
+                for disk in &node.disks {
+                    if disk.is_offline() {
+                        continue;
+                    }
+                    let recs = match disk.read_file("express/log/zonal_commit.wal").await {
+                        Ok(raw) => decode_framed_stream(&raw).records,
+                        Err(_) => Vec::new(),
+                    };
+                    per_disk_logs.push((n_idx, recs));
+                }
+            }
+
+            let mut pool_committed: Vec<FramedRecord> = Vec::new();
+            let mut pos = 0usize;
+            loop {
+                let expected_index = (pos as u64) + 1;
+                // Group matching candidates at `pos` by `(term, payload_sha256)`.
+                let mut tally: BTreeMap<(u64, String), (usize, BTreeSet<usize>, FramedRecord)> =
+                    BTreeMap::new();
+                for (n_idx, log) in &per_disk_logs {
+                    if let Some(rec) = log.get(pos)
+                        && rec.index == expected_index
+                    {
+                        let key = (rec.term, rec.payload_sha256.clone());
+                        let entry = tally
+                            .entry(key)
+                            .or_insert_with(|| (0, BTreeSet::new(), rec.clone()));
+                        entry.0 += 1;
+                        entry.1.insert(*n_idx);
+                    }
+                }
+                let best_quorum_rec = tally
+                    .into_values()
+                    .filter(|(disk_cnt, nodes, _)| {
+                        *disk_cnt >= disk_quorum && nodes.len() >= node_quorum
+                    })
+                    .max_by_key(|(disk_cnt, _, rec)| (*disk_cnt, rec.term))
+                    .map(|(_, _, rec)| rec);
+
+                match best_quorum_rec {
+                    Some(rec) => {
+                        pool_committed.push(rec);
+                        pos += 1;
+                    }
+                    None => break,
+                }
+            }
+
+            if pool_committed.len() > quorum_records.len() {
+                quorum_records = pool_committed;
+            }
+        }
+
+        // Scrub/align all online AZ-A voter disks to the exact quorum-verified prefix
+        // so any uncommitted `< write_quorum` tail is permanently discarded!
+        let mut scrubbed_wal = Vec::new();
+        for rec in &quorum_records {
+            scrubbed_wal.extend_from_slice(&encode_framed_record(
+                rec.index,
+                rec.term,
+                &rec.payload,
+            ));
+        }
+        let scrubbed_bytes = Bytes::from(scrubbed_wal);
         for pool in &self.pools {
             if pool.az != "az-a" || pool.decommissioned {
                 continue;
@@ -4238,13 +4816,13 @@ impl ExpressSimCluster {
                     continue;
                 }
                 for disk in &node.disks {
-                    if !disk.is_offline()
-                        && let Ok(raw) = disk.read_file("express/log/commit.wal").await
-                    {
-                        let decoded = decode_framed_stream(&raw);
-                        if decoded.records.len() > best_records.len() {
-                            best_records = decoded.records;
-                        }
+                    if !disk.is_offline() {
+                        let _ = write_durable_atomic(
+                            disk,
+                            "express/log/zonal_commit.wal",
+                            scrubbed_bytes.clone(),
+                        )
+                        .await;
                     }
                 }
             }
@@ -4265,7 +4843,7 @@ impl ExpressSimCluster {
                 .push("crash_during_recovery:rebooted_mid_replay".to_string());
         }
 
-        // 3. Reconstruct authoritative in-memory state purely from replayed durable log.
+        // 3. Reconstruct authoritative in-memory state purely from quorum-verified log.
         self.name_index.clear();
         self.idempotency_ledger.clear();
         let mut replayed = 0usize;
@@ -4274,7 +4852,7 @@ impl ExpressSimCluster {
         let mut persisted_auth_ep = 1u64;
         let mut persisted_key_ep = 1u64;
 
-        for rec in &best_records {
+        for rec in &quorum_records {
             let cmd: ZonalCommand = serde_json::from_slice(&rec.payload)
                 .map_err(|e| ExpressError::CorruptedPayload(e.to_string()))?;
             match &cmd {
@@ -4310,7 +4888,9 @@ impl ExpressSimCluster {
                         },
                     );
                     for gc in replaced_attempts {
-                        self.gc_queue.entry(gc.tx_id.clone()).or_insert_with(|| gc.clone());
+                        self.gc_queue
+                            .entry(gc.tx_id.clone())
+                            .or_insert_with(|| gc.clone());
                     }
                 }
                 ZonalCommand::RenameCommit {
@@ -4414,12 +4994,10 @@ impl ExpressSimCluster {
             replayed += 1;
         }
 
-        // Preserve high-water min_read_version and auth epoch from durable sys files too.
-        self.cluster_min_read_version = self.cluster_min_read_version.min(persisted_min_read).max(persisted_min_read);
+        self.cluster_min_read_version = persisted_min_read;
         if self.cluster_min_read_version >= 2 {
             self.write_activated = true;
         } else {
-            // Re-check if cluster was pre-activated with no explicit PersistMinReadVersion log entry.
             let any_durable_v2 = self
                 .pools
                 .iter()
@@ -4436,7 +5014,8 @@ impl ExpressSimCluster {
         for pool in &mut self.pools {
             for node in &mut pool.nodes {
                 if node.online && !node.partitioned {
-                    node.revocation_epoch = node.revocation_epoch.max(self.cluster_revocation_epoch);
+                    node.revocation_epoch =
+                        node.revocation_epoch.max(self.cluster_revocation_epoch);
                     node.signing_key_epoch =
                         node.signing_key_epoch.max(self.cluster_signing_key_epoch);
                     node.applied_log_index = replayed as u64;
@@ -4451,8 +5030,6 @@ impl ExpressSimCluster {
         Ok(replayed)
     }
 
-    /// Collect deterministic digest strings of every pool's durable disk state
-    /// so scenario trace hashes incorporate real disk durability and topology geometry.
     pub fn durable_disk_fingerprints(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (p_idx, pool) in self.pools.iter().enumerate() {
@@ -4464,14 +5041,16 @@ impl ExpressSimCluster {
                         use std::fmt::Write;
                         let _ = write!(&mut hex, "{b:02x}");
                     }
-                    out.push(format!("p{p_idx}:{}:{}:d{d_idx}={hex}", pool.az, node.node_id));
+                    out.push(format!(
+                        "p{p_idx}:{}:{}:d{d_idx}={hex}",
+                        pool.az, node.node_id
+                    ));
                 }
             }
         }
         out
     }
 
-    /// Enable ALICE `ArbitraryByteRangeTear` semantics on every drive in the cluster.
     pub fn set_all_drives_crash_semantics(&self, semantics: CrashSemantics) {
         for pool in &self.pools {
             for node in &pool.nodes {
@@ -4484,17 +5063,20 @@ impl ExpressSimCluster {
 }
 
 // ===========================================================================
-// 6. Unit Tests & Negative Counterexample Tests for Independent Oracle
+// 6. Unit Tests, Quorum Recovery Regressions & Negative Counterexample Tests
 // ===========================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology::TopologyKind;
+    use rustfs_dst_faults::cancel::sweep_all_yield_boundaries;
+    use std::time::Duration;
 
     #[test]
-    fn crc64nvme_matches_official_nvme_check_value_and_incremental_combine() {
-        // Official NVM Express CRC-64/NVME check value for ASCII "123456789".
+    fn crc64nvme_and_crc32c_match_official_check_values_and_combine() {
         assert_eq!(crc64nvme(b"123456789"), 0xAE8B_1486_0A79_9888);
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
 
         let rng = SimRng::from_seed(2026);
         for &(len_a, len_b) in &[
@@ -4525,9 +5107,11 @@ mod tests {
     }
 
     #[test]
-    fn framed_stream_rejects_every_torn_boundary_and_preserves_committed_prefix() {
+    fn rxwl_wal_and_rxsn_snapshot_reject_every_torn_boundary() {
         let r1 = encode_framed_record(1, 1, b"committed-record-one");
         let r2 = encode_framed_record(2, 1, &vec![0x5Au8; 5000]);
+        assert_eq!(&r1[0..4], b"RXWL");
+
         let mut stream = Vec::new();
         stream.extend_from_slice(&r1);
         stream.extend_from_slice(&r2);
@@ -4536,92 +5120,713 @@ mod tests {
         assert_eq!(clean.records.len(), 2);
         assert_eq!(clean.torn_reason, None);
 
-        // 1. Corrupt length field of record 2 -> caught by header CRC.
+        // 1. Corrupt length field of record 2 -> caught by CRC32C or LengthOutOfBounds/TruncatedPayload.
         let mut bad_len = stream.clone();
-        bad_len[r1.len() + 4] ^= 0xFF;
+        bad_len[r1.len() + 7] ^= 0x05;
         let d_len = decode_framed_stream(&bad_len);
         assert_eq!(d_len.records.len(), 1);
-        assert_eq!(d_len.torn_reason, Some(TornRecordReason::HeaderCrcMismatch));
+        assert!(d_len.torn_reason.is_some());
 
-        // 2. Corrupt payload across 4 KiB boundary -> caught by payload CRC.
+        // 2. Corrupt payload across 4 KiB boundary -> caught by CRC32C mismatch.
         let mut bad_pay = stream.clone();
         bad_pay[4096] ^= 0x01;
         let d_pay = decode_framed_stream(&bad_pay);
         assert_eq!(d_pay.records.len(), 1);
-        assert_eq!(d_pay.torn_reason, Some(TornRecordReason::PayloadCrcMismatch));
+        assert_eq!(d_pay.torn_reason, Some(TornRecordReason::Crc32cMismatch));
 
-        // 3. Corrupt tail magic -> caught by BadTailMagic.
-        let mut bad_tail = stream.clone();
-        let last = bad_tail.len() - 1;
-        bad_tail[last] ^= 0xFF;
-        let d_tail = decode_framed_stream(&bad_tail);
-        assert_eq!(d_tail.records.len(), 1);
-        assert_eq!(d_tail.torn_reason, Some(TornRecordReason::BadTailMagic));
+        // 3. Corrupt CRC32C field -> caught by Crc32cMismatch.
+        let mut bad_crc = stream.clone();
+        bad_crc[r1.len() + 24] ^= 0xFF;
+        let d_crc = decode_framed_stream(&bad_crc);
+        assert_eq!(d_crc.records.len(), 1);
+        assert_eq!(d_crc.torn_reason, Some(TornRecordReason::Crc32cMismatch));
 
         // 4. Truncate tail mid-record -> caught by TruncatedPayload.
         let truncated = &stream[..stream.len() - 7];
         let d_trunc = decode_framed_stream(truncated);
         assert_eq!(d_trunc.records.len(), 1);
-        assert_eq!(d_trunc.torn_reason, Some(TornRecordReason::TruncatedPayload));
+        assert_eq!(
+            d_trunc.torn_reason,
+            Some(TornRecordReason::TruncatedPayload)
+        );
+
+        // 5. RXSN snapshot framing verification & tear rejection.
+        let snap = ZonalSnapshotRecord {
+            last_included_term: 2,
+            last_included_index: 9,
+            state_bytes: vec![0x42; 4500],
+        };
+        let encoded_snap = encode_snapshot_record(&snap);
+        assert_eq!(&encoded_snap[0..4], b"RXSN");
+        assert_eq!(decode_snapshot_record(&encoded_snap), Ok(snap));
+
+        let mut bad_snap_magic = encoded_snap.clone();
+        bad_snap_magic[0] ^= 0xFF;
+        assert_eq!(
+            decode_snapshot_record(&bad_snap_magic),
+            Err(TornRecordReason::BadMagic)
+        );
+
+        let mut bad_snap_cross_blk = encoded_snap.clone();
+        bad_snap_cross_blk[4096] ^= 0xAA;
+        assert_eq!(
+            decode_snapshot_record(&bad_snap_cross_blk),
+            Err(TornRecordReason::Crc32cMismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_discards_sub_quorum_single_disk_and_minority_wal_entries() {
+        for topo in [
+            TopologyKind::FourByFour,
+            TopologyKind::ThreeByTwo,
+            TopologyKind::FourByTwo,
+        ] {
+            let spec = topo.spec();
+            let mut cluster = ExpressSimCluster::new(spec, 2026, ProbeRegistry::new());
+            let pool_a1 = cluster.primary_pool_uuid();
+            let bkt = cluster
+                .create_directory_bucket("quorum-dir--aza--x-s3", "az-a", pool_a1.clone())
+                .await
+                .expect("create bucket");
+            let sess = cluster
+                .issue_session("u1", "quorum-dir--aza--x-s3", SessionMode::ReadWrite)
+                .expect("session");
+            let _ = cluster
+                .put_or_append(
+                    &pool_a1,
+                    "n1",
+                    &sess,
+                    "quorum-dir--aza--x-s3",
+                    "committed",
+                    None,
+                    b"durable-quorum-data",
+                    None,
+                    None,
+                    Some(&pool_a1),
+                    None,
+                )
+                .await
+                .expect("committed put");
+            let committed_len = cluster.commit_log.len();
+            let next_idx = (committed_len as u64) + 1;
+
+            // Craft a valid-CRC uncommitted WAL record for phantom key "uncommitted-phantom"
+            // and write it onto ONLY 1 disk (and then `write_quorum - 1` disks!).
+            let phantom_manifest = ObjectManifest {
+                object_id: ObjectId("obj-phantom".into()),
+                bucket_incarnation: bkt.incarnation_id,
+                content_generation: 1,
+                logical_length: 7,
+                cumulative_parts: 1,
+                segments: Vec::new(),
+                full_crc64nvme: crc64nvme(b"phantom"),
+                full_sha256: sha256_hex(b"phantom"),
+                etag: "\"phantom\"".into(),
+                last_modified_ms: 1000,
+                encryption_key_id: "kms-1".into(),
+                format_version: 2,
+            };
+            let phantom_cmd = ZonalCommand::AppendCommit {
+                bucket_name: "quorum-dir--aza--x-s3".into(),
+                bucket_incarnation: bkt.incarnation_id,
+                key: "uncommitted-phantom".into(),
+                manifest: phantom_manifest,
+                attempt_id: "att-phantom".into(),
+                write_offset: Some(0),
+                replaced_attempts: Vec::new(),
+            };
+            let phantom_frame = encode_framed_record(
+                next_idx,
+                cluster.raft_term,
+                &serde_json::to_vec(&phantom_cmd).unwrap(),
+            );
+
+            // Case A: 1 single disk holds the uncommitted entry (< write_quorum).
+            let single_disk = &cluster.pools[0].nodes[0].disks[0];
+            let mut raw = single_disk
+                .read_file("express/log/zonal_commit.wal")
+                .await
+                .unwrap()
+                .to_vec();
+            raw.extend_from_slice(&phantom_frame);
+            write_durable_atomic(
+                single_disk,
+                "express/log/zonal_commit.wal",
+                Bytes::from(raw),
+            )
+            .await
+            .unwrap();
+
+            let replayed = cluster.crash_and_recover(false).await.unwrap();
+            assert_eq!(
+                replayed, committed_len,
+                "{topo}: single-disk uncommitted WAL entry MUST be discarded on recovery"
+            );
+            assert!(
+                !cluster
+                    .name_index
+                    .contains_key(&(bkt.incarnation_id, "uncommitted-phantom".into()))
+            );
+
+            // Case B: `write_quorum - 1` disks hold the uncommitted entry -> STILL discarded!
+            let mut injected = 0usize;
+            for node in &cluster.pools[0].nodes {
+                for disk in &node.disks {
+                    if injected >= spec.write_quorum - 1 {
+                        break;
+                    }
+                    let mut raw = disk
+                        .read_file("express/log/zonal_commit.wal")
+                        .await
+                        .unwrap()
+                        .to_vec();
+                    raw.extend_from_slice(&phantom_frame);
+                    write_durable_atomic(disk, "express/log/zonal_commit.wal", Bytes::from(raw))
+                        .await
+                        .unwrap();
+                    injected += 1;
+                }
+            }
+            let replayed2 = cluster.crash_and_recover(false).await.unwrap();
+            assert_eq!(
+                replayed2, committed_len,
+                "{topo}: write_quorum-1 uncommitted WAL entries MUST be discarded on recovery"
+            );
+            assert!(
+                !cluster
+                    .name_index
+                    .contains_key(&(bkt.incarnation_id, "uncommitted-phantom".into()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reed_solomon_segment_parity_reconstructs_and_fails_closed_past_parity() {
+        let spec = TopologyKind::ThreeByTwo.spec(); // 6 drives: 3 data + 3 parity
+        let mut cluster = ExpressSimCluster::new(spec, 99, ProbeRegistry::new());
+        let pool_a1 = cluster.primary_pool_uuid();
+        let _ = cluster
+            .create_directory_bucket("rs-dir--aza--x-s3", "az-a", pool_a1.clone())
+            .await
+            .unwrap();
+        let sess = cluster
+            .issue_session("u1", "rs-dir--aza--x-s3", SessionMode::ReadWrite)
+            .unwrap();
+        let payload: Vec<u8> = (0..1500).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        let _ = cluster
+            .put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "rs-dir--aza--x-s3",
+                "rs-obj",
+                Some(0),
+                &payload,
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Confirm shards stored on disks are distinct RS shards (not identical full copies!).
+        let seg = &cluster
+            .name_index
+            .values()
+            .next()
+            .unwrap()
+            .manifest
+            .segments[0];
+        assert_eq!(seg.data_shards, 3);
+        assert_eq!(seg.parity_shards, 3);
+        let d0 = cluster.pools[0].nodes[0].disks[0]
+            .read_file(&seg.physical_key)
+            .await
+            .unwrap();
+        let d3 = cluster.pools[0].nodes[1].disks[1]
+            .read_file(&seg.physical_key)
+            .await
+            .unwrap();
+        assert_ne!(d0, d3, "data shard and parity shard must differ");
+        assert!(
+            d0.len() < payload.len(),
+            "each RS shard is ~payload/k bytes"
+        );
+
+        // Drop ALL 3 data drives (indices 0, 1, 2) -> reconstruct solely from 3 parity shards!
+        cluster.pools[0].set_offline_drive_indices(&BTreeSet::from([0, 1, 2]));
+        let got = cluster
+            .get_object(&pool_a1, "n2", &sess, "rs-dir--aza--x-s3", "rs-obj")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.payload, payload);
+
+        // Drop 4 drives (> parity_shards=3) -> MUST fail closed with QuorumNotMet!
+        cluster.pools[0].set_offline_drive_indices(&BTreeSet::from([0, 1, 2, 3]));
+        let err = cluster
+            .get_object(&pool_a1, "n3", &sess, "rs-dir--aza--x-s3", "rs-obj")
+            .await;
+        assert!(matches!(err, Err(ExpressError::QuorumNotMet { .. })));
+    }
+
+    #[tokio::test]
+    async fn protocol_fidelity_offsets_limits_client_token_trailing_slash_and_8_conditions() {
+        let mut cluster =
+            ExpressSimCluster::new(TopologyKind::ThreeByTwo.spec(), 404, ProbeRegistry::new());
+        let pool_a1 = cluster.primary_pool_uuid();
+        let bkt = cluster
+            .create_directory_bucket("proto-dir--aza--x-s3", "az-a", pool_a1.clone())
+            .await
+            .unwrap();
+        let sess = cluster
+            .issue_session("u1", "proto-dir--aza--x-s3", SessionMode::ReadWrite)
+            .unwrap();
+
+        // 1. write_offset: Some(0) creates new object; second Some(0) fails with InvalidWriteOffset!
+        let r0 = cluster
+            .put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "k",
+                Some(0),
+                b"hello",
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await
+            .unwrap();
+        let dup_zero = cluster
+            .put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "k",
+                Some(0),
+                b"other",
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await;
+        assert_eq!(
+            dup_zero,
+            Err(ExpressError::InvalidWriteOffset {
+                expected: 5,
+                got: 0
+            })
+        );
+
+        // write_offset: None overwrites cleanly with a new ObjectId!
+        let ov = cluster
+            .put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "k",
+                None,
+                b"overwritten",
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(ov.object_id, r0.object_id);
+
+        // 2. 5 GiB limit & 10,000 cumulative part limit!
+        assert!(validate_write_limits(MAX_SINGLE_WRITE_BYTES, MAX_EXPRESS_PARTS).is_ok());
+        let too_big = cluster
+            .put_or_append_with_declared_len(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "big",
+                None,
+                b"x",
+                Some(MAX_SINGLE_WRITE_BYTES + 1),
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await;
+        assert!(matches!(too_big, Err(ExpressError::EntityTooLarge { .. })));
+
+        // Set cumulative_parts to 9,999 -> append 10,000 succeeds -> 10,001 fails TooManyParts!
+        cluster
+            .name_index
+            .get_mut(&(bkt.incarnation_id, "k".into()))
+            .unwrap()
+            .manifest
+            .cumulative_parts = MAX_EXPRESS_PARTS - 1;
+        let p10k = cluster
+            .put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "k",
+                Some(11),
+                b"!",
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(p10k.logical_length, 12);
+        let p10001 = cluster
+            .put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "k",
+                Some(12),
+                b"!",
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await;
+        assert!(matches!(p10001, Err(ExpressError::TooManyParts { .. })));
+
+        // 3. Trailing-slash rejection & ClientToken visible ASCII 33..=126 (1..=64) checks!
+        assert!(matches!(
+            cluster
+                .rename_object(
+                    &pool_a1,
+                    "n1",
+                    &sess,
+                    "proto-dir--aza--x-s3",
+                    "k/",
+                    "dst",
+                    None,
+                    RenameConditions::default(),
+                    None,
+                )
+                .await,
+            Err(ExpressError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            cluster
+                .rename_object(
+                    &pool_a1,
+                    "n1",
+                    &sess,
+                    "proto-dir--aza--x-s3",
+                    "k",
+                    "dir/",
+                    None,
+                    RenameConditions::default(),
+                    None,
+                )
+                .await,
+            Err(ExpressError::InvalidRequest(_))
+        ));
+        for bad_tok in ["", "has space", "ctrl\x1f", "del\x7f", &"a".repeat(65)] {
+            assert!(
+                matches!(
+                    validate_client_token(bad_tok),
+                    Err(ExpressError::InvalidClientToken(_))
+                ),
+                "expected InvalidClientToken for {bad_tok:?}"
+            );
+        }
+        assert!(validate_client_token("!").is_ok());
+        assert!(validate_client_token(&"~".repeat(64)).is_ok());
+
+        // 4. All 8 RenameObject conditional headers!
+        cluster.clock.advance(Duration::from_secs(10));
+        let _ = cluster
+            .put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "dst",
+                None,
+                b"target",
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await
+            .unwrap();
+        let src_entry = cluster
+            .name_index
+            .get(&(bkt.incarnation_id, "k".into()))
+            .unwrap()
+            .clone();
+        let dst_entry = cluster
+            .name_index
+            .get(&(bkt.incarnation_id, "dst".into()))
+            .unwrap()
+            .clone();
+
+        // Failing branches for all 8 headers:
+        let bad_conds = [
+            RenameConditions {
+                src_if_match: Some("\"wrong\"".into()),
+                ..Default::default()
+            },
+            RenameConditions {
+                src_if_none_match: Some(src_entry.manifest.etag.clone()),
+                ..Default::default()
+            },
+            RenameConditions {
+                src_if_modified_since_ms: Some(src_entry.manifest.last_modified_ms),
+                ..Default::default()
+            },
+            RenameConditions {
+                src_if_unmodified_since_ms: Some(src_entry.manifest.last_modified_ms - 1),
+                ..Default::default()
+            },
+            RenameConditions {
+                dst_if_match: Some("\"wrong-dst\"".into()),
+                ..Default::default()
+            },
+            RenameConditions {
+                dst_if_none_match: Some("*".into()),
+                ..Default::default()
+            },
+            RenameConditions {
+                dst_if_modified_since_ms: Some(dst_entry.manifest.last_modified_ms),
+                ..Default::default()
+            },
+            RenameConditions {
+                dst_if_unmodified_since_ms: Some(dst_entry.manifest.last_modified_ms - 1),
+                ..Default::default()
+            },
+        ];
+        for (i, cond) in bad_conds.into_iter().enumerate() {
+            let res = cluster
+                .rename_object(
+                    &pool_a1,
+                    "n1",
+                    &sess,
+                    "proto-dir--aza--x-s3",
+                    "k",
+                    "dst",
+                    None,
+                    cond,
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(res, Err(ExpressError::PreconditionFailed(_))),
+                "condition #{i} should have failed PreconditionFailed, got {res:?}"
+            );
+        }
+
+        // Passing combination of source + destination conditions!
+        let ok_cond = RenameConditions {
+            src_if_match: Some(src_entry.manifest.etag.clone()),
+            src_if_none_match: Some("\"other\"".into()),
+            dst_if_match: Some(dst_entry.manifest.etag.clone()),
+            dst_if_none_match: Some("\"other-dst\"".into()),
+            ..Default::default()
+        };
+        let ok_res = cluster
+            .rename_object(
+                &pool_a1,
+                "n1",
+                &sess,
+                "proto-dir--aza--x-s3",
+                "k",
+                "dst",
+                Some("valid-tok-1"),
+                ok_cond,
+                None,
+            )
+            .await;
+        assert!(
+            ok_res.is_ok(),
+            "matching conditions must commit: {ok_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_object_cancel_never_leaks_pending_txs_or_locks() {
+        let cluster =
+            ExpressSimCluster::new(TopologyKind::ThreeByTwo.spec(), 77, ProbeRegistry::new());
+        let pool_a1 = cluster.primary_pool_uuid();
+        let cluster_arc = Arc::new(tokio::sync::Mutex::new(cluster));
+        let sess = {
+            let mut g = cluster_arc.lock().await;
+            g.create_directory_bucket("cancel-dir--aza--x-s3", "az-a", pool_a1.clone())
+                .await
+                .unwrap();
+            g.issue_session("u1", "cancel-dir--aza--x-s3", SessionMode::ReadWrite)
+                .unwrap()
+        };
+
+        {
+            let mut g = cluster_arc.lock().await;
+            g.put_or_append(
+                &pool_a1,
+                "n1",
+                &sess,
+                "cancel-dir--aza--x-s3",
+                "src-cancel",
+                None,
+                b"payload",
+                None,
+                None,
+                Some(&pool_a1),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let c_op = Arc::clone(&cluster_arc);
+        let c_ver = Arc::clone(&cluster_arc);
+        let pool_op = pool_a1.clone();
+        let sess_op = sess.clone();
+        let rep = sweep_all_yield_boundaries(
+            256,
+            move |_cut| {
+                let c = Arc::clone(&c_op);
+                let pool = pool_op.clone();
+                let s = sess_op.clone();
+                async move {
+                    let mut g = c.lock().await;
+                    let _ = g
+                        .rename_object(
+                            &pool,
+                            "n1",
+                            &s,
+                            "cancel-dir--aza--x-s3",
+                            "src-cancel",
+                            "dst-cancel",
+                            Some("tok-cancel-sweep"),
+                            RenameConditions::default(),
+                            None,
+                        )
+                        .await;
+                }
+            },
+            move |_cut, _outcome| {
+                let c = Arc::clone(&c_ver);
+                async move {
+                    let g = c.lock().await;
+                    assert_eq!(g.active_lock_count(), 0, "leaked zonal lock on cancel");
+                    assert_eq!(g.pending_tx_count(), 0, "leaked pending_tx on cancel");
+                }
+            },
+        )
+        .await;
+        assert!(rep.completed_on_final_step);
+        assert!(rep.cancellations_tested >= 5);
     }
 
     #[test]
-    fn negative_counterexample_oracle_rejects_double_append_at_same_offset() {
+    fn negative_counterexample_oracle_rejects_concurrent_offset_zero_and_double_append() {
         let mut oracle = ExpressReferenceOracle::new(ProbeRegistry::new());
-        let obj = ObjectId("obj-1".into());
-        let p0 = b"hello";
+        let p0 = b"first-winner";
         oracle.record_append_committed(
             1,
             "k",
-            obj.clone(),
+            ObjectId("obj-a".into()),
             1,
-            0,
+            Some(0),
             p0,
-            "att-0",
+            "att-a",
             crc64nvme(p0),
             &sha256_hex(p0),
-            "\"e0\"",
+            "\"ea\"",
             1000,
-            "kms-1",
-        );
-        let p1 = b"-world";
-        let full1 = b"hello-world";
-        oracle.record_append_committed(
-            1,
-            "k",
-            obj.clone(),
-            2,
-            5,
-            p1,
-            "att-1",
-            crc64nvme(full1),
-            &sha256_hex(full1),
-            "\"e1\"",
-            1001,
             "kms-1",
         );
         assert!(oracle.is_valid());
 
-        // Broken history: a second non-empty append commits at the SAME offset 5!
-        let p2 = b"-dup";
-        let full2 = b"hello-dup";
+        // Broken history: a second concurrent offset=0 append commits with a DIFFERENT ObjectId!
+        let p0_dup = b"second-winner";
         oracle.record_append_committed(
             1,
             "k",
-            obj,
-            3,
-            5,
-            p2,
-            "att-2",
-            crc64nvme(full2),
-            &sha256_hex(full2),
-            "\"e2\"",
-            1002,
+            ObjectId("obj-b".into()),
+            1,
+            Some(0),
+            p0_dup,
+            "att-b",
+            crc64nvme(p0_dup),
+            &sha256_hex(p0_dup),
+            "\"eb\"",
+            1001,
             "kms-1",
         );
         assert!(!oracle.is_valid());
         assert_eq!(
             oracle.violations()[0].invariant,
+            "single_append_winner_per_offset"
+        );
+
+        // Also reject double-append at non-zero offset!
+        let mut oracle2 = ExpressReferenceOracle::new(ProbeRegistry::new());
+        let obj = ObjectId("obj-1".into());
+        oracle2.record_append_committed(
+            1,
+            "k",
+            obj.clone(),
+            1,
+            Some(0),
+            b"hello",
+            "att-0",
+            crc64nvme(b"hello"),
+            &sha256_hex(b"hello"),
+            "\"e0\"",
+            1000,
+            "kms-1",
+        );
+        oracle2.record_append_committed(
+            1,
+            "k",
+            obj.clone(),
+            2,
+            Some(5),
+            b"-world",
+            "att-1",
+            crc64nvme(b"hello-world"),
+            &sha256_hex(b"hello-world"),
+            "\"e1\"",
+            1001,
+            "kms-1",
+        );
+        assert!(oracle2.is_valid());
+        oracle2.record_append_committed(
+            1,
+            "k",
+            obj,
+            3,
+            Some(5),
+            b"-dup",
+            "att-2",
+            crc64nvme(b"hello-dup"),
+            &sha256_hex(b"hello-dup"),
+            "\"e2\"",
+            1002,
+            "kms-1",
+        );
+        assert!(!oracle2.is_valid());
+        assert_eq!(
+            oracle2.violations()[0].invariant,
             "single_append_winner_per_offset"
         );
     }
@@ -4641,7 +5846,7 @@ mod tests {
                 payload_crc64: crc64nvme(b"durable-v1"),
                 payload_sha256: sha256_hex(b"durable-v1"),
                 start_offset: 0,
-                encoded_len: 54,
+                encoded_len: 38,
             },
             FramedRecord {
                 index: 2,
@@ -4649,8 +5854,8 @@ mod tests {
                 payload: b"torn-garbage".to_vec(),
                 payload_crc64: crc64nvme(b"torn-garbage"),
                 payload_sha256: sha256_hex(b"torn-garbage"),
-                start_offset: 54,
-                encoded_len: 56,
+                start_offset: 38,
+                encoded_len: 40,
             },
         ];
         oracle.check_framed_recovery("wal", &bogus_recovered, &forbidden);
@@ -4684,7 +5889,7 @@ mod tests {
             "src",
             obj.clone(),
             1,
-            0,
+            Some(0),
             data,
             "att-src",
             crc64nvme(data),
@@ -4694,21 +5899,21 @@ mod tests {
             "kms-1",
         );
 
-        // Broken rename that moved payload bytes (>0).
         oracle.record_rename_committed(1, "alice", Some("tok-1"), "fp1", "src", "dst", 4096);
-        assert!(oracle
-            .violations()
-            .iter()
-            .any(|v| v.invariant == "rename_zero_payload_move"));
+        assert!(
+            oracle
+                .violations()
+                .iter()
+                .any(|v| v.invariant == "rename_zero_payload_move")
+        );
 
-        // Broken single-page LIST showing the same object_id under BOTH src and dst.
         let mut oracle2 = ExpressReferenceOracle::new(ProbeRegistry::new());
         oracle2.record_append_committed(
             1,
             "src",
             obj.clone(),
             1,
-            0,
+            Some(0),
             data,
             "att-src",
             crc64nvme(data),
@@ -4737,25 +5942,28 @@ mod tests {
             },
         ];
         oracle2.check_single_page_list(1, &dup_list);
-        assert!(oracle2
-            .violations()
-            .iter()
-            .any(|v| v.invariant == "rename_no_split_view_duplicate"));
+        assert!(
+            oracle2
+                .violations()
+                .iter()
+                .any(|v| v.invariant == "rename_no_split_view_duplicate")
+        );
     }
 
     #[test]
     fn negative_counterexample_oracle_rejects_auth_regression_mixed_v2_and_live_gc() {
-        // 1. Auth epoch regression & expired session accepted at T.
         let mut oracle = ExpressReferenceOracle::new(ProbeRegistry::new());
         let mut pools = BTreeSet::new();
         pools.insert(PoolUuid("pool-a1".into()));
         oracle.record_bucket_created("b--aza--x-s3", 1, "az-a", pools);
         oracle.record_and_check_auth_epoch(5, "step-1");
         oracle.record_and_check_auth_epoch(4, "regression");
-        assert!(oracle
-            .violations()
-            .iter()
-            .any(|v| v.invariant == "auth_epoch_monotonic"));
+        assert!(
+            oracle
+                .violations()
+                .iter()
+                .any(|v| v.invariant == "auth_epoch_monotonic")
+        );
 
         let cred = SessionCredential {
             session_id: "s1".into(),
@@ -4769,27 +5977,29 @@ mod tests {
             signing_key_epoch: 1,
         };
         oracle.check_auth_decision(&cred, 2000, false, true, true);
-        assert!(oracle
-            .violations()
-            .iter()
-            .any(|v| v.invariant == "auth_no_false_allow"));
+        assert!(
+            oracle
+                .violations()
+                .iter()
+                .any(|v| v.invariant == "auth_no_false_allow")
+        );
 
-        // 2. Mixed-version v2 write allowed before all nodes have READ_V1.
         let mut cap_oracle = ExpressReferenceOracle::new(ProbeRegistry::new());
         cap_oracle.check_capability_transition(false, 1, true);
-        assert!(cap_oracle
-            .violations()
-            .iter()
-            .any(|v| v.invariant == "capability_no_mixed_version_v2_write"));
+        assert!(
+            cap_oracle
+                .violations()
+                .iter()
+                .any(|v| v.invariant == "capability_no_mixed_version_v2_write")
+        );
 
-        // 3. GC deleting a live segment attempt.
         let mut gc_oracle = ExpressReferenceOracle::new(ProbeRegistry::new());
         gc_oracle.record_append_committed(
             1,
             "live",
             ObjectId("obj-live".into()),
             1,
-            0,
+            Some(0),
             b"abc",
             "att-live",
             crc64nvme(b"abc"),
@@ -4799,9 +6009,11 @@ mod tests {
             "kms-1",
         );
         gc_oracle.check_gc_deletion(1, "att-live");
-        assert!(gc_oracle
-            .violations()
-            .iter()
-            .any(|v| v.invariant == "gc_never_deletes_live_or_leased"));
+        assert!(
+            gc_oracle
+                .violations()
+                .iter()
+                .any(|v| v.invariant == "gc_never_deletes_live_or_leased")
+        );
     }
 }
