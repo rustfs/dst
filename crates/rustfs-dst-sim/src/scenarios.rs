@@ -34,7 +34,8 @@ use crate::enterprise_data::{
 use crate::gaps::{
     run_conditional_etag_scenario, run_delete_legacy_ambiguous_scenario,
     run_ec0_fail_closed_scenario, run_ec1_heal_scenario, run_format_bootstrap_scenario,
-    run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario, run_sse_key_routing_scenario,
+    run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario,
+    run_scanner_continuous_write_observation_scenario, run_sse_key_routing_scenario,
     run_suspended_versioning_scenario,
 };
 use crate::governance::{
@@ -218,6 +219,8 @@ pub enum ScenarioKind {
     RebalanceMpuIncarnation,
     /// Finished delete TxA + unjournaled 1/12 legacy xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on post-resolution recheck (rustfs/rustfs#9669).
     DeleteLegacyAmbiguous,
+    /// Continuous 24/7 writes downgrading post-EOF DirectoryStamp mutations to uncertified full-tree observations without failure debt and advancing snapshot progress monotonically until quiescent recertification (rustfs/rustfs#10641, #10648).
+    ScannerContinuousWriteObservation,
 }
 
 impl ScenarioKind {
@@ -316,7 +319,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 16] = [
+    pub const GAPS: [ScenarioKind; 17] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -333,6 +336,7 @@ impl ScenarioKind {
         ScenarioKind::ReplReadProxyDeleteMarker,
         ScenarioKind::RebalanceMpuIncarnation,
         ScenarioKind::DeleteLegacyAmbiguous,
+        ScenarioKind::ScannerContinuousWriteObservation,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -342,7 +346,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 60] = [
+    pub const ALL: [ScenarioKind; 61] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -403,6 +407,7 @@ impl ScenarioKind {
         ScenarioKind::ReplReadProxyDeleteMarker,
         ScenarioKind::RebalanceMpuIncarnation,
         ScenarioKind::DeleteLegacyAmbiguous,
+        ScenarioKind::ScannerContinuousWriteObservation,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -469,6 +474,7 @@ impl ScenarioKind {
             Self::ReplReadProxyDeleteMarker => "repl-read-proxy-delete-marker",
             Self::RebalanceMpuIncarnation => "rebalance-mpu-incarnation",
             Self::DeleteLegacyAmbiguous => "delete-legacy-ambiguous",
+            Self::ScannerContinuousWriteObservation => "scanner-continuous-write-observation",
         }
     }
 
@@ -653,6 +659,9 @@ impl ScenarioKind {
             }
             Self::DeleteLegacyAmbiguous => {
                 "[#9669] Finished delete TxA + 1/12 unjournaled xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on recheck"
+            }
+            Self::ScannerContinuousWriteObservation => {
+                "[#10641/#10648] Continuous writes downgrade post-EOF DirectoryStamp mutations to uncertified observations with zero failure debt and advance snapshot progress monotonically until recertification"
             }
         }
     }
@@ -1281,6 +1290,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::DeleteLegacyAmbiguous => {
             ops = run_delete_legacy_ambiguous_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerContinuousWriteObservation => {
+            ops = run_scanner_continuous_write_observation_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
