@@ -3388,6 +3388,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remounted_replacement_needs_a_fresh_sweep_on_4x4() {
+        // Replay the same restart with and without the predecessor's cursor.
+        // The native handoff tests decide which generation may own the drive.
+        let topology = TopologyKind::FourByFour.spec();
+        for inherit_cursor in [true, false] {
+            let site = Arc::new(SimCluster::new(topology, 10282));
+            let clock = site.clock.clone();
+            let new_scanner = || {
+                SimDataScanner::new(
+                    Arc::clone(&site),
+                    Arc::new(SimCluster::new(topology, 10283)),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    clock.clone(),
+                    SimRng::from_seed(10282),
+                    SimPacingController::new(
+                        clock.clone(),
+                        SimScannerSpeed::Fast,
+                        true,
+                        None,
+                        SimWorkloadAdmission::default(),
+                    ),
+                    ProbeRegistry::new(),
+                )
+            };
+            let mut scanner = new_scanner();
+            scanner.bucket_quantum_objects = 1;
+            let (node, drive, _) = site.drive_slots().pop().unwrap();
+            let disk = &site.nodes[&node].disks[drive];
+            let mut shards = Vec::new();
+            for (key, byte) in [("a", 41), ("b", 42)] {
+                let obj = scanner
+                    .fg_put_object(
+                        false,
+                        "bucket",
+                        key,
+                        &[byte; 1024],
+                        BTreeMap::new(),
+                        None,
+                        0,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                let path = format!("bucket/{key}/{}/part.1", obj.version_id);
+                let bytes = disk.read_durable_file_sync(&path).unwrap();
+                shards.push((path, bytes));
+            }
+            let read = |i: usize| disk.read_durable_file_sync(&shards[i].0);
+            site.wipe_drive(&node, drive);
+            let mut trace = Vec::new();
+            scanner.run_cycle(&mut trace).await;
+            assert_eq!(scanner.bucket_checkpoints["bucket"], "b");
+            assert_eq!(read(0).as_ref(), Some(&shards[0].1));
+            assert!(read(1).is_none());
+
+            // Cross the old deadline. On rejoin the same slot has bad
+            // bytes before its saved cursor, even though the key still exists.
+            clock.advance(Duration::from_secs(301));
+            site.crash_node(&node);
+            assert!(disk.inject_bitrot(&shards[0].0));
+            let damaged = read(0).unwrap();
+            assert_ne!(damaged, shards[0].1);
+            site.restart_node(&node);
+            let mut successor = new_scanner();
+            if inherit_cursor {
+                successor.bucket_checkpoints = scanner.bucket_checkpoints;
+            }
+            successor.run_cycle(&mut trace).await;
+            assert!(successor.bucket_checkpoints.is_empty());
+            assert_eq!(read(1).as_ref(), Some(&shards[1].1));
+            if inherit_cursor {
+                assert_eq!(
+                    read(0),
+                    Some(damaged),
+                    "stale cursor must expose the skipped shard"
+                );
+            } else {
+                assert_eq!(read(0).as_ref(), Some(&shards[0].1));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn disk_io_budget_throttles_when_iops_or_bytes_exceeded() {
         let clock = SimClock::new().with_auto_advance(true);
         // 20 IOPS with 100ms burst window -> initial burst cap is 2.0 tokens.
