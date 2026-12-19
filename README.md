@@ -126,6 +126,8 @@ Run `scripts/check-retention-admission.sh /path/to/rustfs` against a checkout co
 
 Run `cargo test -p rustfs-dst-sim --test heal_quorum`. The deterministic 4×4 model stops one node in an EC 12+4 set, injects one additional bad shard in each of two keys, and checks that the intact canary remains readable at quorum. A second set can repair independently. Both deferred objects repair after rejoin and virtual deadline expiry. This scenario supplies model evidence for [rustfs/rustfs#10164](https://github.com/rustfs/rustfs/issues/10164).
 
+Run `cargo test -p rustfs-dst-sim --test heal_quorum replacement_after_quorum_delete` for [rustfs/rustfs#10671](https://github.com/rustfs/rustfs/issues/10671). The 3×1 EC:1 model takes a member offline during a quorum delete, restarts all three members and wipes another drive. It checks that a missing source and corrupt live data each block repair, a stale IAM shard stays isolated, and a live key can be read using the replacement after a restart. This tests per-key repair in the simulator. The production bucket walk and replacement retry state require separate coverage.
+
 ### Replacement handoff after a restart
 
 Run `cargo test -p rustfs-dst-sim --lib remounted_replacement_needs_a_fresh_sweep_on_4x4` for [rustfs/rustfs#10282](https://github.com/rustfs/rustfs/issues/10282). The 4×4 EC:4 model replays seed 10282 twice. After a partial rebuild and 301 virtual seconds, the target restarts with a damaged shard before the saved cursor. Inheriting the cursor leaves the damage undetected. A fresh scan restores both shards byte for byte.
