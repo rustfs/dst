@@ -9402,7 +9402,13 @@ mod tests {
 
     #[tokio::test]
     async fn issue_10308_heal_and_restart_preserve_subquorum_delete_evidence() {
-        for (key, live_copies, split) in [("split", 11, true), ("legacy-backups", 10, false)] {
+        use rustfs_dst_runtime::disk::DiskFaultConfig;
+
+        for (key, split, legacy) in [
+            ("split", true, false),
+            ("legacy-backups", false, true),
+            ("known-rollback", false, false),
+        ] {
             let cluster = SimCluster::new_with_config(
                 TopologyKind::FourByFour.spec(),
                 10308,
@@ -9416,14 +9422,47 @@ mod tests {
             let bucket = "subquorum-delete";
             let object_dir = format!("{bucket}/{key}");
             let meta_path = format!("{object_dir}/xl.meta");
-            let put = cluster
+            let mut put = cluster
                 .put_object("n1", bucket, key, b"retained", PutConditions::default())
                 .await
                 .expect("commit a healthy starting object");
             let slots = cluster.drive_slots();
-            for (idx, (node, drive, _)) in slots.iter().enumerate().skip(live_copies) {
+            // Positive control for the same 10+6 layout with identifiable rollback records.
+            if !split && !legacy {
+                let prior = put;
+                put = cluster
+                    .put_object("n1", bucket, key, b"current", PutConditions::default())
+                    .await
+                    .expect("commit the overwrite");
+                let rollback = RollbackBackupMeta {
+                    bucket: bucket.into(),
+                    key: key.into(),
+                    old_data_dir: prior.version_id,
+                    old_generation: prior.generation,
+                    new_data_dir: put.version_id.clone(),
+                    new_generation: put.generation,
+                    is_pure_write_rollback: true,
+                };
+                for (node, drive, _) in &slots[8..] {
+                    cluster
+                        .write_rollback_backup(node, *drive, bucket, key, "rollback", &rollback)
+                        .await
+                        .expect("stage a pure write rollback");
+                }
+            }
+            for (node, drive, idx) in &slots {
                 let disk = &cluster.nodes[node].disks[*drive];
-                if split && idx == live_copies {
+                // Two live replicas and all six missing replicas retain legacy backups.
+                if legacy && *idx >= 8 {
+                    let backup = disk.read_file(&meta_path).await.unwrap();
+                    let backup_dir = format!("{object_dir}/legacy");
+                    let backup_path = format!("{backup_dir}/xl.meta.bkp");
+                    disk.create_dir_all(&backup_dir).await.unwrap();
+                    disk.write_file(&backup_path, backup).await.unwrap();
+                    disk.fsync_file(&backup_path).await.unwrap();
+                    fsync_dir_chain(disk, &backup_dir).await.unwrap();
+                }
+                if split && *idx == 11 {
                     let marker = XlMeta {
                         bucket: bucket.to_owned(),
                         key: key.to_owned(),
@@ -9432,16 +9471,11 @@ mod tests {
                     let bytes = serde_json::to_vec(&marker).expect("encode simulated marker");
                     disk.write_file(&meta_path, bytes.into()).await.unwrap();
                     disk.fsync_file(&meta_path).await.unwrap();
-                } else {
-                    if !split {
-                        let backup = disk.read_file(&meta_path).await.unwrap();
-                        let backup_dir = format!("{object_dir}/legacy");
-                        let backup_path = format!("{backup_dir}/xl.meta.bkp");
-                        disk.create_dir_all(&backup_dir).await.unwrap();
-                        disk.write_file(&backup_path, backup).await.unwrap();
-                        disk.fsync_file(&backup_path).await.unwrap();
-                        fsync_dir_chain(disk, &backup_dir).await.unwrap();
-                    }
+                } else if split && *idx >= 12 {
+                    disk.remove_dir_all(&object_dir).await.unwrap();
+                    disk.fsync_dir(bucket).await.unwrap();
+                    continue;
+                } else if !split && *idx >= 10 {
                     disk.remove_file(&meta_path).await.unwrap();
                 }
                 disk.fsync_dir(&object_dir).await.unwrap();
@@ -9486,6 +9520,89 @@ mod tests {
                 );
                 assert_eq!(snapshot().await, before, "{key}: reboot changed evidence");
             }
+            if legacy {
+                // A read miss does not authorize replay against the ten current copies.
+                let recovery = cluster
+                    .recover_unversioned_delete_multi_receipt(
+                        "n1",
+                        bucket,
+                        key,
+                        None,
+                        AdoptCommitSelectionMode::PerCopyMatchingAuthority,
+                    )
+                    .await;
+                assert!(matches!(
+                    recovery,
+                    Err(StoreError::ReadQuorumNotMet {
+                        healthy: 6,
+                        required: 12
+                    })
+                ));
+                assert_eq!(snapshot().await, before, "replay changed legacy evidence");
+                continue;
+            }
+
+            // Model the transaction after admission. All drives answer reads, but
+            // only eleven can prepare. Even a restart must leave the layout intact.
+            for (node, drive, _) in &slots[11..] {
+                cluster.nodes[node].disks[*drive].set_faults(DiskFaultConfig {
+                    write_error_prob: 1.0,
+                    ..Default::default()
+                });
+            }
+            let failed = cluster
+                .delete_object_unversioned_absence_with_receipt("n1", bucket, key)
+                .await;
+            assert!(
+                matches!(
+                    failed,
+                    Err(StoreError::WriteQuorumNotMet {
+                        acked: 11,
+                        required: 12
+                    })
+                ),
+                "{key}: {failed:?}"
+            );
+            for (node, drive, _) in &slots {
+                let disk = &cluster.nodes[node].disks[*drive];
+                disk.set_faults(DiskFaultConfig::default());
+                disk.crash_and_reboot();
+            }
+            assert_eq!(
+                snapshot().await,
+                before,
+                "{key}: failed prepare changed evidence"
+            );
+
+            let committed = cluster
+                .delete_object_unversioned_absence_with_receipt("n2", bucket, key)
+                .await
+                .expect("retry with all drives writable");
+            let expected_generation = put.generation + u64::from(split) + 1;
+            assert_eq!(committed.receipt.delete_generation, expected_generation);
+            assert_eq!(committed.acked_drives, 16);
+            assert!(!committed.pending_recovery);
+            for (node, drive, _) in &slots {
+                let disk = &cluster.nodes[node].disks[*drive];
+                disk.crash_and_reboot();
+                assert_eq!(
+                    read_finalized_delete_watermark(disk, bucket, key)
+                        .await
+                        .unwrap(),
+                    Some(expected_generation),
+                    "{key}: {node}:{drive}"
+                );
+                assert!(
+                    !disk
+                        .all_files()
+                        .iter()
+                        .any(|path| path == &meta_path || path.ends_with("/xl.meta.bkp"))
+                );
+            }
+            assert!(matches!(
+                cluster.get_object("n3", bucket, key).await,
+                Err(StoreError::NotFound(_))
+            ));
         }
     }
 
