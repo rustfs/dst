@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Model coverage for rustfs/rustfs#10164 at the EC 12+4 boundary.
+//! Model coverage for rustfs/rustfs#10164 (EC 12+4) and #10671 (EC 2+1).
 
-use rustfs_dst_runtime::clock::Clock;
+use rustfs_dst_runtime::{clock::Clock, disk::DiskIo};
 use rustfs_dst_sim::{
     ecstore::{PutConditions, SimCluster, StoreError},
     topology::TopologyKind,
@@ -120,5 +120,123 @@ async fn quorum_boundary_preserves_repairs_and_healthy_set_progress() {
             );
         }
         assert!(pending.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn replacement_after_quorum_delete_keeps_stale_config_isolated() {
+    let bucket = ".rustfs.sys";
+    let deleted = "config/iam/users/deleted/identity.json";
+    let live = "config/iam/format.json";
+    let damaged = "config/iam/users/live/identity.json";
+    let meta = format!("{bucket}/{deleted}/xl.meta");
+
+    for (seed, keep_watermark) in [0, 10671, u64::MAX]
+        .into_iter()
+        .flat_map(|seed| [(seed, true), (seed, false)])
+    {
+        let cluster = SimCluster::new(TopologyKind::ThreeByOne.spec(), seed);
+        let target = &cluster.nodes["n1"].disks[0];
+        let source = &cluster.nodes["n2"].disks[0];
+        let lagging = &cluster.nodes["n3"].disks[0];
+        for key in [deleted, live, damaged] {
+            cluster
+                .put_object("n1", bucket, key, key.as_bytes(), PutConditions::default())
+                .await
+                .expect("seed all three drives");
+        }
+        let damaged_version = cluster
+            .get_object("n2", bucket, damaged)
+            .await
+            .expect("read control")
+            .version_id;
+        let original = lagging
+            .read_durable_file_sync(&meta)
+            .expect("original metadata");
+        cluster.crash_node("n3");
+        cluster
+            .delete_object_unversioned_absence("n1", bucket, deleted)
+            .await
+            .expect("two drives acknowledge deletion");
+        cluster.restart_node("n3");
+        for node in ["n1", "n2", "n3"] {
+            cluster.crash_node(node);
+            cluster.restart_node(node);
+        }
+        assert_eq!(target.read_durable_file_sync(&meta), None);
+        assert_eq!(source.read_durable_file_sync(&meta), None);
+        assert_eq!(
+            lagging.read_durable_file_sync(&meta),
+            Some(original.clone())
+        );
+        cluster.wipe_drive("n1", 0);
+
+        // Withhold the only remaining delete witness. The blank target and
+        // one positive source alone cannot distinguish both histories.
+        cluster.crash_node("n2");
+        for key in [deleted, live] {
+            assert!(matches!(
+                cluster.heal_object("n3", bucket, key).await,
+                Err(StoreError::ReadQuorumNotMet {
+                    healthy: 1,
+                    required: 2
+                })
+            ));
+        }
+        cluster.restart_node("n2");
+
+        // The simulator adds a delete watermark beyond the scenario's evidence.
+        // Exercise the source without that shortcut as well.
+        if !keep_watermark {
+            let dir = ".rustfs.sys/delete-watermarks/.rustfs.sys";
+            assert_eq!(source.list_dir(dir).await.expect("delete witness").len(), 1);
+            source
+                .remove_dir_all(dir)
+                .await
+                .expect("exclude the simulator's delete witness");
+            source
+                .fsync_dir(".rustfs.sys/delete-watermarks")
+                .await
+                .expect("persist the fixture without the witness");
+        }
+        assert!(cluster.inject_object_bitrot("n3", 0, bucket, damaged, &damaged_version));
+        assert!(matches!(
+            cluster.heal_object("n2", bucket, damaged).await,
+            Err(StoreError::UnrecoverableBitrot {
+                healthy: 1,
+                required: 2,
+                ..
+            })
+        ));
+        assert_eq!(
+            cluster
+                .heal_object("n2", bucket, deleted)
+                .await
+                .expect("no repair for the singleton"),
+            0
+        );
+        assert_eq!(
+            cluster
+                .heal_object("n2", bucket, live)
+                .await
+                .expect("repair the live control"),
+            1
+        );
+
+        cluster.crash_node("n1");
+        cluster.restart_node("n1");
+        assert_eq!(target.read_durable_file_sync(&meta), None);
+        assert_eq!(source.read_durable_file_sync(&meta), None);
+        assert_eq!(lagging.read_durable_file_sync(&meta), Some(original));
+        assert!(matches!(
+            cluster.get_object("n3", bucket, deleted).await,
+            Err(StoreError::NotFound(_))
+        ));
+        cluster.crash_node("n3");
+        let got = cluster
+            .get_object("n1", bucket, live)
+            .await
+            .expect("replacement supplies the second shard");
+        assert_eq!(got.payload, live.as_bytes());
     }
 }
