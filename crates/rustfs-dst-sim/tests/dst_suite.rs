@@ -774,7 +774,8 @@ fn scanner_continuous_write_observation_verifies_issue_10641_probes_deterministi
     let required = [
         "scanner_continuous_write.phase1_initial_certified_baseline",
         "scanner_continuous_write.phase2_post_eof_root_mutation_downgrades_to_observation",
-        "scanner_continuous_write.phase2_compacted_child_isolates_without_failure_debt",
+        "scanner_continuous_write.phase2_multi_quantum_handoff_and_debt_state_machine",
+        "scanner_continuous_write.phase2_compacted_child_isolates_without_hard_abort",
         "scanner_continuous_write.phase2_multisource_snapshot_advances_monotonically",
         "scanner_continuous_write.phase3_quiescent_recertification_and_restart_converge",
         "scanner_continuous_write.mutants_detected_and_rejected",

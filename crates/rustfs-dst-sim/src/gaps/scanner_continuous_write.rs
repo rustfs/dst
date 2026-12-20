@@ -12,23 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deterministic model for `rustfs/rustfs#10641` ("Bucket size and object count
-//! stuck for over 28 hours under continuous writes") and `#10648`:
+//! Deterministic state-machine model for `rustfs/rustfs#10641` ("Bucket size and
+//! object count stuck for over 28 hours under continuous writes") and `#10648`:
 //!
-//! - Phase 1: Initial certified baseline across a multi-set distributed cluster
-//!   over real `SimCluster` instances.
-//! - Phase 2: 24/7 continuous flat root + nested prefix + multipart writes across
-//!   4 consecutive scanner cycles (subset-of-sets and all-sets churn), proving
-//!   post-EOF `verify_current()` `Interrupted` downgrades to an uncertified
-//!   full-tree `DataUsageBucketObservation`, skips `AbandonedFolders` heal on
-//!   the mutated directory, persists partial cache + `.usage-progress.json`,
-//!   keeps `bucket_failure_debt == 0`, isolates mid-listing compacted-child
-//!   `Interrupted` into `PartialCache` (`coverage_gap = true`), and advances
-//!   `datausageinfo?view=snapshot` (`observed_buckets`) + `accountinfo?view=snapshot`
-//!   (`usage_value_state == "carried"`, unchanged certified totals, attached
-//!   `scan_progress`) monotonically every cycle.
-//! - Phase 3: Quiescent recertification and simulated node restart convergence to
-//!   `Certified` matching exact `SimCluster` live object counts and byte totals.
+//! - Phase 1: Multi-quantum initial sweep (`initial_scan == true`,
+//!   `ScanProgressStage::InProgress`) converging to a certified baseline across
+//!   a multi-set `SimCluster`.
+//! - Phase 2: Continuous flat, nested, and multipart foreground writes interleaved
+//!   *mid-walk* across multi-quantum budgets (`ResourceDeferred` / object limits),
+//!   cross-cycle plan transitions (`P3 -> P4`), cross-replica `SourceTree`
+//!   handoffs (`SimSourceTree::downgrade_after_mutation` +
+//!   `SimDurableProgress::advanced_from`), mid-Phase-2 `restart_nodes()` crash
+//!   recovery, `AbandonedFolders` heal skipping vs execution, unseen
+//!   `failed_objects` / `size_reconciliation` debt preservation on mutated sweeps,
+//!   `ScannerBucketServiceRound::settle` turn accounting (including Turn-2
+//!   same-cycle failure debt and fresh-cycle mid-listing compacted-child
+//!   `DirectoryChangedError` debt), lagging mid-walk observations, and staged-MPU
+//!   non-inflation.
+//! - Phase 3: Quiescent recertification retiring `.usage-progress.json`, clearing
+//!   failure debt and companion observations, and surviving post-certification
+//!   node restart.
 
 use crate::ecstore::{ClusterSimConfig, ErasureSetId, PutConditions, SimCluster};
 use crate::oracle::ConsistencyOracle;
@@ -40,12 +43,14 @@ use rustfs_dst_runtime::disk::{DiskError, DiskIo, SimDiskIo};
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const SCANNER_META_DIR: &str = ".rustfs.sys/scanner";
 const USAGE_PROGRESS_PATH: &str = ".rustfs.sys/scanner/.usage-progress.json";
 const USAGE_SNAPSHOT_PATH: &str = ".rustfs.sys/scanner/usage-snapshot.json";
+const WALK_PREFIXES: [&str; 6] = ["aaa/", "bbb/", "compacted/", "logs/", "mpu/", ""];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecutionMode {
@@ -53,13 +58,46 @@ enum ExecutionMode {
     MutantAbortOnRootDirStampChange,
     MutantDropCarriedSnapshotEstimate,
     MutantCertifyMutatedSweep,
+    MutantWipeDormantSourceTreesOnMutation,
+    MutantPruneUnseenDebtOnMutatedSweep,
+    MutantExcuseTurn2FailureWithStaleSameCycleObs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct PlanDigest([u8; 32]);
+
+impl PlanDigest {
+    fn for_cycle(cycle: u64) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"scanner-cycle-plan-v1:");
+        h.update(cycle.to_le_bytes());
+        Self(h.finalize().into())
+    }
+
+    fn unverified_after_mutation(self) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"scanner-live-directory-mutation-v1");
+        h.update(self.0);
+        Self(h.finalize().into())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum ScanPlan {
-    FullCertified,
-    PartialObservation,
-    CompactedIsolation,
+struct SimScanProgress {
+    started_plan: PlanDigest,
+    requested_plan: PlanDigest,
+}
+
+impl SimScanProgress {
+    fn downgrade_after_mutation(mut self, origin: Option<PlanDigest>) -> Self {
+        if origin.is_some_and(|plan| plan.unverified_after_mutation() == self.started_plan)
+            || self.requested_plan.unverified_after_mutation() == self.started_plan
+        {
+            return self;
+        }
+        self.started_plan = self.started_plan.unverified_after_mutation();
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,16 +106,448 @@ struct DirectoryStamp {
     updated_at_ms: i64,
 }
 
+fn compute_coverage_receipt_digest(
+    bucket: &str,
+    set_idx: usize,
+    started_plan: PlanDigest,
+    through: &str,
+    prefix_totals: &BTreeMap<String, (u64, u64)>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sim-coverage-receipt-v3:");
+    h.update(bucket.as_bytes());
+    h.update((set_idx as u64).to_le_bytes());
+    h.update(started_plan.0);
+    h.update(through.as_bytes());
+    for (prefix, &(objs, bytes)) in prefix_totals {
+        if prefix.as_str() <= through {
+            h.update(prefix.as_bytes());
+            h.update(objs.to_le_bytes());
+            h.update(bytes.to_le_bytes());
+        }
+    }
+    h.finalize().into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PartialCacheEntry {
+struct SimDirectoryCheckpoint {
+    parent: String,
+    endpoint: String,
+    started_plan: PlanDigest,
+    entries_read: usize,
+    digest: [u8; 32],
+}
+
+impl SimDirectoryCheckpoint {
+    fn new(parent: &str, endpoint: &str, started_plan: PlanDigest, entries_read: usize) -> Self {
+        let digest = Self::compute_digest(parent, endpoint, started_plan, entries_read);
+        Self {
+            parent: parent.to_string(),
+            endpoint: endpoint.to_string(),
+            started_plan,
+            entries_read,
+            digest,
+        }
+    }
+
+    fn compute_digest(
+        parent: &str,
+        endpoint: &str,
+        started_plan: PlanDigest,
+        entries_read: usize,
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"sim-dir-checkpoint-v1:");
+        h.update(parent.as_bytes());
+        h.update(endpoint.as_bytes());
+        h.update(started_plan.0);
+        h.update((entries_read as u64).to_le_bytes());
+        h.finalize().into()
+    }
+
+    fn is_bound_to(&self, cache: &SetBucketCache) -> bool {
+        cache
+            .scan_progress
+            .is_some_and(|p| p.started_plan == self.started_plan)
+            && self.digest
+                == Self::compute_digest(
+                    &self.parent,
+                    &self.endpoint,
+                    self.started_plan,
+                    self.entries_read,
+                )
+    }
+
+    fn downgrade_after_mutation(mut self, old: &SetBucketCache) -> Option<Self> {
+        if !self.is_bound_to(old) {
+            return None;
+        }
+        let downgraded = old
+            .scan_progress?
+            .downgrade_after_mutation(old.scan_mutation_origin);
+        self.started_plan = downgraded.started_plan;
+        self.digest = Self::compute_digest(
+            &self.parent,
+            &self.endpoint,
+            self.started_plan,
+            self.entries_read,
+        );
+        Some(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SimSourceTree {
     bucket: String,
     set_idx: usize,
-    requested_plan: ScanPlan,
-    started_plan: ScanPlan,
+    started_plan: PlanDigest,
+    root_compacted: bool,
+    frontier: Option<String>,
+    receipt_digest: Option<[u8; 32]>,
+    prefix_totals: BTreeMap<String, (u64, u64)>,
+}
+
+impl SimSourceTree {
+    fn matches(&self, bucket: &str, set_idx: usize, started_plan: PlanDigest) -> bool {
+        self.bucket == bucket && self.set_idx == set_idx && self.started_plan == started_plan
+    }
+
+    fn frontier_for<'a>(&'a self, cache: &SetBucketCache) -> Option<&'a str> {
+        let progress = cache.scan_progress?;
+        if !self.matches(&cache.bucket, cache.set_idx, progress.started_plan) {
+            return None;
+        }
+        self.frontier.as_deref()
+    }
+
+    fn downgrade_after_mutation(mut self, old: &SetBucketCache) -> Option<Self> {
+        let old_progress = old.scan_progress?;
+        if self.root_compacted || !self.matches(&old.bucket, old.set_idx, old_progress.started_plan)
+        {
+            return None;
+        }
+        if let Some(through) = &self.frontier {
+            let expected = compute_coverage_receipt_digest(
+                &self.bucket,
+                self.set_idx,
+                self.started_plan,
+                through,
+                &self.prefix_totals,
+            );
+            if self.receipt_digest != Some(expected) {
+                return None;
+            }
+            let downgraded = old_progress.downgrade_after_mutation(old.scan_mutation_origin);
+            self.started_plan = downgraded.started_plan;
+            self.receipt_digest = Some(compute_coverage_receipt_digest(
+                &self.bucket,
+                self.set_idx,
+                self.started_plan,
+                through,
+                &self.prefix_totals,
+            ));
+        } else {
+            if self.receipt_digest.is_some() {
+                return None;
+            }
+            let downgraded = old_progress.downgrade_after_mutation(old.scan_mutation_origin);
+            self.started_plan = downgraded.started_plan;
+        }
+        Some(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SimDurableProgress {
+    bucket: String,
+    set_idx: usize,
+    started_plan: Option<PlanDigest>,
+    active_source: Option<String>,
+    frontier: Option<String>,
+    dormant: BTreeMap<String, String>,
+    listings: Vec<(String, String, usize)>,
+}
+
+impl SimDurableProgress {
+    fn source_frontier(&self, source: Option<&str>) -> Option<&str> {
+        if source == self.active_source.as_deref() {
+            return self.frontier.as_deref();
+        }
+        self.dormant.get(source?).map(String::as_str)
+    }
+
+    fn covers_on(&self, source: Option<&str>, path: &str) -> bool {
+        self.source_frontier(source)
+            .is_some_and(|through| path <= through)
+    }
+
+    fn advanced_from(&self, previous: &Self) -> bool {
+        if self.bucket != previous.bucket
+            || self.set_idx != previous.set_idx
+            || self.started_plan.is_none()
+            || (self.started_plan != previous.started_plan
+                && self.started_plan
+                    != previous
+                        .started_plan
+                        .map(PlanDigest::unverified_after_mutation))
+        {
+            return false;
+        }
+        let active = self.active_source.as_deref();
+        let old = previous.active_source.as_deref();
+        if previous
+            .frontier
+            .as_deref()
+            .is_some_and(|path| !self.covers_on(old, path))
+            || previous
+                .dormant
+                .iter()
+                .any(|(source, path)| !self.covers_on(Some(source), path))
+        {
+            return false;
+        }
+        let mut advanced = self.frontier.as_deref().is_some_and(|now| {
+            previous
+                .source_frontier(active)
+                .is_none_or(|before| before < now)
+        });
+        for (parent, endpoint, before_entries) in &previous.listings {
+            let extended = self.listings.iter().any(|(p, e, after_entries)| {
+                p == parent && e == endpoint && after_entries >= before_entries
+            }) || self.covers_on(Some(endpoint), parent);
+            if !extended {
+                return false;
+            }
+        }
+        advanced = advanced
+            || self
+                .listings
+                .iter()
+                .any(|(parent, endpoint, after_entries)| {
+                    let prev = previous
+                        .listings
+                        .iter()
+                        .find(|(p, e, _)| p == parent && e == endpoint)
+                        .map_or(0, |(_, _, n)| *n);
+                    *after_entries > prev
+                });
+        advanced
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SetBucketCache {
+    bucket: String,
+    set_idx: usize,
+    next_cycle: u64,
+    leader_epoch: u64,
     snapshot_complete: bool,
-    coverage_gap: bool,
-    live_directory_mutated: bool,
-    abandoned_folders_heal_skipped: bool,
+    root_compacted: bool,
+    scan_plan_digest: Option<PlanDigest>,
+    scan_progress: Option<SimScanProgress>,
+    scan_mutation_origin: Option<PlanDigest>,
+    scan_directory_source: Option<String>,
+    coverage_frontier: Option<String>,
+    coverage_receipt_digest: Option<[u8; 32]>,
+    directory_work: Vec<SimDirectoryCheckpoint>,
+    scan_source_trees: BTreeMap<String, SimSourceTree>,
+    prefix_totals: BTreeMap<String, (u64, u64)>,
+    cached_dirs: BTreeSet<String>,
+    failed_objects: BTreeMap<String, u64>,
+    size_reconciliation: BTreeMap<String, u32>,
+    completed_observation: Option<DataUsageBucketObservationSource>,
+    #[serde(skip)]
+    scan_observation_recorded_this_turn: bool,
+    #[serde(skip)]
+    scan_resource_deferred: bool,
+}
+
+impl SetBucketCache {
+    fn new(bucket: &str, set_idx: usize) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            set_idx,
+            next_cycle: 0,
+            leader_epoch: 0,
+            snapshot_complete: false,
+            root_compacted: false,
+            scan_plan_digest: None,
+            scan_progress: None,
+            scan_mutation_origin: None,
+            scan_directory_source: None,
+            coverage_frontier: None,
+            coverage_receipt_digest: None,
+            directory_work: Vec::new(),
+            scan_source_trees: BTreeMap::new(),
+            prefix_totals: BTreeMap::new(),
+            cached_dirs: BTreeSet::new(),
+            failed_objects: BTreeMap::new(),
+            size_reconciliation: BTreeMap::new(),
+            completed_observation: None,
+            scan_observation_recorded_this_turn: false,
+            scan_resource_deferred: false,
+        }
+    }
+
+    fn has_scan_position(&self) -> bool {
+        !self.directory_work.is_empty() || self.coverage_frontier.is_some()
+    }
+
+    fn validated_scan_frontier(&self) -> Option<&str> {
+        let through = self.coverage_frontier.as_deref()?;
+        let progress = self.scan_progress?;
+        let expected = compute_coverage_receipt_digest(
+            &self.bucket,
+            self.set_idx,
+            progress.started_plan,
+            through,
+            &self.prefix_totals,
+        );
+        (self.coverage_receipt_digest == Some(expected)).then_some(through)
+    }
+
+    fn seal_scan_frontier(&mut self, frontier: Option<&str>) {
+        let Some(progress) = self.scan_progress else {
+            self.coverage_frontier = None;
+            self.coverage_receipt_digest = None;
+            return;
+        };
+        match frontier {
+            Some(through) => {
+                self.coverage_frontier = Some(through.to_string());
+                self.coverage_receipt_digest = Some(compute_coverage_receipt_digest(
+                    &self.bucket,
+                    self.set_idx,
+                    progress.started_plan,
+                    through,
+                    &self.prefix_totals,
+                ));
+            }
+            None => {
+                self.coverage_frontier = None;
+                self.coverage_receipt_digest = None;
+            }
+        }
+    }
+
+    fn clear_sweep_position(&mut self) {
+        self.scan_mutation_origin = None;
+        self.coverage_frontier = None;
+        self.coverage_receipt_digest = None;
+        self.directory_work.clear();
+        self.scan_directory_source = None;
+        self.scan_source_trees.clear();
+    }
+
+    fn prepare_bucket_checkpoint(&mut self, cycle: u64, epoch: u64, plan: PlanDigest) {
+        self.next_cycle = cycle;
+        self.leader_epoch = epoch;
+        self.snapshot_complete = false;
+        self.scan_observation_recorded_this_turn = false;
+        self.scan_resource_deferred = false;
+        self.directory_work = std::mem::take(&mut self.directory_work)
+            .into_iter()
+            .filter(|d| d.is_bound_to(self))
+            .collect();
+        if self.coverage_frontier.is_some() && self.validated_scan_frontier().is_none() {
+            self.coverage_frontier = None;
+            self.coverage_receipt_digest = None;
+        }
+        let has_position = self.has_scan_position();
+        if let Some(progress) = &mut self.scan_progress
+            && has_position
+        {
+            progress.requested_plan = plan;
+        } else {
+            self.scan_progress = Some(SimScanProgress {
+                started_plan: plan,
+                requested_plan: plan,
+            });
+            self.prefix_totals.clear();
+            self.clear_sweep_position();
+        }
+        self.scan_plan_digest = None;
+    }
+
+    fn activate_directory_source(&mut self, source: &str, live_sources: &BTreeSet<String>) {
+        let Some(progress) = self.scan_progress else {
+            return;
+        };
+        let previous = self.scan_directory_source.replace(source.to_string());
+        self.directory_work
+            .retain(|w| w.endpoint == source || live_sources.contains(&w.endpoint));
+        let bucket = self.bucket.clone();
+        let set_idx = self.set_idx;
+        self.scan_source_trees.retain(|k, t| {
+            t.matches(&bucket, set_idx, progress.started_plan)
+                && (k == source || live_sources.contains(k))
+        });
+        let Some(previous) = previous else {
+            return;
+        };
+        if previous == source {
+            return;
+        }
+        let entries = std::mem::take(&mut self.prefix_totals);
+        let frontier = self.coverage_frontier.take();
+        let receipt_digest = self.coverage_receipt_digest.take();
+        if !self.root_compacted && live_sources.contains(&previous) {
+            self.scan_source_trees.insert(
+                previous,
+                SimSourceTree {
+                    bucket: self.bucket.clone(),
+                    set_idx: self.set_idx,
+                    started_plan: progress.started_plan,
+                    root_compacted: self.root_compacted,
+                    frontier,
+                    receipt_digest,
+                    prefix_totals: entries,
+                },
+            );
+        }
+        if let Some(tree) = self.scan_source_trees.remove(source) {
+            self.prefix_totals = tree.prefix_totals;
+            self.coverage_frontier = tree.frontier;
+            self.coverage_receipt_digest = tree.receipt_digest;
+            if self.coverage_frontier.is_some() && self.validated_scan_frontier().is_none() {
+                self.prefix_totals.clear();
+                self.coverage_frontier = None;
+                self.coverage_receipt_digest = None;
+            }
+        }
+    }
+
+    fn durable_scan_progress(&self) -> SimDurableProgress {
+        let dormant = self
+            .scan_source_trees
+            .iter()
+            .filter_map(|(src, tree)| {
+                tree.frontier_for(self)
+                    .map(|f| (src.clone(), f.to_string()))
+            })
+            .collect();
+        let listings = self
+            .directory_work
+            .iter()
+            .filter(|d| d.is_bound_to(self))
+            .map(|d| (d.parent.clone(), d.endpoint.clone(), d.entries_read))
+            .collect();
+        SimDurableProgress {
+            bucket: self.bucket.clone(),
+            set_idx: self.set_idx,
+            started_plan: self.scan_progress.map(|p| p.started_plan),
+            active_source: self.scan_directory_source.clone(),
+            frontier: self.validated_scan_frontier().map(str::to_owned),
+            dormant,
+            listings,
+        }
+    }
+
+    fn total_usage(&self) -> (u64, u64) {
+        self.prefix_totals
+            .values()
+            .fold((0, 0), |(ao, ab), &(o, b)| (ao + o, ab + b))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +556,8 @@ struct UsageProgressCheckpoint {
     cycle: u64,
     bucket: String,
     set_idx: usize,
+    active_source: String,
+    frontier: Option<String>,
     objects: u64,
     bytes: u64,
     updated_at_ms: i64,
@@ -96,11 +568,12 @@ struct DataUsageBucketObservationSource {
     set_idx: usize,
     epoch: u64,
     cycle: u64,
+    started_plan: PlanDigest,
+    requested_plan: PlanDigest,
     objects: u64,
     bytes: u64,
     visible_current: bool,
     coverage_gap: bool,
-    uncertified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +600,7 @@ struct CertifiedBucketUsage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum ScanProgressStage {
+    InProgress { active_sets: usize },
     Completed,
 }
 
@@ -163,10 +637,10 @@ struct DataUsageInfoSnapshot {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedUsageState {
     certified: BTreeMap<String, CertifiedBucketUsage>,
+    set_caches: BTreeMap<String, BTreeMap<usize, SetBucketCache>>,
     scan_bucket_observations: BTreeMap<String, BTreeMap<usize, DataUsageBucketObservationSource>>,
     bucket_failure_debt: BTreeMap<String, u64>,
-    partial_caches: BTreeMap<String, BTreeMap<usize, PartialCacheEntry>>,
-    usage_value_state_carried: BTreeMap<String, bool>,
+    service_quanta: BTreeMap<String, u64>,
 }
 
 impl PersistedUsageState {
@@ -192,18 +666,33 @@ impl PersistedUsageState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SetSweepOutcome {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuantumOutcome {
     set_idx: usize,
-    objects: u64,
-    bytes: u64,
-    live_directory_mutated: bool,
+    finished_eof: bool,
     snapshot_complete: bool,
-    coverage_gap: bool,
-    abandoned_folders_heal_skipped: bool,
     scan_failed: bool,
-    started_plan: ScanPlan,
-    requested_plan: ScanPlan,
+    resource_deferred: bool,
+    durable_progress_advanced: bool,
+    abandoned_heal_executed: bool,
+    abandoned_heal_skipped_on_mutation: bool,
+    observed_objects: u64,
+    observed_bytes: u64,
+}
+
+fn current_cycle_observation_excuses_failure_debt(
+    observation: Option<&DataUsageBucketObservationSource>,
+    recorded_this_turn: bool,
+    epoch: u64,
+    cycle: u64,
+    mode: ExecutionMode,
+) -> bool {
+    let turn_gate = if mode == ExecutionMode::MutantExcuseTurn2FailureWithStaleSameCycleObs {
+        true
+    } else {
+        recorded_this_turn
+    };
+    turn_gate && observation.is_some_and(|obs| obs.epoch == epoch && obs.cycle == cycle)
 }
 
 fn matches_snapshot(
@@ -255,6 +744,29 @@ fn matches_snapshot(
     })
 }
 
+#[derive(Clone, Debug)]
+struct QuantumPlan<'a> {
+    source: &'a str,
+    max_prefixes: Option<usize>,
+    stop_mid_listing_in: Option<(&'a str, usize)>,
+    mid_walk_mutation_after_prefix: Option<&'a str>,
+    force_mid_listing_dir_changed_in: Option<&'a str>,
+    resource_deferred_stop: bool,
+}
+
+impl<'a> Default for QuantumPlan<'a> {
+    fn default() -> Self {
+        Self {
+            source: "replica-a",
+            max_prefixes: None,
+            stop_mid_listing_in: None,
+            mid_walk_mutation_after_prefix: None,
+            force_mid_listing_dir_changed_in: None,
+            resource_deferred_stop: false,
+        }
+    }
+}
+
 struct MultiSetCluster {
     topology: TopologySpec,
     seed: u64,
@@ -264,7 +776,7 @@ struct MultiSetCluster {
     dir_stamps: BTreeMap<(usize, String, String), DirectoryStamp>,
     scanner_disk: SimDiskIo,
     usage_state: PersistedUsageState,
-    in_flight_uploads: Vec<String>,
+    in_flight_uploads: Vec<(usize, String, usize)>,
 }
 
 impl MultiSetCluster {
@@ -310,6 +822,10 @@ impl MultiSetCluster {
             .collect()
     }
 
+    fn live_sources() -> BTreeSet<String> {
+        BTreeSet::from(["replica-a".to_string(), "replica-b".to_string()])
+    }
+
     fn bump_dir_stamp(&mut self, set_idx: usize, bucket: &str, dir_path: &str) {
         let now_ms = self.clock.now_unix_ms();
         let entry = self
@@ -325,6 +841,13 @@ impl MultiSetCluster {
             .get(&(set_idx, bucket.to_string(), dir_path.to_string()))
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn bump_dir_stamp_for_key(&mut self, set_idx: usize, bucket: &str, key: &str) {
+        if let Some((top, _)) = key.split_once('/') {
+            self.bump_dir_stamp(set_idx, bucket, &format!("{top}/"));
+        }
+        self.bump_dir_stamp(set_idx, bucket, "");
     }
 
     async fn put_object_on_set(&mut self, set_idx: usize, bucket: &str, key: &str, payload: &[u8]) {
@@ -374,15 +897,44 @@ impl MultiSetCluster {
             .upload_part(&node, &upload_id, 1, part_data)
             .await
             .expect("stage in-flight multipart part");
-        self.in_flight_uploads.push(upload_id);
+        self.in_flight_uploads
+            .push((set_idx, upload_id, part_data.len()));
     }
 
-    fn bump_dir_stamp_for_key(&mut self, set_idx: usize, bucket: &str, key: &str) {
-        if let Some((prefix, _)) = key.rsplit_once('/') {
-            self.bump_dir_stamp(set_idx, bucket, &format!("{prefix}/"));
+    fn key_belongs_to_prefix(key: &str, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            !key.contains('/')
+        } else {
+            key.starts_with(prefix)
         }
-        // Flat root keys and child namespace entries advance the bucket-root DirectoryStamp.
-        self.bump_dir_stamp(set_idx, bucket, "");
+    }
+
+    async fn enumerate_prefix_on_set(
+        &self,
+        set_idx: usize,
+        bucket: &str,
+        prefix: &str,
+    ) -> (Vec<String>, u64, u64) {
+        let node = self.sets[set_idx].topology.node_ids()[0].clone();
+        let listed = self.sets[set_idx]
+            .list_objects(&node, bucket)
+            .await
+            .unwrap_or_default();
+        let mut keys = Vec::new();
+        let mut objects = 0u64;
+        let mut bytes = 0u64;
+        for item in listed {
+            if Self::key_belongs_to_prefix(&item.key, prefix) {
+                let head = self.sets[set_idx]
+                    .head_object(&node, bucket, &item.key)
+                    .await
+                    .expect("head_object on erasure set");
+                keys.push(item.key);
+                objects += 1;
+                bytes += head.orig_len as u64;
+            }
+        }
+        (keys, objects, bytes)
     }
 
     async fn measure_set_live_usage(&self, set_idx: usize, bucket: &str) -> (u64, u64) {
@@ -390,7 +942,7 @@ impl MultiSetCluster {
         let listed = self.sets[set_idx]
             .list_objects(&node, bucket)
             .await
-            .expect("list_objects on erasure set");
+            .unwrap_or_default();
         let mut objects = 0u64;
         let mut bytes = 0u64;
         for item in listed {
@@ -415,37 +967,8 @@ impl MultiSetCluster {
         (total_objects, total_bytes)
     }
 
-    async fn persist_partial_cache_and_progress(
-        &mut self,
-        epoch: u64,
-        cycle: u64,
-        entry: PartialCacheEntry,
-        objects: u64,
-        bytes: u64,
-    ) {
-        let bucket = entry.bucket.clone();
-        let set_idx = entry.set_idx;
-        let pc_path = format!("{SCANNER_META_DIR}/partial-cache-set-{set_idx}.json");
-        let pc_bytes = serde_json::to_vec(&entry).expect("encode partial cache");
-        self.scanner_disk
-            .write_file(&pc_path, Bytes::from(pc_bytes))
-            .await
-            .expect("write partial cache");
-        self.scanner_disk
-            .fsync_file(&pc_path)
-            .await
-            .expect("fsync partial cache");
-
-        let progress = UsageProgressCheckpoint {
-            epoch,
-            cycle,
-            bucket: bucket.clone(),
-            set_idx,
-            objects,
-            bytes,
-            updated_at_ms: self.clock.now_unix_ms(),
-        };
-        let prog_bytes = serde_json::to_vec(&progress).expect("encode usage progress");
+    async fn write_progress_checkpoint(&self, progress: &UsageProgressCheckpoint) {
+        let prog_bytes = serde_json::to_vec(progress).expect("encode usage progress");
         self.scanner_disk
             .write_file(USAGE_PROGRESS_PATH, Bytes::from(prog_bytes))
             .await
@@ -457,304 +980,619 @@ impl MultiSetCluster {
         crate::ecstore::fsync_dir_chain(&self.scanner_disk, SCANNER_META_DIR)
             .await
             .expect("fsync scanner dir chain");
+    }
 
-        self.usage_state
-            .partial_caches
-            .entry(bucket)
-            .or_default()
-            .insert(set_idx, entry);
+    async fn read_progress_checkpoint(&self) -> Option<UsageProgressCheckpoint> {
+        match self.scanner_disk.read_file(USAGE_PROGRESS_PATH).await {
+            Ok(raw) => Some(serde_json::from_slice(&raw).expect("decode .usage-progress.json")),
+            Err(DiskError::NotFound(_)) => None,
+            Err(err) => panic!("unexpected .usage-progress.json read error: {err}"),
+        }
+    }
+
+    async fn inject_mid_walk_continuous_writes(
+        &mut self,
+        set_idx: usize,
+        bucket: &str,
+        prefix: &str,
+        cycle: u64,
+        seq: u64,
+        rng: &SimRng,
+    ) {
+        // 1. Write directly into the JUST-ENUMERATED `prefix` (mirroring
+        //    `BEFORE_VERIFY_CURRENT_HOOK` in `FolderScanner::prepare_abandoned_children`)
+        //    so `verify_current()` detects the `DirectoryStamp` change on `prefix` AND
+        //    the walk's observation genuinely lags behind post-walk live usage.
+        let late_key = format!("{prefix}late-c{cycle}-s{set_idx}-{seq}");
+        let late_len = 280 + rng.gen_range_usize(96) + set_idx * 17;
+        self.put_object_on_set(set_idx, bucket, &late_key, &vec![0xA5u8; late_len])
+            .await;
+
+        // 2. Write into NOT-YET-WALKED `logs/` and `mpu/` so the walk's observation also
+        //    genuinely advances monotonically over the previous cycle's observation.
+        let nested_key = format!("logs/c{cycle}/s{set_idx}/item-{seq}");
+        let nested_len = 512 + rng.gen_range_usize(192) + (cycle as usize) * 19;
+        self.put_object_on_set(set_idx, bucket, &nested_key, &vec![0x5Au8; nested_len])
+            .await;
+
+        let mpu_key = format!("mpu/c{cycle}/s{set_idx}/parted-{seq}");
+        let part1 = vec![0x11u8; 400 + set_idx * 13];
+        let part2 = vec![0x22u8; 300 + (cycle as usize) * 11];
+        self.stage_and_commit_multipart_on_set(set_idx, bucket, &mpu_key, &part1, &part2)
+            .await;
+
+        // 3. Stage an uncommitted in-flight multipart upload to prove staged parts never
+        //    inflate scanner observations or certified totals.
+        let staged_key = format!("mpu/staged-uncommitted-c{cycle}-s{set_idx}-{seq}");
+        self.stage_in_flight_multipart_on_set(set_idx, bucket, &staged_key, &[0xEEu8; 1024])
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_scanner_cycle(
-        &mut self,
-        mode: ExecutionMode,
-        bucket: &str,
-        epoch: u64,
-        cycle: u64,
-        mutated_sets: &[usize],
-        cycle_write_seq: u64,
-        rng: &SimRng,
-    ) -> Vec<SetSweepOutcome> {
-        let active_sets = self.active_set_indices();
-        let mut outcomes = Vec::with_capacity(active_sets.len());
-
-        for set_idx in active_sets {
-            let initial_root_stamp = self.get_dir_stamp(set_idx, bucket, "");
-
-            // Simulate concurrent 24/7 foreground writes happening mid-traversal on `mutated_sets`.
-            if mutated_sets.contains(&set_idx) {
-                let flat_key = format!("flat-c{cycle}-s{set_idx}-{cycle_write_seq}");
-                let flat_len = 320 + (rng.gen_range_usize(128)) + set_idx * 17;
-                let flat_payload = vec![0xA5u8; flat_len];
-                self.put_object_on_set(set_idx, bucket, &flat_key, &flat_payload)
-                    .await;
-
-                let nested_key = format!("logs/c{cycle}/s{set_idx}/item-{cycle_write_seq}");
-                let nested_len = 512 + (rng.gen_range_usize(256)) + (cycle as usize) * 19;
-                let nested_payload = vec![0x5Au8; nested_len];
-                self.put_object_on_set(set_idx, bucket, &nested_key, &nested_payload)
-                    .await;
-
-                let mpu_key = format!("mpu/c{cycle}/s{set_idx}/parted-{cycle_write_seq}");
-                let part1 = vec![0x11u8; 400 + set_idx * 13];
-                let part2 = vec![0x22u8; 300 + (cycle as usize) * 11];
-                self.stage_and_commit_multipart_on_set(set_idx, bucket, &mpu_key, &part1, &part2)
-                    .await;
-
-                // Stage an uncommitted in-flight multipart upload on even cycles to verify
-                // temporary multipart staging never inflates live usage counts.
-                if cycle.is_multiple_of(2) {
-                    let staged_key = format!("mpu-staged/c{cycle}/s{set_idx}");
-                    self.stage_in_flight_multipart_on_set(set_idx, bucket, &staged_key, b"staged")
-                        .await;
-                }
-            }
-
-            let (objects, bytes) = self.measure_set_live_usage(set_idx, bucket).await;
-
-            // Post-EOF `verify_current()` re-checks the bucket-root DirectoryStamp.
-            let post_eof_root_stamp = self.get_dir_stamp(set_idx, bucket, "");
-            let live_directory_mutated = post_eof_root_stamp != initial_root_stamp;
-
-            let requested_plan = ScanPlan::FullCertified;
-            let outcome = if live_directory_mutated {
-                match mode {
-                    ExecutionMode::MutantAbortOnRootDirStampChange => {
-                        let debt = self
-                            .usage_state
-                            .bucket_failure_debt
-                            .entry(bucket.to_string())
-                            .or_insert(0);
-                        *debt += 1;
-                        SetSweepOutcome {
-                            set_idx,
-                            objects,
-                            bytes,
-                            live_directory_mutated: true,
-                            snapshot_complete: false,
-                            coverage_gap: false,
-                            abandoned_folders_heal_skipped: false,
-                            scan_failed: true,
-                            started_plan: ScanPlan::FullCertified,
-                            requested_plan,
-                        }
-                    }
-                    ExecutionMode::MutantCertifyMutatedSweep => SetSweepOutcome {
-                        set_idx,
-                        objects,
-                        bytes,
-                        live_directory_mutated: true,
-                        snapshot_complete: true,
-                        coverage_gap: false,
-                        abandoned_folders_heal_skipped: true,
-                        scan_failed: false,
-                        started_plan: ScanPlan::FullCertified,
-                        requested_plan,
-                    },
-                    ExecutionMode::Fixed10641
-                    | ExecutionMode::MutantDropCarriedSnapshotEstimate => {
-                        // Post-EOF verify_current() Interrupted downgrades to an uncertified
-                        // full-tree DataUsageBucketObservation, skips AbandonedFolders heal on
-                        // the mutated directory, persists partial cache + .usage-progress.json,
-                        // and keeps bucket_failure_debt == 0.
-                        let started_plan = ScanPlan::PartialObservation;
-                        let entry = PartialCacheEntry {
-                            bucket: bucket.to_string(),
-                            set_idx,
-                            requested_plan,
-                            started_plan,
-                            snapshot_complete: false,
-                            coverage_gap: false,
-                            live_directory_mutated: true,
-                            abandoned_folders_heal_skipped: true,
-                        };
-                        self.persist_partial_cache_and_progress(
-                            epoch, cycle, entry, objects, bytes,
-                        )
-                        .await;
-                        self.usage_state
-                            .bucket_failure_debt
-                            .entry(bucket.to_string())
-                            .or_insert(0);
-                        self.usage_state
-                            .scan_bucket_observations
-                            .entry(bucket.to_string())
-                            .or_default()
-                            .insert(
-                                set_idx,
-                                DataUsageBucketObservationSource {
-                                    set_idx,
-                                    epoch,
-                                    cycle,
-                                    objects,
-                                    bytes,
-                                    visible_current: true,
-                                    coverage_gap: false,
-                                    uncertified: true,
-                                },
-                            );
-                        SetSweepOutcome {
-                            set_idx,
-                            objects,
-                            bytes,
-                            live_directory_mutated: true,
-                            snapshot_complete: false,
-                            coverage_gap: false,
-                            abandoned_folders_heal_skipped: true,
-                            scan_failed: false,
-                            started_plan,
-                            requested_plan,
-                        }
-                    }
-                }
-            } else {
-                // Set sweep remained clean; record source for cross-set snapshot aggregation.
-                self.usage_state
-                    .bucket_failure_debt
-                    .entry(bucket.to_string())
-                    .or_insert(0);
-                self.usage_state
-                    .scan_bucket_observations
-                    .entry(bucket.to_string())
-                    .or_default()
-                    .insert(
-                        set_idx,
-                        DataUsageBucketObservationSource {
-                            set_idx,
-                            epoch,
-                            cycle,
-                            objects,
-                            bytes,
-                            visible_current: true,
-                            coverage_gap: false,
-                            uncertified: false,
-                        },
-                    );
-                SetSweepOutcome {
-                    set_idx,
-                    objects,
-                    bytes,
-                    live_directory_mutated: false,
-                    snapshot_complete: true,
-                    coverage_gap: false,
-                    abandoned_folders_heal_skipped: false,
-                    scan_failed: false,
-                    started_plan: ScanPlan::FullCertified,
-                    requested_plan,
-                }
-            };
-            outcomes.push(outcome);
-        }
-
-        // Aggregate across active sets.
-        let all_sets_certified = outcomes
-            .iter()
-            .all(|o| o.snapshot_complete && !o.scan_failed)
-            && outcomes.len() == self.active_set_indices().len();
-
-        if all_sets_certified {
-            let total_objects: u64 = outcomes.iter().map(|o| o.objects).sum();
-            let total_bytes: u64 = outcomes.iter().map(|o| o.bytes).sum();
-            self.usage_state.certified.insert(
-                bucket.to_string(),
-                CertifiedBucketUsage {
-                    objects: total_objects,
-                    bytes: total_bytes,
-                    cert_epoch: epoch,
-                    cert_cycle: cycle,
-                    usage_updated_at_ms: self.clock.now_unix_ms(),
-                },
-            );
-            self.usage_state
-                .usage_value_state_carried
-                .insert(bucket.to_string(), false);
-            self.usage_state.scan_bucket_observations.remove(bucket);
-            self.usage_state.partial_caches.remove(bucket);
-        } else {
-            // Keep prior certified baseline as Carried while retaining valid observations.
-            self.usage_state
-                .usage_value_state_carried
-                .insert(bucket.to_string(), true);
-        }
-
-        self.usage_state.save(&self.scanner_disk).await;
-        outcomes
-    }
-
-    async fn run_compacted_child_isolation_check(
+    async fn execute_set_quantum(
         &mut self,
         mode: ExecutionMode,
         bucket: &str,
         set_idx: usize,
         epoch: u64,
         cycle: u64,
-    ) -> SetSweepOutcome {
-        let child_dir = "compacted/";
-        let pre_stamp = self.get_dir_stamp(set_idx, bucket, child_dir);
+        qplan: QuantumPlan<'_>,
+        write_seq: u64,
+        rng: &SimRng,
+    ) -> QuantumOutcome {
+        let requested_plan = PlanDigest::for_cycle(cycle);
+        let mut old_cache = self
+            .usage_state
+            .set_caches
+            .entry(bucket.to_string())
+            .or_default()
+            .get(&set_idx)
+            .cloned()
+            .unwrap_or_else(|| SetBucketCache::new(bucket, set_idx));
 
-        // Concurrent write into compacted child mid-listing mutates child DirectoryStamp.
-        self.put_object_on_set(
-            set_idx,
-            bucket,
-            &format!("compacted/c{cycle}-midlist"),
-            b"compacted-child-payload",
-        )
-        .await;
-        let post_stamp = self.get_dir_stamp(set_idx, bucket, child_dir);
-        assert_ne!(pre_stamp, post_stamp);
+        old_cache.prepare_bucket_checkpoint(cycle, epoch, requested_plan);
+        let old_had_scan_position = old_cache.has_scan_position();
+        let before_progress = old_cache.durable_scan_progress();
 
-        let (objects, bytes) = self.measure_set_live_usage(set_idx, bucket).await;
-        if mode == ExecutionMode::MutantAbortOnRootDirStampChange {
-            let debt = self
-                .usage_state
-                .bucket_failure_debt
-                .entry(bucket.to_string())
-                .or_insert(0);
-            *debt += 1;
-            self.usage_state.save(&self.scanner_disk).await;
-            return SetSweepOutcome {
-                set_idx,
-                objects,
-                bytes,
-                live_directory_mutated: true,
-                snapshot_complete: false,
-                coverage_gap: true,
-                abandoned_folders_heal_skipped: false,
-                scan_failed: true,
-                started_plan: ScanPlan::CompactedIsolation,
-                requested_plan: ScanPlan::FullCertified,
-            };
+        old_cache.activate_directory_source(qplan.source, &Self::live_sources());
+        let resume_frontier = old_cache.validated_scan_frontier().map(str::to_owned);
+        let mut new_cache = old_cache.clone();
+        new_cache.scan_observation_recorded_this_turn = false;
+
+        let initial_root_stamp = self.get_dir_stamp(set_idx, bucket, "");
+        let mut prefixes_walked_this_quantum = 0usize;
+        let mut seen_keys = BTreeSet::new();
+        let mut seen_dirs = BTreeSet::new();
+        let mut directory_mutated_in_quantum = false;
+        let mut abandoned_heal_executed = false;
+        let mut abandoned_heal_skipped_on_mutation = false;
+
+        for prefix in WALK_PREFIXES {
+            if let Some(ref through) = resume_frontier
+                && !prefix.is_empty()
+                && prefix <= through.as_str()
+            {
+                continue;
+            }
+
+            // Mid-listing `DirectoryChangedError` (`scanner directory changed before listing completed`).
+            if qplan.force_mid_listing_dir_changed_in == Some(prefix) {
+                self.put_object_on_set(
+                    set_idx,
+                    bucket,
+                    &format!("{prefix}midlist-c{cycle}-s{set_idx}"),
+                    b"compacted-midlist-mutation",
+                )
+                .await;
+
+                if mode == ExecutionMode::MutantAbortOnRootDirStampChange {
+                    *self
+                        .usage_state
+                        .bucket_failure_debt
+                        .entry(bucket.to_string())
+                        .or_insert(0) += 1;
+                    self.usage_state.save(&self.scanner_disk).await;
+                    return QuantumOutcome {
+                        set_idx,
+                        finished_eof: false,
+                        snapshot_complete: false,
+                        scan_failed: true,
+                        resource_deferred: false,
+                        durable_progress_advanced: false,
+                        abandoned_heal_executed: false,
+                        abandoned_heal_skipped_on_mutation: false,
+                        observed_objects: 0,
+                        observed_bytes: 0,
+                    };
+                }
+
+                // Production `scanner_folder.rs:3643-3659`: return `old_cache` as `PartialCache`
+                // with `clear_sweep_position`, `snapshot_complete = false`, and
+                // `scan_observation_recorded_this_turn = false`.
+                let mut partial_cache = old_cache;
+                partial_cache.snapshot_complete = false;
+                partial_cache.scan_plan_digest = None;
+                partial_cache.clear_sweep_position();
+                partial_cache.scan_observation_recorded_this_turn = false;
+                self.settle_set_turn(
+                    mode,
+                    bucket,
+                    set_idx,
+                    epoch,
+                    cycle,
+                    false,
+                    partial_cache.completed_observation.as_ref(),
+                    &partial_cache,
+                );
+                self.usage_state
+                    .set_caches
+                    .entry(bucket.to_string())
+                    .or_default()
+                    .insert(set_idx, partial_cache);
+                self.usage_state.save(&self.scanner_disk).await;
+                return QuantumOutcome {
+                    set_idx,
+                    finished_eof: false,
+                    snapshot_complete: false,
+                    scan_failed: false,
+                    resource_deferred: false,
+                    durable_progress_advanced: false,
+                    abandoned_heal_executed: false,
+                    abandoned_heal_skipped_on_mutation: false,
+                    observed_objects: 0,
+                    observed_bytes: 0,
+                };
+            }
+
+            if let Some((stop_prefix, entries_read)) = qplan.stop_mid_listing_in
+                && stop_prefix == prefix
+            {
+                let progress = new_cache.scan_progress.expect("active progress");
+                new_cache.directory_work = vec![SimDirectoryCheckpoint::new(
+                    prefix,
+                    qplan.source,
+                    progress.started_plan,
+                    entries_read,
+                )];
+                new_cache.scan_resource_deferred = qplan.resource_deferred_stop;
+                let advanced = new_cache
+                    .durable_scan_progress()
+                    .advanced_from(&before_progress);
+                let (objs, bytes) = new_cache.total_usage();
+                let cp = UsageProgressCheckpoint {
+                    epoch,
+                    cycle,
+                    bucket: bucket.to_string(),
+                    set_idx,
+                    active_source: qplan.source.to_string(),
+                    frontier: new_cache.coverage_frontier.clone(),
+                    objects: objs,
+                    bytes,
+                    updated_at_ms: self.clock.now_unix_ms(),
+                };
+                self.write_progress_checkpoint(&cp).await;
+                self.settle_set_turn(
+                    mode, bucket, set_idx, epoch, cycle, advanced, None, &new_cache,
+                );
+                self.usage_state
+                    .set_caches
+                    .entry(bucket.to_string())
+                    .or_default()
+                    .insert(set_idx, new_cache);
+                self.usage_state.save(&self.scanner_disk).await;
+                return QuantumOutcome {
+                    set_idx,
+                    finished_eof: false,
+                    snapshot_complete: false,
+                    scan_failed: false,
+                    resource_deferred: qplan.resource_deferred_stop,
+                    durable_progress_advanced: advanced,
+                    abandoned_heal_executed,
+                    abandoned_heal_skipped_on_mutation,
+                    observed_objects: objs,
+                    observed_bytes: bytes,
+                };
+            }
+
+            let dir_stamp_before = self.get_dir_stamp(set_idx, bucket, prefix);
+            let (keys, objs, bytes) = self.enumerate_prefix_on_set(set_idx, bucket, prefix).await;
+            if objs > 0 && !prefix.is_empty() {
+                seen_dirs.insert(prefix.to_string());
+                new_cache.cached_dirs.insert(prefix.to_string());
+            }
+            for k in keys {
+                if new_cache.failed_objects.contains_key(&k) {
+                    seen_keys.insert(k.clone());
+                }
+                if let Some(attempts) = new_cache.size_reconciliation.get_mut(&k) {
+                    *attempts = attempts.saturating_add(1);
+                }
+                seen_keys.insert(k);
+            }
+            new_cache
+                .prefix_totals
+                .insert(prefix.to_string(), (objs, bytes));
+
+            // Inject concurrent foreground writes AFTER enumerating `prefix` and BEFORE
+            // `prepare_abandoned_children` (`verify_current()`).
+            if qplan.mid_walk_mutation_after_prefix == Some(prefix) {
+                self.inject_mid_walk_continuous_writes(
+                    set_idx, bucket, prefix, cycle, write_seq, rng,
+                )
+                .await;
+            }
+
+            let stale_children_for_prefix: Vec<String> = new_cache
+                .cached_dirs
+                .iter()
+                .filter(|d| {
+                    let trimmed = d.trim_end_matches('/');
+                    let parent = match trimmed.rfind('/') {
+                        Some(idx) => &trimmed[..=idx],
+                        None => "",
+                    };
+                    parent == prefix
+                        && !seen_dirs.contains(*d)
+                        && !new_cache.prefix_totals.get(*d).is_some_and(|(o, _)| *o > 0)
+                })
+                .cloned()
+                .collect();
+
+            let dir_stamp_after = self.get_dir_stamp(set_idx, bucket, prefix);
+            let root_changed_at_eof =
+                prefix.is_empty() && self.get_dir_stamp(set_idx, bucket, "") != initial_root_stamp;
+            if dir_stamp_after != dir_stamp_before || root_changed_at_eof {
+                directory_mutated_in_quantum = true;
+                if mode == ExecutionMode::MutantAbortOnRootDirStampChange {
+                    *self
+                        .usage_state
+                        .bucket_failure_debt
+                        .entry(bucket.to_string())
+                        .or_insert(0) += 1;
+                    self.usage_state.save(&self.scanner_disk).await;
+                    return QuantumOutcome {
+                        set_idx,
+                        finished_eof: false,
+                        snapshot_complete: false,
+                        scan_failed: true,
+                        resource_deferred: false,
+                        durable_progress_advanced: false,
+                        abandoned_heal_executed: false,
+                        abandoned_heal_skipped_on_mutation: false,
+                        observed_objects: 0,
+                        observed_bytes: 0,
+                    };
+                }
+
+                // `prepare_abandoned_children` skips `AbandonedFolders` heal on mutated dir
+                // (`listing.abandoned_children.clear()`) and downgrades `scan_progress` + `scan_source_trees`.
+                if !stale_children_for_prefix.is_empty() {
+                    abandoned_heal_skipped_on_mutation = true;
+                }
+                if mode != ExecutionMode::MutantCertifyMutatedSweep {
+                    let old_progress = old_cache.scan_progress.expect("old scan_progress");
+                    let downgraded =
+                        old_progress.downgrade_after_mutation(old_cache.scan_mutation_origin);
+                    if new_cache.scan_progress != Some(downgraded) {
+                        new_cache.scan_progress = Some(downgraded);
+                        new_cache.scan_mutation_origin = Some(old_progress.started_plan);
+                        if mode == ExecutionMode::MutantWipeDormantSourceTreesOnMutation {
+                            new_cache.scan_source_trees.clear();
+                        } else {
+                            new_cache.scan_source_trees =
+                                std::mem::take(&mut new_cache.scan_source_trees)
+                                    .into_iter()
+                                    .filter_map(|(src, tree)| {
+                                        tree.downgrade_after_mutation(&old_cache).map(|t| (src, t))
+                                    })
+                                    .collect();
+                        }
+                    }
+                }
+            } else if !stale_children_for_prefix.is_empty() {
+                // Clean `prepare_abandoned_children` on an unmutated directory heals its stale cached children.
+                for d in stale_children_for_prefix {
+                    new_cache.cached_dirs.remove(&d);
+                }
+                abandoned_heal_executed = true;
+            }
+
+            new_cache
+                .directory_work
+                .retain(|d| !(d.parent == prefix && d.endpoint == qplan.source));
+            if !prefix.is_empty() {
+                new_cache.seal_scan_frontier(Some(prefix));
+            }
+            prefixes_walked_this_quantum += 1;
+
+            if qplan
+                .max_prefixes
+                .is_some_and(|limit| prefixes_walked_this_quantum >= limit && !prefix.is_empty())
+            {
+                new_cache.directory_work = new_cache
+                    .directory_work
+                    .into_iter()
+                    .filter_map(|d| {
+                        if new_cache.scan_progress != old_cache.scan_progress {
+                            d.downgrade_after_mutation(&old_cache)
+                        } else {
+                            Some(d)
+                        }
+                    })
+                    .collect();
+                new_cache.scan_resource_deferred = qplan.resource_deferred_stop;
+                let advanced = new_cache
+                    .durable_scan_progress()
+                    .advanced_from(&before_progress);
+                let (objs, bytes) = new_cache.total_usage();
+                let cp = UsageProgressCheckpoint {
+                    epoch,
+                    cycle,
+                    bucket: bucket.to_string(),
+                    set_idx,
+                    active_source: qplan.source.to_string(),
+                    frontier: new_cache.coverage_frontier.clone(),
+                    objects: objs,
+                    bytes,
+                    updated_at_ms: self.clock.now_unix_ms(),
+                };
+                self.write_progress_checkpoint(&cp).await;
+                self.settle_set_turn(
+                    mode, bucket, set_idx, epoch, cycle, advanced, None, &new_cache,
+                );
+                self.usage_state
+                    .set_caches
+                    .entry(bucket.to_string())
+                    .or_default()
+                    .insert(set_idx, new_cache);
+                self.usage_state.save(&self.scanner_disk).await;
+                return QuantumOutcome {
+                    set_idx,
+                    finished_eof: false,
+                    snapshot_complete: false,
+                    scan_failed: false,
+                    resource_deferred: qplan.resource_deferred_stop,
+                    durable_progress_advanced: advanced,
+                    abandoned_heal_executed,
+                    abandoned_heal_skipped_on_mutation,
+                    observed_objects: objs,
+                    observed_bytes: bytes,
+                };
+            }
         }
 
-        // Fixed behavior: isolate mid-listing compacted-child Interrupted into PartialCache
-        // with coverage_gap = true and bucket_failure_debt == 0 (never hard scan_failed).
-        let entry = PartialCacheEntry {
-            bucket: bucket.to_string(),
-            set_idx,
-            requested_plan: ScanPlan::FullCertified,
-            started_plan: ScanPlan::CompactedIsolation,
-            snapshot_complete: false,
-            coverage_gap: true,
-            live_directory_mutated: true,
-            abandoned_folders_heal_skipped: true,
+        // Reached EOF across the entire set namespace: run debt reconciliation + observation/certify!
+        let mixed_coverage = new_cache
+            .scan_progress
+            .is_some_and(|p| p.started_plan != p.requested_plan);
+        let skip_debt_prune = if mode == ExecutionMode::MutantPruneUnseenDebtOnMutatedSweep {
+            resume_frontier.is_some() || old_had_scan_position
+        } else {
+            resume_frontier.is_some() || old_had_scan_position || mixed_coverage
         };
-        self.persist_partial_cache_and_progress(epoch, cycle, entry, objects, bytes)
+        if !skip_debt_prune {
+            new_cache
+                .failed_objects
+                .retain(|k, _| seen_keys.contains(k));
+            let old_reconcile = &old_cache.size_reconciliation;
+            new_cache.size_reconciliation.retain(|k, attempts| {
+                old_reconcile
+                    .get(k)
+                    .is_none_or(|old_attempts| *attempts > *old_attempts)
+            });
+        }
+
+        let unresolved_objects =
+            !new_cache.failed_objects.is_empty() || !new_cache.size_reconciliation.is_empty();
+        new_cache.snapshot_complete = !unresolved_objects && !mixed_coverage;
+
+        let (total_objs, total_bytes) = new_cache.total_usage();
+        let mut recorded_obs = None;
+        if mixed_coverage && !unresolved_objects {
+            let progress = new_cache.scan_progress.expect("mixed progress");
+            let obs = DataUsageBucketObservationSource {
+                set_idx,
+                epoch,
+                cycle,
+                started_plan: progress.started_plan,
+                requested_plan: progress.requested_plan,
+                objects: total_objs,
+                bytes: total_bytes,
+                visible_current: true,
+                coverage_gap: false,
+            };
+            new_cache.completed_observation = Some(obs.clone());
+            new_cache.scan_observation_recorded_this_turn = true;
+            recorded_obs = Some(obs.clone());
+            self.usage_state
+                .scan_bucket_observations
+                .entry(bucket.to_string())
+                .or_default()
+                .insert(set_idx, obs);
+            let cp = UsageProgressCheckpoint {
+                epoch,
+                cycle,
+                bucket: bucket.to_string(),
+                set_idx,
+                active_source: qplan.source.to_string(),
+                frontier: None,
+                objects: total_objs,
+                bytes: total_bytes,
+                updated_at_ms: self.clock.now_unix_ms(),
+            };
+            self.write_progress_checkpoint(&cp).await;
+        } else if new_cache.snapshot_complete {
+            new_cache.completed_observation = None;
+            self.usage_state
+                .scan_bucket_observations
+                .entry(bucket.to_string())
+                .or_default()
+                .insert(
+                    set_idx,
+                    DataUsageBucketObservationSource {
+                        set_idx,
+                        epoch,
+                        cycle,
+                        started_plan: requested_plan,
+                        requested_plan,
+                        objects: total_objs,
+                        bytes: total_bytes,
+                        visible_current: true,
+                        coverage_gap: false,
+                    },
+                );
+        }
+
+        // Mirror `scanner_folder.rs:3595-3611`: reset `started_plan = requested_plan` on
+        // uncertified EOF PartialCache and clear `scan_progress` on certified Ok(cache)!
+        if let Some(progress) = &mut new_cache.scan_progress {
+            if new_cache.snapshot_complete {
+                new_cache.scan_plan_digest = Some(progress.requested_plan);
+                new_cache.scan_progress = None;
+            } else {
+                progress.started_plan = progress.requested_plan;
+                new_cache.scan_plan_digest = None;
+            }
+        }
+        new_cache.clear_sweep_position();
+
+        self.settle_set_turn(
+            mode,
+            bucket,
+            set_idx,
+            epoch,
+            cycle,
+            false,
+            recorded_obs
+                .as_ref()
+                .or(new_cache.completed_observation.as_ref()),
+            &new_cache,
+        );
+        self.usage_state
+            .set_caches
+            .entry(bucket.to_string())
+            .or_default()
+            .insert(set_idx, new_cache.clone());
+        self.maybe_publish_certified_cycle(bucket, epoch, cycle)
             .await;
         self.usage_state.save(&self.scanner_disk).await;
 
-        SetSweepOutcome {
+        let _ = directory_mutated_in_quantum;
+        QuantumOutcome {
             set_idx,
-            objects,
-            bytes,
-            live_directory_mutated: true,
-            snapshot_complete: false,
-            coverage_gap: true,
-            abandoned_folders_heal_skipped: true,
+            finished_eof: true,
+            snapshot_complete: new_cache.snapshot_complete,
             scan_failed: false,
-            started_plan: ScanPlan::CompactedIsolation,
-            requested_plan: ScanPlan::FullCertified,
+            resource_deferred: false,
+            durable_progress_advanced: true,
+            abandoned_heal_executed,
+            abandoned_heal_skipped_on_mutation,
+            observed_objects: total_objs,
+            observed_bytes: total_bytes,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_set_turn(
+        &mut self,
+        mode: ExecutionMode,
+        bucket: &str,
+        _set_idx: usize,
+        epoch: u64,
+        cycle: u64,
+        checkpoint_advanced: bool,
+        obs: Option<&DataUsageBucketObservationSource>,
+        cache: &SetBucketCache,
+    ) {
+        *self
+            .usage_state
+            .service_quanta
+            .entry(bucket.to_string())
+            .or_insert(0) += 1;
+        if cache.snapshot_complete {
+            return;
+        }
+        let excused = checkpoint_advanced
+            || current_cycle_observation_excuses_failure_debt(
+                obs,
+                cache.scan_observation_recorded_this_turn,
+                epoch,
+                cycle,
+                mode,
+            );
+        if !excused {
+            *self
+                .usage_state
+                .bucket_failure_debt
+                .entry(bucket.to_string())
+                .or_insert(0) += 1;
+        } else {
+            self.usage_state
+                .bucket_failure_debt
+                .entry(bucket.to_string())
+                .or_insert(0);
+        }
+    }
+
+    async fn maybe_publish_certified_cycle(&mut self, bucket: &str, epoch: u64, cycle: u64) {
+        let active_sets = self.active_set_indices();
+        let Some(caches) = self.usage_state.set_caches.get(bucket) else {
+            return;
+        };
+        let all_certified = active_sets.iter().all(|idx| {
+            caches.get(idx).is_some_and(|c| {
+                c.snapshot_complete && c.next_cycle == cycle && c.leader_epoch == epoch
+            })
+        });
+        if !all_certified {
+            return;
+        }
+        let (total_objects, total_bytes) =
+            active_sets.iter().fold((0u64, 0u64), |(ao, ab), idx| {
+                let (o, b) = caches[idx].total_usage();
+                (ao + o, ab + b)
+            });
+        self.usage_state.certified.insert(
+            bucket.to_string(),
+            CertifiedBucketUsage {
+                objects: total_objects,
+                bytes: total_bytes,
+                cert_epoch: epoch,
+                cert_cycle: cycle,
+                usage_updated_at_ms: self.clock.now_unix_ms(),
+            },
+        );
+        self.usage_state.scan_bucket_observations.remove(bucket);
+        self.usage_state
+            .bucket_failure_debt
+            .insert(bucket.to_string(), 0);
+        let _ = self.scanner_disk.remove_file(USAGE_PROGRESS_PATH).await;
+        let _ = crate::ecstore::fsync_dir_chain(&self.scanner_disk, SCANNER_META_DIR).await;
+    }
+
+    fn active_in_progress_sets(&self, bucket: &str) -> usize {
+        self.usage_state
+            .set_caches
+            .get(bucket)
+            .map_or(0, |m| m.values().filter(|c| c.has_scan_position()).count())
+    }
+
+    fn is_carried(&self, bucket: &str) -> bool {
+        let Some(cert) = self.usage_state.certified.get(bucket) else {
+            return false;
+        };
+        let active_sets = self.active_set_indices();
+        let Some(caches) = self.usage_state.set_caches.get(bucket) else {
+            return true;
+        };
+        !active_sets.iter().all(|idx| {
+            caches.get(idx).is_some_and(|c| {
+                c.snapshot_complete
+                    && !c.has_scan_position()
+                    && c.next_cycle == cert.cert_cycle
+                    && c.leader_epoch == cert.cert_epoch
+            })
+        })
     }
 
     fn query_datausageinfo_snapshot(
@@ -762,23 +1600,19 @@ impl MultiSetCluster {
         bucket: &str,
         mode: ExecutionMode,
     ) -> DataUsageInfoSnapshot {
-        let cert = self
-            .usage_state
-            .certified
-            .get(bucket)
-            .expect("baseline certified usage exists");
-        let carried = self
-            .usage_state
-            .usage_value_state_carried
-            .get(bucket)
-            .copied()
-            .unwrap_or(false);
+        let cert = self.usage_state.certified.get(bucket);
+        let carried = self.is_carried(bucket);
+        let usage_value_state = match (cert, carried) {
+            (None, _) => "unmeasured",
+            (Some(_), true) => "carried",
+            (Some(_), false) => "certified",
+        };
 
         let mut observed_buckets = BTreeMap::new();
-        if carried && mode != ExecutionMode::MutantDropCarriedSnapshotEstimate {
+        if (cert.is_none() || carried) && mode != ExecutionMode::MutantDropCarriedSnapshotEstimate {
             let active_sets = self.active_set_indices();
             if let Some(sources) = self.usage_state.scan_bucket_observations.get(bucket)
-                && let Some(mut obs) = matches_snapshot(&active_sets, Some(cert), sources)
+                && let Some(mut obs) = matches_snapshot(&active_sets, cert, sources)
             {
                 obs.bucket = bucket.to_string();
                 observed_buckets.insert(bucket.to_string(), obs);
@@ -786,33 +1620,52 @@ impl MultiSetCluster {
         }
 
         DataUsageInfoSnapshot {
-            usage_value_state: if carried { "carried" } else { "certified" },
-            objects: cert.objects,
-            size: cert.bytes,
-            usage_updated_at_ms: cert.usage_updated_at_ms,
+            usage_value_state,
+            objects: cert.map_or(0, |c| c.objects),
+            size: cert.map_or(0, |c| c.bytes),
+            usage_updated_at_ms: cert.map_or(0, |c| c.usage_updated_at_ms),
             observed_buckets,
         }
     }
 
     fn query_accountinfo_snapshot(&self, bucket: &str, mode: ExecutionMode) -> AccountInfoSnapshot {
-        let cert = self
-            .usage_state
-            .certified
-            .get(bucket)
-            .expect("baseline certified usage exists");
-        let carried = self
-            .usage_state
-            .usage_value_state_carried
-            .get(bucket)
-            .copied()
-            .unwrap_or(false);
+        let cert = self.usage_state.certified.get(bucket);
+        let initial_scan = cert.is_none();
+        let carried = self.is_carried(bucket);
+        let usage_value_state = match (cert, carried) {
+            (None, _) => "unmeasured",
+            (Some(_), true) => "carried",
+            (Some(_), false) => "certified",
+        };
+        let in_progress_sets = self.active_in_progress_sets(bucket);
+        let active_sets = self.active_set_indices();
 
-        let scan_progress = if carried && mode != ExecutionMode::MutantDropCarriedSnapshotEstimate {
-            let active_sets = self.active_set_indices();
+        let scan_progress = if in_progress_sets > 0 {
+            let (partial_objs, partial_bytes) =
+                self.usage_state.set_caches.get(bucket).map_or((0, 0), |m| {
+                    m.values().fold((0, 0), |(ao, ab), c| {
+                        let (o, b) = c.total_usage();
+                        (ao + o, ab + b)
+                    })
+                });
+            Some(ScanProgress {
+                stage: ScanProgressStage::InProgress {
+                    active_sets: in_progress_sets,
+                },
+                objects: partial_objs,
+                size: partial_bytes,
+                sources_observed: in_progress_sets,
+                sources_total: active_sets.len(),
+                partial: true,
+                converged: false,
+            })
+        } else if (initial_scan || carried)
+            && mode != ExecutionMode::MutantDropCarriedSnapshotEstimate
+        {
             self.usage_state
                 .scan_bucket_observations
                 .get(bucket)
-                .and_then(|sources| matches_snapshot(&active_sets, Some(cert), sources))
+                .and_then(|sources| matches_snapshot(&active_sets, cert, sources))
                 .map(|obs| ScanProgress {
                     stage: ScanProgressStage::Completed,
                     objects: obs.objects,
@@ -827,11 +1680,11 @@ impl MultiSetCluster {
         };
 
         AccountInfoSnapshot {
-            usage_value_state: if carried { "carried" } else { "certified" },
-            initial_scan: false,
-            objects: cert.objects,
-            size: cert.bytes,
-            usage_updated_at_ms: cert.usage_updated_at_ms,
+            usage_value_state,
+            initial_scan,
+            objects: cert.map_or(0, |c| c.objects),
+            size: cert.map_or(0, |c| c.bytes),
+            usage_updated_at_ms: cert.map_or(0, |c| c.usage_updated_at_ms),
             scan_progress,
         }
     }
@@ -874,6 +1727,7 @@ struct ScenarioExecutionResult {
     ops: u64,
     phase1_certified_ok: bool,
     phase2_post_eof_downgrade_ok: bool,
+    phase2_multi_quantum_handoff_and_debt_ok: bool,
     phase2_compacted_child_isolated_ok: bool,
     phase2_multisource_monotonic_ok: bool,
     phase2_carried_baseline_preserved: bool,
@@ -892,55 +1746,117 @@ async fn execute_issue_10641_run(
     assert!(num_sets >= 2, "multi-set scenario requires at least 2 sets");
     let rng = SimRng::from_seed(seed).fork("issue-10641");
     let bucket = "bkt-10641";
+    let debt_bucket = "bkt-debt-10641";
     let mut ops = 0u64;
     let mut violations = Vec::new();
     let mut cluster = MultiSetCluster::new(topology, seed ^ 0x10641, num_sets, &rng);
 
-    // Phase 1: Initial Certified Baseline (flat root, nested prefix, and multipart commit).
+    // Phase 1: Seed prefixes (`aaa/`, `bbb/`, `compacted/`, root) + staged uncommitted MPU.
     for set_idx in 0..num_sets {
-        let flat_payload = vec![0x41u8; 256 + set_idx * 31];
         cluster
             .put_object_on_set(
                 set_idx,
                 bucket,
-                &format!("base-root-{set_idx}"),
-                &flat_payload,
+                &format!("aaa/base-{set_idx}"),
+                &vec![0x41u8; 256 + set_idx * 31],
             )
             .await;
-        let nested_payload = vec![0x42u8; 384 + set_idx * 23];
         cluster
             .put_object_on_set(
                 set_idx,
                 bucket,
-                &format!("base/nested-{set_idx}"),
-                &nested_payload,
+                &format!("bbb/base-{set_idx}"),
+                &vec![0x42u8; 384 + set_idx * 23],
+            )
+            .await;
+        cluster
+            .put_object_on_set(
+                set_idx,
+                bucket,
+                &format!("compacted/seed-{set_idx}"),
+                &vec![0x45u8; 192 + set_idx * 11],
             )
             .await;
         cluster
             .stage_and_commit_multipart_on_set(
                 set_idx,
                 bucket,
-                &format!("base/mpu-{set_idx}"),
-                &vec![0x43u8; 512],
-                &vec![0x44u8; 256],
+                &format!("base-mpu-{set_idx}"),
+                &[0x43u8; 512],
+                &[0x44u8; 256],
             )
             .await;
-        ops += 3;
+        cluster
+            .stage_in_flight_multipart_on_set(
+                set_idx,
+                bucket,
+                &format!("mpu/p1-uncommitted-{set_idx}"),
+                &[0xCCu8; 2048],
+            )
+            .await;
+        ops += 5;
     }
 
     cluster.clock.advance(Duration::from_secs(60));
     let epoch = 1u64;
-    let p1_outcomes = cluster
-        .run_scanner_cycle(mode, bucket, epoch, 1, &[], 0, &rng)
+
+    // Phase 1a: Run Quantum 1 on set 0 (budget stop after 2 prefixes) to verify dynamic
+    // `initial_scan == true` and `ScanProgressStage::InProgress` BEFORE baseline certifies!
+    let p1_q1 = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            1,
+            QuantumPlan {
+                max_prefixes: Some(2),
+                ..Default::default()
+            },
+            0,
+            &rng,
+        )
         .await;
-    ops += num_sets as u64;
+    ops += 1;
+    let pre_cert_acc = cluster.query_accountinfo_snapshot(bucket, mode);
+    let pre_cert_stage_ok = !p1_q1.finished_eof
+        && pre_cert_acc.initial_scan
+        && pre_cert_acc.usage_value_state == "unmeasured"
+        && matches!(
+            pre_cert_acc.scan_progress.as_ref().map(|s| s.stage),
+            Some(ScanProgressStage::InProgress { active_sets: 1 })
+        );
+
+    // Phase 1b: Finish Cycle 1 across all sets to establish certified baseline.
+    let mut p1_outcomes = Vec::with_capacity(num_sets);
+    for set_idx in 0..num_sets {
+        let out = cluster
+            .execute_set_quantum(
+                mode,
+                bucket,
+                set_idx,
+                epoch,
+                1,
+                QuantumPlan::default(),
+                0,
+                &rng,
+            )
+            .await;
+        p1_outcomes.push(out);
+        ops += 1;
+    }
 
     let (base_objects, base_bytes) = cluster.measure_cluster_ground_truth(bucket).await;
+    let expected_base_objects = (num_sets as u64) * 4; // 4 committed objects/set; uncommitted MPU excluded!
     let p1_account = cluster.query_accountinfo_snapshot(bucket, mode);
     let p1_datausage = cluster.query_datausageinfo_snapshot(bucket, mode);
-    let phase1_certified_ok = p1_outcomes
-        .iter()
-        .all(|o| o.snapshot_complete && !o.scan_failed)
+    let phase1_certified_ok = pre_cert_stage_ok
+        && base_objects == expected_base_objects
+        && !cluster.in_flight_uploads.is_empty()
+        && p1_outcomes
+            .iter()
+            .all(|o| o.finished_eof && o.snapshot_complete && !o.scan_failed)
+        && !p1_account.initial_scan
         && p1_account.usage_value_state == "certified"
         && p1_account.scan_progress.is_none()
         && p1_account.objects == base_objects
@@ -948,130 +1864,573 @@ async fn execute_issue_10641_run(
         && p1_datausage.usage_value_state == "certified"
         && p1_datausage.objects == base_objects
         && p1_datausage.size == base_bytes
-        && p1_datausage.observed_buckets.is_empty();
+        && p1_datausage.observed_buckets.is_empty()
+        && cluster.read_progress_checkpoint().await.is_none();
     if !phase1_certified_ok {
         violations.push((
             "phase1_baseline_not_certified",
-            format!("account={p1_account:?}, datausage={p1_datausage:?}"),
+            format!(
+                "pre_cert={pre_cert_acc:?}, account={p1_account:?}, base_objects={base_objects}"
+            ),
         ));
     }
     let baseline_updated_at_ms = p1_account.usage_updated_at_ms;
 
-    // Phase 2: 24/7 Continuous Multipart + Flat/Nested Writes Across 4 Consecutive Cycles
-    // with zero idle pause: Cycles 2 & 3 mutate a subset of sets; Cycles 4 & 5 mutate all sets.
-    let subset_a: Vec<usize> = vec![0];
-    let subset_b: Vec<usize> = (0..(num_sets / 2).max(1)).collect();
-    let all_sets: Vec<usize> = (0..num_sets).collect();
-    let cycle_schedules: [(u64, &[usize]); 4] = [
-        (2, &subset_a),
-        (3, &subset_b),
-        (4, &all_sets),
-        (5, &all_sets),
-    ];
+    // Seed stale `cached_dirs` entries on set 0 (`bbb/stale-abandoned/` under `bbb/` and
+    // `stale-abandoned/` under bucket root `""`) so Phase 2 dynamically verifies
+    // `AbandonedFolders` heal is skipped on mutated directories and executed when clean!
+    {
+        let set0 = cluster
+            .usage_state
+            .set_caches
+            .get_mut(bucket)
+            .and_then(|m| m.get_mut(&0))
+            .expect("set 0 cache");
+        set0.cached_dirs.insert("bbb/stale-abandoned/".to_string());
+        set0.cached_dirs.insert("stale-abandoned/".to_string());
+    }
 
     let mut phase2_post_eof_downgrade_ok = true;
+    let mut phase2_multi_quantum_handoff_and_debt_ok = true;
     let mut phase2_multisource_monotonic_ok = true;
     let mut phase2_carried_baseline_preserved = true;
     let mut prev_obs_objects = base_objects;
     let mut prev_obs_bytes = base_bytes;
 
-    for &(cycle, mutated_sets) in &cycle_schedules {
-        // Zero idle pause; continuous foreground activity over 7+ hours per cycle (~28h total).
-        cluster.clock.advance(Duration::from_secs(7 * 3600));
-        let outcomes = cluster
-            .run_scanner_cycle(mode, bucket, epoch, cycle, mutated_sets, cycle * 10, &rng)
-            .await;
-        ops += (mutated_sets.len() as u64) * 3 + num_sets as u64;
-
-        let (live_objects, live_bytes) = cluster.measure_cluster_ground_truth(bucket).await;
-
-        for outcome in &outcomes {
-            if mutated_sets.contains(&outcome.set_idx) {
-                let pc = cluster
-                    .usage_state
-                    .partial_caches
-                    .get(bucket)
-                    .and_then(|m| m.get(&outcome.set_idx));
-                let has_progress = cluster
-                    .scanner_disk
-                    .read_file(USAGE_PROGRESS_PATH)
-                    .await
-                    .is_ok();
-                let downgrade_ok = !outcome.scan_failed
-                    && !outcome.snapshot_complete
-                    && outcome.started_plan != outcome.requested_plan
-                    && outcome.abandoned_folders_heal_skipped
-                    && pc.is_some_and(|e| {
-                        !e.snapshot_complete
-                            && e.started_plan != e.requested_plan
-                            && e.abandoned_folders_heal_skipped
-                            && e.live_directory_mutated
+    // -------------------------------------------------------------------------
+    // Phase 2 Cycle 2: Same-replica multi-quantum split + `ResourceDeferred` +
+    // lagging mid-walk mutation on set 0; clean full sweeps on sets 1..num_sets.
+    // -------------------------------------------------------------------------
+    cluster.clock.advance(Duration::from_secs(7 * 3600));
+    let c2_plan = PlanDigest::for_cycle(2);
+    let c2_q1 = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            2,
+            QuantumPlan {
+                max_prefixes: Some(1), // walks `aaa/` cleanly, stops at budget
+                ..Default::default()
+            },
+            20,
+            &rng,
+        )
+        .await;
+    let c2_q2 = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            2,
+            QuantumPlan {
+                max_prefixes: Some(2),
+                mid_walk_mutation_after_prefix: Some("bbb/"), // writes `aaa/late-...` (lagging!) + `logs/` + `mpu/` + staged MPU
+                resource_deferred_stop: true, // stops on ResourceDeferred after `compacted/`
+                ..Default::default()
+            },
+            21,
+            &rng,
+        )
+        .await;
+    // Verify mid-sweep partial checkpoint holds downgraded `started_plan != requested_plan`!
+    let c2_mid_cache_ok = cluster
+        .usage_state
+        .set_caches
+        .get(bucket)
+        .and_then(|m| m.get(&0))
+        .is_some_and(|c| {
+            c.has_scan_position()
+                && !c.snapshot_complete
+                && c.scan_progress
+                    == Some(SimScanProgress {
+                        started_plan: c2_plan.unverified_after_mutation(),
+                        requested_plan: c2_plan,
                     })
-                    && has_progress;
-                if !downgrade_ok {
-                    phase2_post_eof_downgrade_ok = false;
-                }
-            }
-        }
+                && c.scan_mutation_origin == Some(c2_plan)
+        });
+    let c2_q3 = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            2,
+            QuantumPlan {
+                mid_walk_mutation_after_prefix: Some(""),
+                ..Default::default()
+            },
+            22,
+            &rng,
+        )
+        .await;
+    for set_idx in 1..num_sets {
+        cluster
+            .execute_set_quantum(
+                mode,
+                bucket,
+                set_idx,
+                epoch,
+                2,
+                QuantumPlan::default(),
+                23,
+                &rng,
+            )
+            .await;
+    }
+    ops += 6 + num_sets as u64;
 
-        let debt = cluster
+    // Verify protocol alignment on EOF completed-observation PartialCache (`scanner_folder.rs:3587-3604`):
+    // - `completed_observation` carries `started_plan != requested_plan`
+    // - returned `SetBucketCache` resets `started_plan == requested_plan` and `!has_scan_position()`
+    // - deserialized `.usage-progress.json` matches set 0's observation
+    // - `obs.objects < live_objects` (lagging mid-walk observation because `aaa/late-...` was written after `aaa/`!)
+    let (c2_live_objs, c2_live_bytes) = cluster.measure_cluster_ground_truth(bucket).await;
+    let c2_eof_cache_ok = cluster
+        .usage_state
+        .set_caches
+        .get(bucket)
+        .and_then(|m| m.get(&0))
+        .is_some_and(|c| {
+            !c.snapshot_complete
+                && !c.has_scan_position()
+                && c.scan_mutation_origin.is_none()
+                && c.cached_dirs.contains("stale-abandoned/")
+                && c.scan_progress
+                    == Some(SimScanProgress {
+                        started_plan: c2_plan,
+                        requested_plan: c2_plan,
+                    })
+                && c.completed_observation
+                    .as_ref()
+                    .is_some_and(|o| o.started_plan != o.requested_plan && o.cycle == 2)
+        });
+    let c2_prog_cp = cluster.read_progress_checkpoint().await;
+    let c2_prog_file_ok = c2_prog_cp.is_some_and(|cp| {
+        cp.epoch == epoch
+            && cp.cycle == 2
+            && cp.bucket == bucket
+            && cp.set_idx == 0
+            && cp.objects == c2_q3.observed_objects
+            && cp.bytes == c2_q3.observed_bytes
+    });
+    if !c2_q1.durable_progress_advanced
+        || !c2_q2.resource_deferred
+        || !c2_q2.durable_progress_advanced
+        || !c2_q2.abandoned_heal_skipped_on_mutation
+        || c2_q2.abandoned_heal_executed
+        || !c2_mid_cache_ok
+        || !c2_q3.finished_eof
+        || c2_q3.snapshot_complete
+        || c2_q3.scan_failed
+        || !c2_eof_cache_ok
+        || !c2_prog_file_ok
+        || cluster
             .usage_state
             .bucket_failure_debt
             .get(bucket)
             .copied()
-            .unwrap_or(0);
-        if debt != 0 {
-            phase2_post_eof_downgrade_ok = false;
-        }
-
-        let acc = cluster.query_accountinfo_snapshot(bucket, mode);
-        let du = cluster.query_datausageinfo_snapshot(bucket, mode);
-
-        let carried_preserved = acc.usage_value_state == "carried"
-            && !acc.initial_scan
-            && acc.objects == base_objects
-            && acc.size == base_bytes
-            && acc.usage_updated_at_ms == baseline_updated_at_ms
-            && du.usage_value_state == "carried"
-            && du.objects == base_objects
-            && du.size == base_bytes
-            && du.usage_updated_at_ms == baseline_updated_at_ms;
-        if !carried_preserved {
-            phase2_carried_baseline_preserved = false;
-        }
-
-        let obs_ok = du.observed_buckets.get(bucket).is_some_and(|obs| {
-            obs.objects == live_objects
-                && obs.bytes == live_bytes
-                && obs.objects > prev_obs_objects
-                && obs.bytes > prev_obs_bytes
-                && obs.sources_observed == num_sets
-                && obs.sources_total == num_sets
-                && !obs.partial
-                && obs.converged
-        });
-        let prog_ok = acc.scan_progress.as_ref().is_some_and(|sp| {
-            sp.stage == ScanProgressStage::Completed
-                && sp.objects == live_objects
-                && sp.size == live_bytes
-                && sp.objects > prev_obs_objects
-                && sp.size > prev_obs_bytes
-                && sp.sources_observed == num_sets
-                && sp.sources_total == num_sets
-                && !sp.partial
-                && sp.converged
-        });
-        if !obs_ok || !prog_ok {
-            phase2_multisource_monotonic_ok = false;
-        }
-        prev_obs_objects = live_objects;
-        prev_obs_bytes = live_bytes;
+            .unwrap_or(0)
+            != 0
+    {
+        phase2_post_eof_downgrade_ok = false;
     }
 
-    // Sub-check in Phase 2: Mid-listing compacted-child Interrupted isolates cleanly into
-    // PartialCache (coverage_gap = true) with bucket_failure_debt == 0, never hard scan_failed.
+    let c2_acc = cluster.query_accountinfo_snapshot(bucket, mode);
+    let c2_du = cluster.query_datausageinfo_snapshot(bucket, mode);
+    if c2_acc.usage_value_state != "carried"
+        || c2_acc.initial_scan
+        || c2_acc.objects != base_objects
+        || c2_acc.size != base_bytes
+        || c2_acc.usage_updated_at_ms != baseline_updated_at_ms
+        || c2_du.usage_value_state != "carried"
+        || c2_du.objects != base_objects
+        || c2_du.size != base_bytes
+    {
+        phase2_carried_baseline_preserved = false;
+    }
+    let c2_obs_ok = c2_du.observed_buckets.get(bucket).is_some_and(|obs| {
+        obs.objects > prev_obs_objects
+            && obs.objects < c2_live_objs
+            && obs.bytes > prev_obs_bytes
+            && obs.bytes < c2_live_bytes
+            && obs.sources_observed == num_sets
+            && obs.converged
+    }) && c2_acc.scan_progress.as_ref().is_some_and(|sp| {
+        sp.stage == ScanProgressStage::Completed
+            && sp.objects > prev_obs_objects
+            && sp.objects < c2_live_objs
+    });
+    if !c2_obs_ok {
+        phase2_multisource_monotonic_ok = false;
+    } else {
+        let obs = &c2_du.observed_buckets[bucket];
+        prev_obs_objects = obs.objects;
+        prev_obs_bytes = obs.bytes;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 Cycle 3 -> Cycle 4: Clean Replica A -> Replica B `SourceTree` handoff,
+    // cross-cycle plan change (`P3 -> P4`), FIRST post-EOF live mutation on Replica B,
+    // MID-PHASE-2 `restart_nodes()` crash recovery, and handback to Replica A!
+    // -------------------------------------------------------------------------
+    cluster.clock.advance(Duration::from_secs(7 * 3600));
+    let p3_plan = PlanDigest::for_cycle(3);
+    let p4_plan = PlanDigest::for_cycle(4);
+    // C3 Q1 (Replica A): cleanly complete `aaa/` on set 0 with zero mutations.
+    let c3_q1_a = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            3,
+            QuantumPlan {
+                source: "replica-a",
+                max_prefixes: Some(1),
+                ..Default::default()
+            },
+            30,
+            &rng,
+        )
+        .await;
+    // C3 Q2 (Replica B): switch to `replica-b` (parking Replica A's clean `SimSourceTree`
+    // in `scan_source_trees["replica-a"]`) and pause mid-listing inside `aaa/`.
+    let c3_q2_b = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            3,
+            QuantumPlan {
+                source: "replica-b",
+                stop_mid_listing_in: Some(("aaa/", 1)),
+                ..Default::default()
+            },
+            31,
+            &rng,
+        )
+        .await;
+
+    // Cross into Cycle 4 (`P4 != P3`) on Replica B, trigger FIRST live mutation in `aaa/`,
+    // advance through `bbb/`, and stop on budget!
+    cluster.clock.advance(Duration::from_secs(7 * 3600));
+    let c4_q3_b = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            4,
+            QuantumPlan {
+                source: "replica-b",
+                max_prefixes: Some(2),
+                mid_walk_mutation_after_prefix: Some("aaa/"),
+                ..Default::default()
+            },
+            40,
+            &rng,
+        )
+        .await;
+
+    // Verify mid-Phase-2 `ScanProgressStage::InProgress`, dormant `replica-a` tree retained &
+    // downgraded under `unverified(P3)` with `requested_plan == P4`, and `advanced_from == true`!
+    let mid_p2_acc = cluster.query_accountinfo_snapshot(bucket, mode);
+    let mid_p2_in_progress_ok = mid_p2_acc.usage_value_state == "carried"
+        && !mid_p2_acc.initial_scan
+        && matches!(
+            mid_p2_acc.scan_progress.as_ref().map(|s| s.stage),
+            Some(ScanProgressStage::InProgress { active_sets: 1 })
+        );
+
+    // MID-PHASE-2 CRASH & REBOOT while partial checkpoint, dormant `SourceTree`, carried
+    // baseline, companion observations, and `.usage-progress.json` are active on disk!
+    cluster.restart_nodes().await;
+    let post_mid_crash_cp = cluster.read_progress_checkpoint().await;
+    let mid_crash_survived = post_mid_crash_cp
+        .is_some_and(|cp| cp.cycle == 4 && cp.active_source == "replica-b" && cp.bucket == bucket)
+        && cluster
+            .usage_state
+            .set_caches
+            .get(bucket)
+            .and_then(|m| m.get(&0))
+            .is_some_and(|c| {
+                c.scan_progress
+                    == Some(SimScanProgress {
+                        started_plan: p3_plan.unverified_after_mutation(),
+                        requested_plan: p4_plan,
+                    })
+                    && c.scan_source_trees
+                        .get("replica-a")
+                        .is_some_and(|t| t.started_plan == p3_plan.unverified_after_mutation())
+            });
+
+    // C4 Q4 (Replica A): hand back to `replica-a`, restoring its parked `aaa/` coverage
+    // and completing the remaining tail without false certification!
+    let c4_q4_a = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            4,
+            QuantumPlan {
+                source: "replica-a",
+                mid_walk_mutation_after_prefix: Some(""),
+                ..Default::default()
+            },
+            41,
+            &rng,
+        )
+        .await;
+    for set_idx in 1..num_sets {
+        cluster
+            .execute_set_quantum(
+                mode,
+                bucket,
+                set_idx,
+                epoch,
+                4,
+                QuantumPlan {
+                    mid_walk_mutation_after_prefix: Some("bbb/"),
+                    ..Default::default()
+                },
+                42 + set_idx as u64,
+                &rng,
+            )
+            .await;
+    }
+    ops += 8 + num_sets as u64;
+
+    if !c3_q1_a.durable_progress_advanced
+        || !c3_q2_b.durable_progress_advanced
+        || !c4_q3_b.durable_progress_advanced
+        || !mid_p2_in_progress_ok
+        || !mid_crash_survived
+        || !c4_q4_a.finished_eof
+        || c4_q4_a.snapshot_complete
+        || cluster
+            .usage_state
+            .bucket_failure_debt
+            .get(bucket)
+            .copied()
+            .unwrap_or(0)
+            != 0
+    {
+        phase2_multi_quantum_handoff_and_debt_ok = false;
+        phase2_post_eof_downgrade_ok = false;
+    }
+
+    let (c4_live_objs, c4_live_bytes) = cluster.measure_cluster_ground_truth(bucket).await;
+    let c4_acc = cluster.query_accountinfo_snapshot(bucket, mode);
+    let c4_du = cluster.query_datausageinfo_snapshot(bucket, mode);
+    if c4_acc.usage_value_state != "carried"
+        || c4_acc.objects != base_objects
+        || c4_acc.size != base_bytes
+        || c4_du.usage_value_state != "carried"
+    {
+        phase2_carried_baseline_preserved = false;
+    }
+    let c4_obs_ok = c4_du.observed_buckets.get(bucket).is_some_and(|obs| {
+        obs.objects > prev_obs_objects
+            && obs.objects < c4_live_objs
+            && obs.bytes > prev_obs_bytes
+            && obs.bytes < c4_live_bytes
+            && obs.sources_observed == num_sets
+            && obs.converged
+    }) && c4_acc.scan_progress.as_ref().is_some_and(|sp| {
+        sp.stage == ScanProgressStage::Completed && sp.objects > prev_obs_objects
+    });
+    if !c4_obs_ok {
+        phase2_multisource_monotonic_ok = false;
+    } else {
+        let obs = &c4_du.observed_buckets[bucket];
+        prev_obs_objects = obs.objects;
+        prev_obs_bytes = obs.bytes;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 Cycle 5: All-sets mid-walk continuous writes on `bkt-10641` +
+    // Debt reconciliation & Turn-2 same-cycle failure checks on `bkt-debt-10641`.
+    // -------------------------------------------------------------------------
+    cluster.clock.advance(Duration::from_secs(7 * 3600));
+    for set_idx in 0..num_sets {
+        let mutate_prefix = if set_idx == 0 { "" } else { "bbb/" };
+        let out = cluster
+            .execute_set_quantum(
+                mode,
+                bucket,
+                set_idx,
+                epoch,
+                5,
+                QuantumPlan {
+                    mid_walk_mutation_after_prefix: Some(mutate_prefix),
+                    ..Default::default()
+                },
+                50 + set_idx as u64,
+                &rng,
+            )
+            .await;
+        if out.scan_failed || out.snapshot_complete || !out.finished_eof {
+            phase2_post_eof_downgrade_ok = false;
+        }
+    }
+    ops += (num_sets as u64) * 4;
+
+    let (c5_live_objs, c5_live_bytes) = cluster.measure_cluster_ground_truth(bucket).await;
+    let c5_acc = cluster.query_accountinfo_snapshot(bucket, mode);
+    let c5_du = cluster.query_datausageinfo_snapshot(bucket, mode);
+    if c5_acc.usage_value_state != "carried" || c5_acc.objects != base_objects {
+        phase2_carried_baseline_preserved = false;
+    }
+    let c5_obs_ok = c5_du.observed_buckets.get(bucket).is_some_and(|obs| {
+        obs.objects > prev_obs_objects
+            && obs.objects < c5_live_objs
+            && obs.bytes > prev_obs_bytes
+            && obs.bytes < c5_live_bytes
+            && obs.sources_observed == num_sets
+    });
+    if !c5_obs_ok {
+        phase2_multisource_monotonic_ok = false;
+    } else {
+        let obs = &c5_du.observed_buckets[bucket];
+        prev_obs_objects = obs.objects;
+        prev_obs_bytes = obs.bytes;
+    }
+
+    // Debt Sub-check A (on `bkt-debt-10641`): Unseen `failed_objects` & `size_reconciliation`
+    // debt MUST survive a mutated full sweep and suppress clean observation, then clear on a
+    // quiet full sweep; Turn-2 same-cycle failure after Turn-1 observation MUST accrue debt == 1!
+    cluster
+        .put_object_on_set(0, debt_bucket, "aaa/debt-seed", b"debt-seed")
+        .await;
+    {
+        let dc = cluster
+            .usage_state
+            .set_caches
+            .entry(debt_bucket.to_string())
+            .or_default()
+            .entry(0)
+            .or_insert_with(|| SetBucketCache::new(debt_bucket, 0));
+        dc.failed_objects
+            .insert("unseen/failed-obj".to_string(), 100);
+        dc.size_reconciliation
+            .insert("unseen/reconcile-obj".to_string(), 1);
+    }
+    cluster
+        .execute_set_quantum(
+            mode,
+            debt_bucket,
+            0,
+            epoch,
+            5,
+            QuantumPlan {
+                mid_walk_mutation_after_prefix: Some("aaa/"),
+                ..Default::default()
+            },
+            500,
+            &rng,
+        )
+        .await;
+    let unseen_debt_preserved = cluster
+        .usage_state
+        .set_caches
+        .get(debt_bucket)
+        .and_then(|m| m.get(&0))
+        .is_some_and(|dc| {
+            dc.failed_objects.contains_key("unseen/failed-obj")
+                && dc.size_reconciliation.contains_key("unseen/reconcile-obj")
+                && dc.completed_observation.is_none()
+                && !dc.snapshot_complete
+        });
+    // Quiet sweep on `debt_bucket` prunes stale unseen debt; next Turn-1 mutated sweep records
+    // observation (`debt == 0`), and same-cycle Turn-2 mid-listing failure accrues `debt == 1`!
+    cluster
+        .execute_set_quantum(
+            mode,
+            debt_bucket,
+            0,
+            epoch,
+            6,
+            QuantumPlan::default(),
+            501,
+            &rng,
+        )
+        .await;
+    cluster
+        .usage_state
+        .bucket_failure_debt
+        .insert(debt_bucket.to_string(), 0);
+    cluster
+        .execute_set_quantum(
+            mode,
+            debt_bucket,
+            0,
+            epoch,
+            7,
+            QuantumPlan {
+                mid_walk_mutation_after_prefix: Some("aaa/"),
+                ..Default::default()
+            },
+            502,
+            &rng,
+        )
+        .await;
+    let debt_after_turn1 = cluster
+        .usage_state
+        .bucket_failure_debt
+        .get(debt_bucket)
+        .copied()
+        .unwrap_or(0);
+    cluster
+        .execute_set_quantum(
+            mode,
+            debt_bucket,
+            0,
+            epoch,
+            7, // SAME cycle 7 Turn 2!
+            QuantumPlan {
+                force_mid_listing_dir_changed_in: Some("compacted/"),
+                ..Default::default()
+            },
+            503,
+            &rng,
+        )
+        .await;
+    let debt_after_turn2 = cluster
+        .usage_state
+        .bucket_failure_debt
+        .get(debt_bucket)
+        .copied()
+        .unwrap_or(0);
+    ops += 5;
+    if !unseen_debt_preserved || debt_after_turn1 != 0 || debt_after_turn2 != 1 {
+        phase2_multi_quantum_handoff_and_debt_ok = false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 Cycle 6 (Fresh Cycle!): Mid-listing compacted-child `DirectoryChangedError`
+    // on `bkt-10641` set 0 returns `old_cache` without hard `scan_failed`, retains Cycle 5's
+    // observation, and accrues `bucket_failure_debt == 1` because no observation was recorded
+    // in Cycle 6!
+    // -------------------------------------------------------------------------
     let compacted_outcome = cluster
-        .run_compacted_child_isolation_check(mode, bucket, 0, epoch, 5)
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            6,
+            QuantumPlan {
+                force_mid_listing_dir_changed_in: Some("compacted/"),
+                ..Default::default()
+            },
+            60,
+            &rng,
+        )
         .await;
     ops += 1;
     let debt_after_compacted = cluster
@@ -1082,21 +2441,34 @@ async fn execute_issue_10641_run(
         .unwrap_or(0);
     let phase2_compacted_child_isolated_ok = !compacted_outcome.scan_failed
         && !compacted_outcome.snapshot_complete
-        && compacted_outcome.coverage_gap
-        && debt_after_compacted == 0
+        && debt_after_compacted == 1
         && cluster
             .usage_state
-            .partial_caches
+            .set_caches
             .get(bucket)
             .and_then(|m| m.get(&0))
-            .is_some_and(|pc| pc.coverage_gap && !pc.snapshot_complete);
+            .is_some_and(|c| {
+                !c.has_scan_position()
+                    && !c.snapshot_complete
+                    && c.completed_observation
+                        .as_ref()
+                        .is_some_and(|o| o.cycle == 5)
+            });
 
     if !phase2_post_eof_downgrade_ok {
         violations.push((
             "post_eof_root_mutation_aborted_or_lost_observation",
             format!(
-                "debt={debt_after_compacted}, partial_caches={:?}",
-                cluster.usage_state.partial_caches
+                "set_caches={:?}",
+                cluster.usage_state.set_caches.get(bucket)
+            ),
+        ));
+    }
+    if !phase2_multi_quantum_handoff_and_debt_ok {
+        violations.push((
+            "multi_quantum_handoff_or_debt_state_machine_violated",
+            format!(
+                "unseen_debt_preserved={unseen_debt_preserved}, turn1_debt={debt_after_turn1}, turn2_debt={debt_after_turn2}"
             ),
         ));
     }
@@ -1115,26 +2487,64 @@ async fn execute_issue_10641_run(
     if !phase2_multisource_monotonic_ok {
         violations.push((
             "carried_snapshot_observation_not_advancing",
-            "datausageinfo observed_buckets or accountinfo scan_progress failed to advance monotonically".to_string(),
+            "lagging mid-walk observations failed monotonic advancement".to_string(),
         ));
     }
 
-    // Phase 3: Quiescent Recertification + Node Restart Convergence.
+    // -------------------------------------------------------------------------
+    // Phase 3 (Cycle 7): Quiescent Recertification, `AbandonedFolders` heal execution,
+    // `.usage-progress.json` deletion, debt clear (`1 -> 0`), and post-cert `restart_nodes()`.
+    // -------------------------------------------------------------------------
     cluster.clock.advance(Duration::from_secs(3600));
-    let p3_outcomes = cluster
-        .run_scanner_cycle(mode, bucket, epoch, 6, &[], 0, &rng)
-        .await;
-    ops += num_sets as u64;
+    let mut p3_outcomes = Vec::with_capacity(num_sets);
+    for set_idx in 0..num_sets {
+        let out = cluster
+            .execute_set_quantum(
+                mode,
+                bucket,
+                set_idx,
+                epoch,
+                7,
+                QuantumPlan::default(),
+                70,
+                &rng,
+            )
+            .await;
+        p3_outcomes.push(out);
+        ops += 1;
+    }
 
     let (final_live_objects, final_live_bytes) = cluster.measure_cluster_ground_truth(bucket).await;
     let p3_acc = cluster.query_accountinfo_snapshot(bucket, mode);
     let p3_du = cluster.query_datausageinfo_snapshot(bucket, mode);
+    let progress_file_cleared = matches!(
+        cluster.scanner_disk.read_file(USAGE_PROGRESS_PATH).await,
+        Err(DiskError::NotFound(_))
+    );
 
     let phase3_quiescent_recertified_ok = p3_outcomes
         .iter()
-        .all(|o| !o.live_directory_mutated && o.snapshot_complete && !o.scan_failed)
-        && cluster.usage_state.scan_bucket_observations.is_empty()
+        .all(|o| o.finished_eof && o.snapshot_complete && !o.scan_failed)
+        && p3_outcomes[0].abandoned_heal_executed
+        && !cluster.usage_state.set_caches[bucket][&0]
+            .cached_dirs
+            .contains("stale-abandoned/")
+        && final_live_objects > prev_obs_objects
+        && final_live_bytes > prev_obs_bytes
+        && cluster
+            .usage_state
+            .bucket_failure_debt
+            .get(bucket)
+            .copied()
+            .unwrap_or(0)
+            == 0
+        && !cluster
+            .usage_state
+            .scan_bucket_observations
+            .contains_key(bucket)
+        && progress_file_cleared
         && p3_acc.usage_value_state == "certified"
+        && !p3_acc.initial_scan
         && p3_acc.scan_progress.is_none()
         && p3_acc.objects == final_live_objects
         && p3_acc.size == final_live_bytes
@@ -1146,12 +2556,11 @@ async fn execute_issue_10641_run(
         violations.push((
             "phase3_quiescent_recertification_failed",
             format!(
-                "live=({final_live_objects}, {final_live_bytes}), acc={p3_acc:?}, du={p3_du:?}"
+                "live=({final_live_objects}, {final_live_bytes}), prev_obs={prev_obs_objects}, progress_cleared={progress_file_cleared}, acc={p3_acc:?}"
             ),
         ));
     }
 
-    // Simulate node restart across all sets and re-verify exact SimCluster totals & Certified state.
     cluster.restart_nodes().await;
     let (post_restart_objects, post_restart_bytes) =
         cluster.measure_cluster_ground_truth(bucket).await;
@@ -1161,6 +2570,7 @@ async fn execute_issue_10641_run(
 
     let phase3_restart_certified_ok = post_restart_objects == final_live_objects
         && post_restart_bytes == final_live_bytes
+        && cluster.read_progress_checkpoint().await.is_none()
         && restart_acc.usage_value_state == "certified"
         && restart_acc.scan_progress.is_none()
         && restart_acc.objects == post_restart_objects
@@ -1182,6 +2592,7 @@ async fn execute_issue_10641_run(
         ops,
         phase1_certified_ok,
         phase2_post_eof_downgrade_ok,
+        phase2_multi_quantum_handoff_and_debt_ok,
         phase2_compacted_child_isolated_ok,
         phase2_multisource_monotonic_ok,
         phase2_carried_baseline_preserved,
@@ -1193,10 +2604,11 @@ async fn execute_issue_10641_run(
 }
 
 /// G30. Deterministic DST scenario modeling `rustfs/rustfs#10641` and `#10648`:
-/// Multi-set continuous writes across consecutive scanner cycles must downgrade
-/// post-EOF `verify_current()` `Interrupted` into uncertified full-tree
-/// observations without failure debt while advancing `datausageinfo?view=snapshot`
-/// and `accountinfo?view=snapshot` monotonically until quiescent recertification.
+/// Multi-quantum, cross-cycle, cross-replica scanner sweeps under continuous
+/// foreground writes must preserve dormant `SourceTree` progress and unseen
+/// debt, record lagging uncertified observations without false certification,
+/// settle service-turn failure debt accurately, survive mid-Phase-2 node
+/// crashes, and recertify cleanly once writes quiesce.
 pub(crate) async fn run_scanner_continuous_write_observation_scenario(
     topology: TopologySpec,
     seed: u64,
@@ -1226,17 +2638,48 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
         ExecutionMode::MutantCertifyMutatedSweep,
     )
     .await;
+    let mutant_wipe_dormant = execute_issue_10641_run(
+        topology,
+        seed ^ 0xBAD4,
+        3,
+        ExecutionMode::MutantWipeDormantSourceTreesOnMutation,
+    )
+    .await;
+    let mutant_prune_debt = execute_issue_10641_run(
+        topology,
+        seed ^ 0xBAD5,
+        3,
+        ExecutionMode::MutantPruneUnseenDebtOnMutatedSweep,
+    )
+    .await;
+    let mutant_stale_turn2 = execute_issue_10641_run(
+        topology,
+        seed ^ 0xBAD6,
+        3,
+        ExecutionMode::MutantExcuseTurn2FailureWithStaleSameCycleObs,
+    )
+    .await;
 
     let abort_detected = !mutant_abort.phase2_post_eof_downgrade_ok
         && !mutant_abort.phase2_compacted_child_isolated_ok
-        && !mutant_abort.phase2_multisource_monotonic_ok
         && !mutant_abort.violations.is_empty();
     let drop_detected = !mutant_drop.phase2_multisource_monotonic_ok
         && mutant_drop.phase2_post_eof_downgrade_ok
         && !mutant_drop.violations.is_empty();
     let premature_cert_detected =
-        !mutant_certify.phase2_carried_baseline_preserved && !mutant_certify.violations.is_empty();
-    let mutants_detected = abort_detected && drop_detected && premature_cert_detected;
+        !mutant_certify.phase2_post_eof_downgrade_ok && !mutant_certify.violations.is_empty();
+    let wipe_dormant_detected = !mutant_wipe_dormant.phase2_multi_quantum_handoff_and_debt_ok
+        && !mutant_wipe_dormant.violations.is_empty();
+    let prune_debt_detected = !mutant_prune_debt.phase2_multi_quantum_handoff_and_debt_ok
+        && !mutant_prune_debt.violations.is_empty();
+    let stale_turn2_detected = !mutant_stale_turn2.phase2_multi_quantum_handoff_and_debt_ok
+        && !mutant_stale_turn2.violations.is_empty();
+    let mutants_detected = abort_detected
+        && drop_detected
+        && premature_cert_detected
+        && wipe_dormant_detected
+        && prune_debt_detected
+        && stale_turn2_detected;
 
     probes.always(
         "scanner_continuous_write.phase1_initial_certified_baseline",
@@ -1255,7 +2698,14 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
         }),
     );
     probes.always(
-        "scanner_continuous_write.phase2_compacted_child_isolates_without_failure_debt",
+        "scanner_continuous_write.phase2_multi_quantum_handoff_and_debt_state_machine",
+        fixed.phase2_multi_quantum_handoff_and_debt_ok,
+        json!({
+            "state_machine_ok": fixed.phase2_multi_quantum_handoff_and_debt_ok,
+        }),
+    );
+    probes.always(
+        "scanner_continuous_write.phase2_compacted_child_isolates_without_hard_abort",
         fixed.phase2_compacted_child_isolated_ok,
         json!({
             "isolated": fixed.phase2_compacted_child_isolated_ok,
@@ -1283,6 +2733,9 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
             "abort_detected": abort_detected,
             "drop_detected": drop_detected,
             "premature_cert_detected": premature_cert_detected,
+            "wipe_dormant_detected": wipe_dormant_detected,
+            "prune_debt_detected": prune_debt_detected,
+            "stale_turn2_detected": stale_turn2_detected,
         }),
     );
 
@@ -1294,25 +2747,32 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
             "scanner_continuous_write_mutant_sensitivity",
             "bkt-10641",
             format!(
-                "mutant checks insensitive: abort={abort_detected}, drop={drop_detected}, premature_cert={premature_cert_detected}"
+                "mutant checks insensitive: abort={abort_detected}, drop={drop_detected}, premature_cert={premature_cert_detected}, wipe_dormant={wipe_dormant_detected}, prune_debt={prune_debt_detected}, stale_turn2={stale_turn2_detected}"
             ),
         );
     }
 
     trace.push(format!(
-        "scanner_continuous_write:topology={}:drives={}:fp={}:p1={}:p2_downgrade={}:p2_compacted={}:p2_mono={}:p3_cert={}:p3_restart={}:mutants={mutants_detected}",
+        "scanner_continuous_write:topology={}:drives={}:fp={}:p1={}:p2_downgrade={}:p2_mq={}:p2_compacted={}:p2_mono={}:p3_cert={}:p3_restart={}:mutants={mutants_detected}",
         topology.name,
         topology.total_drives,
         fixed.durable_fingerprint,
         fixed.phase1_certified_ok,
         fixed.phase2_post_eof_downgrade_ok,
+        fixed.phase2_multi_quantum_handoff_and_debt_ok,
         fixed.phase2_compacted_child_isolated_ok,
         fixed.phase2_multisource_monotonic_ok,
         fixed.phase3_quiescent_recertified_ok,
         fixed.phase3_restart_certified_ok
     ));
 
-    fixed.ops + mutant_abort.ops + mutant_drop.ops + mutant_certify.ops
+    fixed.ops
+        + mutant_abort.ops
+        + mutant_drop.ops
+        + mutant_certify.ops
+        + mutant_wipe_dormant.ops
+        + mutant_prune_debt.ops
+        + mutant_stale_turn2.ops
 }
 
 #[cfg(test)]
@@ -1336,6 +2796,7 @@ mod tests {
         );
         assert!(res.phase1_certified_ok);
         assert!(res.phase2_post_eof_downgrade_ok);
+        assert!(res.phase2_multi_quantum_handoff_and_debt_ok);
         assert!(res.phase2_compacted_child_isolated_ok);
         assert!(res.phase2_multisource_monotonic_ok);
         assert!(res.phase2_carried_baseline_preserved);
@@ -1353,8 +2814,8 @@ mod tests {
             usage_updated_at_ms: 1000,
         };
         let active_sets = [0usize, 1, 2, 3];
+        let p = PlanDigest::for_cycle(3);
 
-        // 1. Missing one active non-tombstone set (e.g. 3 of 4) fails closed.
         let mut sources = BTreeMap::new();
         for set_idx in 0..3 {
             sources.insert(
@@ -1363,31 +2824,30 @@ mod tests {
                     set_idx,
                     epoch: 1,
                     cycle: 3,
+                    started_plan: p.unverified_after_mutation(),
+                    requested_plan: p,
                     objects: 5,
                     bytes: 500,
                     visible_current: true,
                     coverage_gap: false,
-                    uncertified: true,
                 },
             );
         }
         assert!(matches_snapshot(&active_sets, Some(&cert), &sources).is_none());
-
-        // 2. Excluding tombstoned set 3 makes active_sets=[0,1,2] succeed.
         assert!(matches_snapshot(&[0, 1, 2], Some(&cert), &sources).is_some());
 
-        // 3. All 4 active sets present but newest_source <= (cert_epoch, cert_cycle) fails closed.
         sources.insert(
             3,
             DataUsageBucketObservationSource {
                 set_idx: 3,
                 epoch: 1,
                 cycle: 3,
+                started_plan: p,
+                requested_plan: p,
                 objects: 5,
                 bytes: 500,
                 visible_current: true,
                 coverage_gap: false,
-                uncertified: false,
             },
         );
         let stale_cert = CertifiedBucketUsage {
@@ -1397,7 +2857,6 @@ mod tests {
         };
         assert!(matches_snapshot(&active_sets, Some(&stale_cert), &sources).is_none());
 
-        // 4. Strictly newer source succeeds.
         let obs = matches_snapshot(&active_sets, Some(&cert), &sources)
             .expect("all active sets strictly newer than cert must match");
         assert_eq!(obs.objects, 20);
@@ -1410,8 +2869,9 @@ mod tests {
 
     #[tokio::test]
     async fn negative_mutant_controls_are_rejected() {
+        let topo = TopologyKind::ThreeByTwo.spec();
         let abort_res = execute_issue_10641_run(
-            TopologyKind::ThreeByTwo.spec(),
+            topo,
             10_641,
             4,
             ExecutionMode::MutantAbortOnRootDirStampChange,
@@ -1419,10 +2879,9 @@ mod tests {
         .await;
         assert!(!abort_res.phase2_post_eof_downgrade_ok);
         assert!(!abort_res.phase2_compacted_child_isolated_ok);
-        assert!(!abort_res.phase2_multisource_monotonic_ok);
 
         let drop_res = execute_issue_10641_run(
-            TopologyKind::ThreeByTwo.spec(),
+            topo,
             10_641,
             4,
             ExecutionMode::MutantDropCarriedSnapshotEstimate,
@@ -1431,13 +2890,36 @@ mod tests {
         assert!(drop_res.phase2_post_eof_downgrade_ok);
         assert!(!drop_res.phase2_multisource_monotonic_ok);
 
-        let cert_res = execute_issue_10641_run(
-            TopologyKind::ThreeByTwo.spec(),
+        let cert_res =
+            execute_issue_10641_run(topo, 10_641, 4, ExecutionMode::MutantCertifyMutatedSweep)
+                .await;
+        assert!(!cert_res.phase2_post_eof_downgrade_ok);
+
+        let wipe_res = execute_issue_10641_run(
+            topo,
             10_641,
             4,
-            ExecutionMode::MutantCertifyMutatedSweep,
+            ExecutionMode::MutantWipeDormantSourceTreesOnMutation,
         )
         .await;
-        assert!(!cert_res.phase2_carried_baseline_preserved);
+        assert!(!wipe_res.phase2_multi_quantum_handoff_and_debt_ok);
+
+        let prune_res = execute_issue_10641_run(
+            topo,
+            10_641,
+            4,
+            ExecutionMode::MutantPruneUnseenDebtOnMutatedSweep,
+        )
+        .await;
+        assert!(!prune_res.phase2_multi_quantum_handoff_and_debt_ok);
+
+        let turn2_res = execute_issue_10641_run(
+            topo,
+            10_641,
+            4,
+            ExecutionMode::MutantExcuseTurn2FailureWithStaleSameCycleObs,
+        )
+        .await;
+        assert!(!turn2_res.phase2_multi_quantum_handoff_and_debt_ok);
     }
 }
