@@ -10351,8 +10351,7 @@ async fn execute_issue_10678_matrix(topology: TopologySpec, seed: u64) -> Issue1
     //    `read_quorum - offline` online artifact drives so `total_drives - confirmed_absent >= read_quorum`
     //    (e.g. `1` on `4x1`/`3x2`/`4x4`, `2` on `4x2` where `N=8, R=4, offline=2`).
     let online_after_degraded = topology.total_drives - degraded_offline_slots.len();
-    let ambig_artifact_count = if online_after_degraded > 0
-        && online_after_degraded - 1 >= topology.read_quorum
+    let ambig_artifact_count = if online_after_degraded > topology.read_quorum
         && topology.total_drives - (online_after_degraded - 1) < topology.read_quorum
     {
         topology.read_quorum - degraded_offline_slots.len()
