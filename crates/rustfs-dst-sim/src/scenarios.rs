@@ -63,6 +63,10 @@ use crate::scanner_engine::{
     run_scanner_all_duties_concurrent_scenario, run_scanner_cross_duty_ordering_chaos_scenario,
     run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario,
 };
+use crate::scanner_hdd::{
+    run_scanner_orphan_payload_missing_xlmeta_scenario,
+    run_scanner_paged_cache_slow_hdd_backup_scenario,
+};
 use crate::scanner_perf::run_scanner_fg_io_isolation_and_budget_scenario;
 use crate::security_obs::{
     run_audit_logging_scenario, run_bucket_notification_scenario, run_oidc_sts_scenario,
@@ -170,6 +174,10 @@ pub enum ScenarioKind {
     ScannerFgIoIsolationAndBudget,
     /// [S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7).
     ScannerDriveReplacementAndUnrecoverableBitrot,
+    /// [S12] Paged `.usage-cache.bin` + `.usage-cache.bin.bkp` delta checkpointing under slow rotational HDD + gray slowdown + primary-loss crash recovery (`rustfs/rustfs#10746`).
+    ScannerPagedCacheSlowHddBackup,
+    /// [S13] Wide multi-prefix namespace with unhealable all-replica orphan UUID `part.1` residue lacking `xl.meta` vs single-drive repairable missing `xl.meta` across `1x1` and multi-drive erasure topologies (`rustfs/rustfs#10746`).
+    ScannerOrphanPayloadMissingXlmeta,
 
     // --- Multi-Pool Expansion + Concurrent All-Features & Zero-Downtime Hot-Reload Scenarios (4) ---
     /// [C1] Live 3x2/4x4 multi-pool expansion followed by Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
@@ -295,7 +303,7 @@ impl ScenarioKind {
         ScenarioKind::OnDemandMigration,
     ];
 
-    pub const SCANNER: [ScenarioKind; 11] = [
+    pub const SCANNER: [ScenarioKind; 13] = [
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -307,6 +315,8 @@ impl ScenarioKind {
         ScenarioKind::ScannerCrossDutyOrderingChaos,
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ScenarioKind::ScannerPagedCacheSlowHddBackup,
+        ScenarioKind::ScannerOrphanPayloadMissingXlmeta,
     ];
 
     pub const COMPOSITE: [ScenarioKind; 4] = [
@@ -342,7 +352,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 60] = [
+    pub const ALL: [ScenarioKind; 62] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -382,6 +392,8 @@ impl ScenarioKind {
         ScenarioKind::ScannerCrossDutyOrderingChaos,
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ScenarioKind::ScannerPagedCacheSlowHddBackup,
+        ScenarioKind::ScannerOrphanPayloadMissingXlmeta,
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
         ScenarioKind::PoolHotReloadExpansion,
@@ -448,6 +460,8 @@ impl ScenarioKind {
             Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
                 "scanner-drive-replacement-and-unrecoverable-bitrot"
             }
+            Self::ScannerPagedCacheSlowHddBackup => "scanner-paged-cache-slow-hdd-backup",
+            Self::ScannerOrphanPayloadMissingXlmeta => "scanner-orphan-payload-missing-xlmeta",
             Self::ExpansionDecommissionAllFeatures => "expansion-decommission-all-features",
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
             Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
@@ -590,6 +604,12 @@ impl ScenarioKind {
             }
             Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
                 "[S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7)"
+            }
+            Self::ScannerPagedCacheSlowHddBackup => {
+                "[S12] Paged .usage-cache.bin + .bkp delta checkpoints under slow HDD + gray slowdown, primary-loss crash recovery, and unstarved S3 PUT/GET (#10746)"
+            }
+            Self::ScannerOrphanPayloadMissingXlmeta => {
+                "[S13] Wide multi-prefix 1x1 & multi-drive unhealable orphan part.1 residue lacking xl.meta (zero debt) vs repairable single-drive missing xl.meta heal (#10746)"
             }
             Self::ExpansionDecommissionAllFeatures => {
                 "[C1] Live 3x2/4x4 multi-pool expansion + Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
@@ -1089,6 +1109,26 @@ async fn run_scenario_async(
         }
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot => {
             ops = run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerPagedCacheSlowHddBackup => {
+            ops = run_scanner_paged_cache_slow_hdd_backup_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerOrphanPayloadMissingXlmeta => {
+            ops = run_scanner_orphan_payload_missing_xlmeta_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),

@@ -23,11 +23,11 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 60);
+    assert_eq!(ScenarioKind::ALL.len(), 62);
     assert_eq!(ScenarioKind::GAPS.len(), 16);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
-    assert_eq!(ScenarioKind::SCANNER.len(), 11);
+    assert_eq!(ScenarioKind::SCANNER.len(), 13);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
@@ -767,4 +767,72 @@ fn delete_legacy_ambiguous_verifies_issue_9669_probes_deterministically() {
         3,
         "each topology must drive a distinct cluster execution trace"
     );
+}
+
+#[test]
+fn scanner_hdd_issue_10746_scenarios_pass_deterministically_across_topologies() {
+    let backup_probes = [
+        "scanner_10746.legacy_full_bkp_hits_hdd_timeout",
+        "scanner_10746.delta_bkp_converges_without_full_page_reads",
+        "scanner_10746.fg_s3_put_get_unstarved_under_slow_hdd",
+        "scanner_10746.bkp_recovers_intact_on_primary_loss_and_crash",
+    ];
+    let orphan_probes = [
+        "scanner_10746.1x1_orphan_part1_certifies_zero_debt",
+        "scanner_10746.multidrive_all_replica_orphan_part1_zero_debt",
+        "scanner_10746.single_drive_missing_xlmeta_triggers_heal",
+        "scanner_10746.wide_namespace_certified_exact_counts",
+    ];
+
+    let topologies = [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ];
+
+    for (scenario, required_probes) in [
+        (
+            ScenarioKind::ScannerPagedCacheSlowHddBackup,
+            backup_probes.as_slice(),
+        ),
+        (
+            ScenarioKind::ScannerOrphanPayloadMissingXlmeta,
+            orphan_probes.as_slice(),
+        ),
+    ] {
+        let mut distinct_traces = std::collections::BTreeSet::new();
+        for topo in topologies {
+            for seed in [10746u64, 2026] {
+                let first = run_scenario(scenario, topo, seed);
+                let second = run_scenario(scenario, topo, seed);
+                assert!(
+                    first.passed,
+                    "{scenario} failed on {topo} seed={seed}: {:?}",
+                    first.violations
+                );
+                assert_eq!(
+                    first, second,
+                    "non-determinism in {scenario} ({topo} seed={seed})"
+                );
+                if seed == 10746 {
+                    distinct_traces.insert(first.trace_sha256.clone());
+                }
+                for probe_id in required_probes {
+                    let stats = first
+                        .probes
+                        .get(*probe_id)
+                        .unwrap_or_else(|| panic!("missing probe {probe_id} in {scenario}"));
+                    assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                    assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+                }
+            }
+        }
+        assert!(
+            distinct_traces.len() >= 4,
+            "expected topology-distinct execution traces for {scenario}"
+        );
+    }
 }
