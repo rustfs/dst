@@ -2674,6 +2674,75 @@ pub async fn run_bulk_delete_windowed_io_scenario(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn single_drive_disjoint_delete_finishes_while_an_unlink_is_stalled() {
+        let store = SimBulkDeleteStore::new(
+            TopologyKind::OneByOne.spec(),
+            SimClock::new(),
+            SimRng::from_seed(10775),
+            0,
+            0,
+        );
+        let opts = BulkDeleteOptions {
+            single_pool: true,
+            bulk_delete_io_budget: Some(Arc::default()),
+            ..Default::default()
+        };
+        let batch = ["first", "second"].map(|key| SimObjectToDelete {
+            object_name: key.into(),
+            ..Default::default()
+        });
+        for bucket in ["slow", "peer"] {
+            store.create_bucket(bucket, BucketVersioningMode::Unversioned);
+            for object in &batch {
+                store
+                    .put_object(bucket, &object.object_name, b"value", false, false)
+                    .await
+                    .expect("seed object");
+            }
+        }
+
+        // Identical key names in different buckets must have independent locks.
+        let (entered, release) = store.install_slow_unlink("first");
+        let slow = tokio::spawn({
+            let store = Arc::clone(&store);
+            let opts = opts.clone();
+            let objects = batch.to_vec();
+            async move { store.delete_objects("slow", objects, opts).await }
+        });
+        let deadline = Duration::from_secs(1);
+        tokio::time::timeout(deadline, entered.notified())
+            .await
+            .expect("slow unlink never started");
+        let peer =
+            tokio::time::timeout(deadline, store.delete_objects("peer", batch.to_vec(), opts))
+                .await
+                .expect("unrelated bucket queued behind stalled unlink");
+        assert!(!slow.is_finished());
+        assert!(store.is_locked("slow", "first"));
+        release.notify_one();
+        let slow = tokio::time::timeout(deadline, slow)
+            .await
+            .expect("slow delete did not resume")
+            .expect("join slow delete");
+        for (bucket, (deleted, errors, _)) in [("peer", peer), ("slow", slow)] {
+            assert_eq!(errors, [None, None]);
+            assert_eq!(deleted.len(), batch.len());
+            for (row, object) in deleted.iter().zip(&batch) {
+                assert!(row.found);
+                assert_eq!(row.object_name, object.object_name);
+                assert!(!store.is_locked(bucket, &row.object_name));
+                assert!(
+                    store
+                        .read_quorum_history(bucket, &row.object_name)
+                        .await
+                        .expect("read after delete")
+                        .is_none_or(|history| history.versions.is_empty())
+                );
+            }
+        }
+    }
+
     #[test]
     fn windows_object_name_identity_and_dir_encoding_match_rustfs() {
         assert_eq!(encode_dir_object("dir/"), "dir__XLDIR__");
