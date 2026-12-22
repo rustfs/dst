@@ -134,6 +134,12 @@ Run `cargo test -p rustfs-dst-sim --lib remounted_replacement_needs_a_fresh_swee
 
 Run `scripts/check-replacement-handoff.sh /path/to/rustfs` on a candidate containing the native heal regressions to check one-time handoff of an exhausted timeout and rejection of unsafe remounts. The script requires both cases to pass. Mount identity and marker ownership are checked by the native tests.
 
+### Scanner observations before first certification
+
+Run `cargo test -p rustfs-dst-sim --test scanner_first_observation` for [rustfs/rustfs#10810](https://github.com/rustfs/rustfs/issues/10810). The 1×1, 3×2 and 4×4 cases insert new keys behind every saved cursor from the first sweep. This schedule lets quorum LIST and HEAD at the start predict the completed traversal exactly. A subsequent scan must preserve the last estimate separately from measured counters until writes stop and a clean sweep certifies the live inventory.
+
+The suite also exercises a simulated leader transfer, a scanner restart from a saved model summary, a failed publication, and expansion from one source to two. Negative controls reject missing observations, progress replacing an estimate, premature certification and incorrect byte totals. These checks model foreground changes made through `SimDataScanner` between slices. Production persistence, Admin responses and Console rendering require separate integration tests.
+
 ### HTTP/1 ETag spelling against a RustFS checkout
 
 Run `scripts/check-http1-etag.sh /path/to/rustfs` against a RustFS checkout containing `rustfs/tests/http1_etag.rs`. The native test checks the exact `ETag` response header spelling and value on the HTTP/1.0 and HTTP/1.1 wire. The [Production HTTP/1 ETag workflow](.github/workflows/production-http1-etag.yml) supports manual dispatch and reusable calls with a `rustfs_ref` input for the candidate revision. See [rustfs/rustfs#10166](https://github.com/rustfs/rustfs/issues/10166).
