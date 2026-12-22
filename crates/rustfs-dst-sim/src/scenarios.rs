@@ -54,7 +54,8 @@ use crate::pools::{
 use crate::refinement_oracle::run_refinement_oracle_scenario;
 use crate::replication::{run_bucket_replication_scenario, run_site_replication_scenario};
 use crate::scanner::{
-    run_scanner_checkpoint_failover_scenario, run_scanner_deep_bitrot_heal_scenario,
+    run_scanner_checkpoint_failover_scenario,
+    run_scanner_continuous_write_usage_convergence_scenario, run_scanner_deep_bitrot_heal_scenario,
     run_scanner_delete_recovery_enospc_scenario, run_scanner_ilm_repl_tier_coupling_scenario,
     run_scanner_mrf_heal_starvation_scenario, run_scanner_pacing_memory_pool_fence_scenario,
     run_scanner_usage_census_durability_scenario,
@@ -170,6 +171,8 @@ pub enum ScenarioKind {
     ScannerFgIoIsolationAndBudget,
     /// [S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7).
     ScannerDriveReplacementAndUnrecoverableBitrot,
+    /// [S12] Non-quiescent continuous-write 4-state bucket usage projection convergence across multi-cycle sweeps, leader handoff, and incarnation fencing (rustfs/rustfs#10810).
+    ScannerContinuousWriteUsageConvergence,
 
     // --- Multi-Pool Expansion + Concurrent All-Features & Zero-Downtime Hot-Reload Scenarios (4) ---
     /// [C1] Live 3x2/4x4 multi-pool expansion followed by Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
@@ -295,7 +298,7 @@ impl ScenarioKind {
         ScenarioKind::OnDemandMigration,
     ];
 
-    pub const SCANNER: [ScenarioKind; 11] = [
+    pub const SCANNER: [ScenarioKind; 12] = [
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -307,6 +310,7 @@ impl ScenarioKind {
         ScenarioKind::ScannerCrossDutyOrderingChaos,
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ScenarioKind::ScannerContinuousWriteUsageConvergence,
     ];
 
     pub const COMPOSITE: [ScenarioKind; 4] = [
@@ -342,7 +346,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 60] = [
+    pub const ALL: [ScenarioKind; 61] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -382,6 +386,7 @@ impl ScenarioKind {
         ScenarioKind::ScannerCrossDutyOrderingChaos,
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
+        ScenarioKind::ScannerContinuousWriteUsageConvergence,
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
         ScenarioKind::PoolHotReloadExpansion,
@@ -447,6 +452,9 @@ impl ScenarioKind {
             Self::ScannerFgIoIsolationAndBudget => "scanner-fg-io-isolation-and-budget",
             Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
                 "scanner-drive-replacement-and-unrecoverable-bitrot"
+            }
+            Self::ScannerContinuousWriteUsageConvergence => {
+                "scanner-continuous-write-usage-convergence"
             }
             Self::ExpansionDecommissionAllFeatures => "expansion-decommission-all-features",
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
@@ -590,6 +598,9 @@ impl ScenarioKind {
             }
             Self::ScannerDriveReplacementAndUnrecoverableBitrot => {
                 "[S11] Full wiped-drive replacement rebuild alongside unrecoverable bitrot (> parity_shards) quarantine without scanner wedging (INV-7)"
+            }
+            Self::ScannerContinuousWriteUsageConvergence => {
+                "[S12] Non-quiescent continuous-write 4-state bucket usage projection convergence across multi-cycle sweeps, leader handoff, and incarnation fencing (rustfs#10810)"
             }
             Self::ExpansionDecommissionAllFeatures => {
                 "[C1] Live 3x2/4x4 multi-pool expansion + Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
@@ -1089,6 +1100,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot => {
             ops = run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerContinuousWriteUsageConvergence => {
+            ops = run_scanner_continuous_write_usage_convergence_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
