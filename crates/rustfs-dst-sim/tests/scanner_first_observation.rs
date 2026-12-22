@@ -260,7 +260,8 @@ fn estimate(sources: &[&SimDataScanner]) -> Option<Usage> {
 #[tokio::test]
 async fn expansion_requires_both_pools_to_finish_before_showing_the_new_estimate() {
     let mut a = seeded(TopologyKind::ThreeByTwo, 10810).await;
-    let mut b = seeded(TopologyKind::FourByTwo, 10811).await;
+    // Joining pools must share the original stripe width and EC parity.
+    let mut b = seeded(TopologyKind::ThreeByTwo, 10811).await;
     let first = hot_sweep(&mut a, None).await;
     let old = estimate(&[&a]);
     assert_eq!(old, Some((first.objects, first.bytes)));
