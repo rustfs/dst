@@ -26,7 +26,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   RUST_MIN_STACK: '4194304'
-  RUSTFS_CANDIDATE_SHA: ${{ inputs.rustfs_ref || (github.event_name == 'pull_request' && '1863a85c172cba2f2245466460902f90c43d0758') }}
+  RUSTFS_CANDIDATE_SHA: ${{ inputs.rustfs_ref || (github.event_name == 'pull_request' && '392db6a412bc6669f0d25e933e08515bdf056c52') }}
 
 jobs:
   scanner-continuous-write-10641:
@@ -66,6 +66,6 @@ jobs:
           scripts/check-scanner-continuous-write-10641.sh rustfs-under-test | tee "$RUNNER_TEMP/scanner-10641-tests.log"
           {
             printf '\n### Native RustFS cases\n\n```text\n'
-            grep -E '^test (scanner_folder::tests::fair_prefix_quantum|scanner_io::tests::cold_bucket_service|data_usage::tests::companion_projection|admin::handlers::account_info::tests)::[a-z0-9_]+ \.\.\. ok$' "$RUNNER_TEMP/scanner-10641-tests.log"
+            grep -E '^test (data_usage_define::source_tree::handoff_tests|scanner_folder::tests::fair_prefix_quantum(::live_mutation)?|scanner_io::tests::cold_bucket_service|data_usage::tests::companion_projection|admin::handlers::account_info::tests)::[a-z0-9_]+ \.\.\. ok$' "$RUNNER_TEMP/scanner-10641-tests.log"
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
