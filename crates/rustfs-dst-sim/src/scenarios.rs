@@ -66,7 +66,7 @@ use crate::scanner_engine::{
 use crate::scanner_perf::run_scanner_fg_io_isolation_and_budget_scenario;
 use crate::security_obs::{
     run_audit_logging_scenario, run_bucket_notification_scenario, run_oidc_sts_scenario,
-    run_post_object_sts_scenario,
+    run_post_object_policy_lifetime_scenario, run_post_object_sts_scenario,
 };
 use crate::topology::{TopologyKind, TopologySpec};
 use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim;
@@ -192,6 +192,8 @@ pub enum ScenarioKind {
     SuspendedVersioning,
     /// PostObject form `x-amz-security-token` (rustfs/rustfs#9730, #1073).
     PostObjectSts,
+    /// PostObject policy `expiration` bounds form age past 15m skew while keeping future skew (rustfs/rustfs#10856).
+    PostObjectPolicyLifetime,
     /// Lock-timeout schedule and Head/GET coherence (rustfs/rustfs#9329, #8822, #9586, #9518, #9028).
     LockCongestion,
     /// format.json / bootstrap / ready-with-zero-drives (rustfs/rustfs#9270, #9509, #9511, #9553, #9627).
@@ -316,10 +318,11 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 16] = [
+    pub const GAPS: [ScenarioKind; 17] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
+        ScenarioKind::PostObjectPolicyLifetime,
         ScenarioKind::LockCongestion,
         ScenarioKind::FormatBootstrap,
         ScenarioKind::ConditionalEtag,
@@ -342,7 +345,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 60] = [
+    pub const ALL: [ScenarioKind; 61] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -390,6 +393,7 @@ impl ScenarioKind {
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
+        ScenarioKind::PostObjectPolicyLifetime,
         ScenarioKind::LockCongestion,
         ScenarioKind::FormatBootstrap,
         ScenarioKind::ConditionalEtag,
@@ -456,6 +460,7 @@ impl ScenarioKind {
             Self::Ec0FailClosed => "ec0-fail-closed",
             Self::SuspendedVersioning => "suspended-versioning",
             Self::PostObjectSts => "post-object-sts",
+            Self::PostObjectPolicyLifetime => "post-object-policy-lifetime",
             Self::LockCongestion => "lock-congestion",
             Self::FormatBootstrap => "format-bootstrap",
             Self::ConditionalEtag => "conditional-etag",
@@ -614,6 +619,9 @@ impl ScenarioKind {
             }
             Self::PostObjectSts => {
                 "[G02] PostObject accepts x-amz-security-token from the form field and rejects a bad token (intent: rustfs#9730, #1073)"
+            }
+            Self::PostObjectPolicyLifetime => {
+                "[G02b] PostObject bounds form age by policy expiration rather than 15m past clock skew while keeping future skew (intent: rustfs#10856)"
             }
             Self::LockCongestion => {
                 "[G08] Quorum lock budget does not 503 on one straggler; Head 200 implies GET is not SlowDown (intent: rustfs#9329, #8822, #9586, #9518, #9028)"
@@ -1170,6 +1178,15 @@ async fn run_scenario_async(
             ops =
                 run_post_object_sts_scenario(seed, cluster.probes.clone(), &mut oracle, &mut trace)
                     .await;
+        }
+        ScenarioKind::PostObjectPolicyLifetime => {
+            ops = run_post_object_policy_lifetime_scenario(
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
         }
         ScenarioKind::LockCongestion => {
             ops = run_lock_congestion_scenario(

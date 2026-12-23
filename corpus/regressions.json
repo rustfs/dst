@@ -226,6 +226,15 @@
       "seed": 3476,
       "description": "Active rebalance admits legacy beta.11 bucket lacking incarnation sidecar without prior config mutation on 3x2",
       "required": true
+    },
+    {
+      "id": "reg-post-object-policy-lifetime-10856-4x4",
+      "backlog_issue": "rustfs/rustfs#10856",
+      "scenario": "post-object-policy-lifetime",
+      "topology": "4x4",
+      "seed": 10856,
+      "description": "SigV4 PostObject forms older than 15m remain admissible until policy/STS expiration while future skew stays refused",
+      "required": true
     }
   ]
 }

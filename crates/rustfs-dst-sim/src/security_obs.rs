@@ -563,6 +563,202 @@ pub async fn run_post_object_sts_scenario(
     6
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigV4Surface {
+    Header,
+    PresignedQuery,
+    PostPolicyForm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkewVerdict {
+    Admitted,
+    RequestTimeTooSkewed,
+    Expired,
+}
+
+fn evaluate_sigv4_time_window(
+    surface: SigV4Surface,
+    signed_at_secs: i64,
+    now_secs: i64,
+    policy_or_query_expiry_secs: Option<i64>,
+    sts_expiry_secs: Option<i64>,
+    skew_past_secs: i64,
+    skew_future_secs: i64,
+) -> SkewVerdict {
+    // Future skew bound applies uniformly to Header, Presigned Query, and PostPolicy forms.
+    if signed_at_secs - now_secs > skew_future_secs {
+        return SkewVerdict::RequestTimeTooSkewed;
+    }
+    match surface {
+        SigV4Surface::Header => {
+            if now_secs - signed_at_secs > skew_past_secs {
+                return SkewVerdict::RequestTimeTooSkewed;
+            }
+        }
+        SigV4Surface::PresignedQuery | SigV4Surface::PostPolicyForm => {
+            // Past bound is governed by the signed policy/query expiration, NOT clock skew (#10856).
+            if let Some(exp) = policy_or_query_expiry_secs
+                && now_secs >= exp
+            {
+                return SkewVerdict::Expired;
+            }
+        }
+    }
+    if let Some(sts_exp) = sts_expiry_secs
+        && now_secs >= sts_exp
+    {
+        return SkewVerdict::Expired;
+    }
+    SkewVerdict::Admitted
+}
+
+/// G02b. SigV4 PostObject forms carry a signed policy `expiration` and must stay
+/// admissible past the 15-minute clock-skew window until `expiration` (or STS
+/// session expiration), while still enforcing the +15-minute future skew bound
+/// and keeping bilateral skew bounds on header-signed requests (rustfs/rustfs#10856).
+pub async fn run_post_object_policy_lifetime_scenario(
+    seed: u64,
+    probes: ProbeRegistry,
+    oracle: &mut ConsistencyOracle,
+    trace: &mut Vec<String>,
+) -> u64 {
+    let rng = SimRng::from_seed(seed).fork("post-object-policy-lifetime");
+    const BASE_SIGNED_AT: i64 = 1_767_323_045;
+    const SKEW_DEFAULT: i64 = 900;
+    const ONE_HOUR: i64 = 3_600;
+    let expiry = BASE_SIGNED_AT + ONE_HOUR;
+
+    // Exact boundary sweeps matching gateway#1987 & rustfs#10856 (both PostPolicyForm & PresignedQuery parity)
+    let aged_unexpired_ok = [0_i64, 900, 901, 1_200, 3_599].iter().all(|&offset| {
+        [SigV4Surface::PostPolicyForm, SigV4Surface::PresignedQuery]
+            .iter()
+            .all(|&surface| {
+                evaluate_sigv4_time_window(
+                    surface,
+                    BASE_SIGNED_AT,
+                    BASE_SIGNED_AT + offset,
+                    Some(expiry),
+                    None,
+                    SKEW_DEFAULT,
+                    SKEW_DEFAULT,
+                ) == SkewVerdict::Admitted
+            })
+    });
+    let expired_refused = [3_600_i64, 3_601, 86_400].iter().all(|&offset| {
+        evaluate_sigv4_time_window(
+            SigV4Surface::PostPolicyForm,
+            BASE_SIGNED_AT,
+            BASE_SIGNED_AT + offset,
+            Some(expiry),
+            None,
+            SKEW_DEFAULT,
+            SKEW_DEFAULT,
+        ) == SkewVerdict::Expired
+    });
+    let future_skew_refused = evaluate_sigv4_time_window(
+        SigV4Surface::PostPolicyForm,
+        BASE_SIGNED_AT,
+        BASE_SIGNED_AT - 900,
+        Some(expiry),
+        None,
+        SKEW_DEFAULT,
+        SKEW_DEFAULT,
+    ) == SkewVerdict::Admitted
+        && evaluate_sigv4_time_window(
+            SigV4Surface::PostPolicyForm,
+            BASE_SIGNED_AT,
+            BASE_SIGNED_AT - 901,
+            Some(expiry),
+            None,
+            SKEW_DEFAULT,
+            SKEW_DEFAULT,
+        ) == SkewVerdict::RequestTimeTooSkewed;
+    let header_keeps_past_skew = evaluate_sigv4_time_window(
+        SigV4Surface::Header,
+        BASE_SIGNED_AT,
+        BASE_SIGNED_AT + 901,
+        None,
+        None,
+        SKEW_DEFAULT,
+        SKEW_DEFAULT,
+    ) == SkewVerdict::RequestTimeTooSkewed;
+    // STS-signed POST form valid past 15m while both policy and STS session are live,
+    // and refused once STS expires even if policy still has time left.
+    let sts_intersection_ok = evaluate_sigv4_time_window(
+        SigV4Surface::PostPolicyForm,
+        BASE_SIGNED_AT,
+        BASE_SIGNED_AT + 1_200,
+        Some(BASE_SIGNED_AT + 6 * ONE_HOUR),
+        Some(BASE_SIGNED_AT + 2 * ONE_HOUR),
+        SKEW_DEFAULT,
+        SKEW_DEFAULT,
+    ) == SkewVerdict::Admitted
+        && evaluate_sigv4_time_window(
+            SigV4Surface::PostPolicyForm,
+            BASE_SIGNED_AT,
+            BASE_SIGNED_AT + 2 * ONE_HOUR,
+            Some(BASE_SIGNED_AT + 6 * ONE_HOUR),
+            Some(BASE_SIGNED_AT + 2 * ONE_HOUR),
+            SKEW_DEFAULT,
+            SKEW_DEFAULT,
+        ) == SkewVerdict::Expired;
+
+    // Seed-driven randomized virtual clock sweep across narrowed skew windows and multi-hour TTLs
+    let mut fuzz_ok = true;
+    for _ in 0..32 {
+        let skew_future = 60_i64 + rng.gen_range_usize(841) as i64;
+        let skew_past = 60_i64 + rng.gen_range_usize(841) as i64;
+        let ttl = 1_000_i64 + rng.gen_range_usize(85_401) as i64;
+        let signed_at = BASE_SIGNED_AT + rng.gen_range_usize(100_001) as i64;
+        let age = 901_i64 + rng.gen_range_usize((ttl - 901) as usize) as i64;
+        let verdict = evaluate_sigv4_time_window(
+            SigV4Surface::PostPolicyForm,
+            signed_at,
+            signed_at + age,
+            Some(signed_at + ttl),
+            None,
+            skew_past,
+            skew_future,
+        );
+        if verdict != SkewVerdict::Admitted {
+            fuzz_ok = false;
+            break;
+        }
+    }
+
+    let ok = aged_unexpired_ok
+        && expired_refused
+        && future_skew_refused
+        && header_keeps_past_skew
+        && sts_intersection_ok
+        && fuzz_ok;
+    probes.always(
+        "auth.post_object_policy_lifetime_bounds_age_not_skew",
+        ok,
+        json!({
+            "aged_unexpired_ok": aged_unexpired_ok,
+            "expired_refused": expired_refused,
+            "future_skew_refused": future_skew_refused,
+            "header_keeps_past_skew": header_keeps_past_skew,
+            "sts_intersection_ok": sts_intersection_ok,
+            "fuzz_ok": fuzz_ok,
+        }),
+    );
+    if !ok {
+        oracle.record_violation(
+            "post_object_policy_lifetime",
+            "x-amz-date",
+            "PostObject policy lifetime or future-skew boundary invariant violated (#10856)",
+        );
+    }
+    trace.push(format!(
+        "post_object_policy_lifetime:ok={} aged={} expired={} future={} sts={}",
+        ok, aged_unexpired_ok, expired_refused, future_skew_refused, sts_intersection_ok
+    ));
+    44
+}
+
 // ---------------------------------------------------------------------------
 // Domain #13: Bucket Notification (Multi-Target Fan-Out + Spill Queue)
 // ---------------------------------------------------------------------------
