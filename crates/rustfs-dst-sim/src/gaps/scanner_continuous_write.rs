@@ -61,6 +61,9 @@ enum ExecutionMode {
     MutantWipeDormantSourceTreesOnMutation,
     MutantPruneUnseenDebtOnMutatedSweep,
     MutantExcuseTurn2FailureWithStaleSameCycleObs,
+    MutantLoseCrossQuantumTaintOnCleanTail,
+    MutantIgnoreMutationOriginGuard,
+    MutantIgnoreResourceDeferredExcuse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -89,10 +92,10 @@ struct SimScanProgress {
 }
 
 impl SimScanProgress {
-    fn downgrade_after_mutation(mut self, origin: Option<PlanDigest>) -> Self {
-        if origin.is_some_and(|plan| plan.unverified_after_mutation() == self.started_plan)
-            || self.requested_plan.unverified_after_mutation() == self.started_plan
-        {
+    fn downgrade_after_mutation(mut self, origin: Option<PlanDigest>, mode: ExecutionMode) -> Self {
+        let origin_matched = mode != ExecutionMode::MutantIgnoreMutationOriginGuard
+            && origin.is_some_and(|plan| plan.unverified_after_mutation() == self.started_plan);
+        if origin_matched || self.requested_plan.unverified_after_mutation() == self.started_plan {
             return self;
         }
         self.started_plan = self.started_plan.unverified_after_mutation();
@@ -178,13 +181,17 @@ impl SimDirectoryCheckpoint {
                 )
     }
 
-    fn downgrade_after_mutation(mut self, old: &SetBucketCache) -> Option<Self> {
+    fn downgrade_after_mutation(
+        mut self,
+        old: &SetBucketCache,
+        mode: ExecutionMode,
+    ) -> Option<Self> {
         if !self.is_bound_to(old) {
             return None;
         }
         let downgraded = old
             .scan_progress?
-            .downgrade_after_mutation(old.scan_mutation_origin);
+            .downgrade_after_mutation(old.scan_mutation_origin, mode);
         self.started_plan = downgraded.started_plan;
         self.digest = Self::compute_digest(
             &self.parent,
@@ -220,12 +227,17 @@ impl SimSourceTree {
         self.frontier.as_deref()
     }
 
-    fn downgrade_after_mutation(mut self, old: &SetBucketCache) -> Option<Self> {
+    fn downgrade_after_mutation(
+        mut self,
+        old: &SetBucketCache,
+        mode: ExecutionMode,
+    ) -> Option<Self> {
         let old_progress = old.scan_progress?;
         if self.root_compacted || !self.matches(&old.bucket, old.set_idx, old_progress.started_plan)
         {
             return None;
         }
+        let downgraded = old_progress.downgrade_after_mutation(old.scan_mutation_origin, mode);
         if let Some(through) = &self.frontier {
             let expected = compute_coverage_receipt_digest(
                 &self.bucket,
@@ -237,7 +249,6 @@ impl SimSourceTree {
             if self.receipt_digest != Some(expected) {
                 return None;
             }
-            let downgraded = old_progress.downgrade_after_mutation(old.scan_mutation_origin);
             self.started_plan = downgraded.started_plan;
             self.receipt_digest = Some(compute_coverage_receipt_digest(
                 &self.bucket,
@@ -250,7 +261,6 @@ impl SimSourceTree {
             if self.receipt_digest.is_some() {
                 return None;
             }
-            let downgraded = old_progress.downgrade_after_mutation(old.scan_mutation_origin);
             self.started_plan = downgraded.started_plan;
         }
         Some(self)
@@ -639,8 +649,9 @@ struct PersistedUsageState {
     certified: BTreeMap<String, CertifiedBucketUsage>,
     set_caches: BTreeMap<String, BTreeMap<usize, SetBucketCache>>,
     scan_bucket_observations: BTreeMap<String, BTreeMap<usize, DataUsageBucketObservationSource>>,
-    bucket_failure_debt: BTreeMap<String, u64>,
-    service_quanta: BTreeMap<String, u64>,
+    /// Per-erasure-set failure debt ledger mirroring `ScannerBucketServiceRound` (`set_idx -> bucket -> debt`).
+    bucket_failure_debt: BTreeMap<usize, BTreeMap<String, u64>>,
+    service_quanta: BTreeMap<usize, BTreeMap<String, u64>>,
 }
 
 impl PersistedUsageState {
@@ -752,6 +763,7 @@ struct QuantumPlan<'a> {
     mid_walk_mutation_after_prefix: Option<&'a str>,
     force_mid_listing_dir_changed_in: Option<&'a str>,
     resource_deferred_stop: bool,
+    defer_immediately_without_progress: bool,
 }
 
 impl<'a> Default for QuantumPlan<'a> {
@@ -763,6 +775,7 @@ impl<'a> Default for QuantumPlan<'a> {
             mid_walk_mutation_after_prefix: None,
             force_mid_listing_dir_changed_in: None,
             resource_deferred_stop: false,
+            defer_immediately_without_progress: false,
         }
     }
 }
@@ -824,6 +837,23 @@ impl MultiSetCluster {
 
     fn live_sources() -> BTreeSet<String> {
         BTreeSet::from(["replica-a".to_string(), "replica-b".to_string()])
+    }
+
+    fn set_failure_debt(&self, set_idx: usize, bucket: &str) -> u64 {
+        self.usage_state
+            .bucket_failure_debt
+            .get(&set_idx)
+            .and_then(|per_set| per_set.get(bucket))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bucket_total_failure_debt(&self, bucket: &str) -> u64 {
+        self.usage_state
+            .bucket_failure_debt
+            .values()
+            .filter_map(|per_set| per_set.get(bucket).copied())
+            .sum()
     }
 
     fn bump_dir_stamp(&mut self, set_idx: usize, bucket: &str, dir_path: &str) {
@@ -1058,6 +1088,44 @@ impl MultiSetCluster {
         let resume_frontier = old_cache.validated_scan_frontier().map(str::to_owned);
         let mut new_cache = old_cache.clone();
         new_cache.scan_observation_recorded_this_turn = false;
+        new_cache.scan_resource_deferred = false;
+
+        if qplan.defer_immediately_without_progress {
+            new_cache.scan_resource_deferred = true;
+            let advanced = new_cache
+                .durable_scan_progress()
+                .advanced_from(&before_progress);
+            let deferred_flag = new_cache.scan_resource_deferred;
+            let (objs, bytes) = new_cache.total_usage();
+            self.settle_set_turn(
+                mode,
+                bucket,
+                set_idx,
+                epoch,
+                cycle,
+                advanced,
+                new_cache.completed_observation.as_ref(),
+                &new_cache,
+            );
+            self.usage_state
+                .set_caches
+                .entry(bucket.to_string())
+                .or_default()
+                .insert(set_idx, new_cache);
+            self.usage_state.save(&self.scanner_disk).await;
+            return QuantumOutcome {
+                set_idx,
+                finished_eof: false,
+                snapshot_complete: false,
+                scan_failed: false,
+                resource_deferred: deferred_flag,
+                durable_progress_advanced: advanced,
+                abandoned_heal_executed: false,
+                abandoned_heal_skipped_on_mutation: false,
+                observed_objects: objs,
+                observed_bytes: bytes,
+            };
+        }
 
         let initial_root_stamp = self.get_dir_stamp(set_idx, bucket, "");
         let mut prefixes_walked_this_quantum = 0usize;
@@ -1089,6 +1157,8 @@ impl MultiSetCluster {
                     *self
                         .usage_state
                         .bucket_failure_debt
+                        .entry(set_idx)
+                        .or_default()
                         .entry(bucket.to_string())
                         .or_insert(0) += 1;
                     self.usage_state.save(&self.scanner_disk).await;
@@ -1114,6 +1184,8 @@ impl MultiSetCluster {
                 partial_cache.scan_plan_digest = None;
                 partial_cache.clear_sweep_position();
                 partial_cache.scan_observation_recorded_this_turn = false;
+                partial_cache.scan_resource_deferred = false;
+                let deferred_flag = partial_cache.scan_resource_deferred;
                 self.settle_set_turn(
                     mode,
                     bucket,
@@ -1135,7 +1207,7 @@ impl MultiSetCluster {
                     finished_eof: false,
                     snapshot_complete: false,
                     scan_failed: false,
-                    resource_deferred: false,
+                    resource_deferred: deferred_flag,
                     durable_progress_advanced: false,
                     abandoned_heal_executed: false,
                     abandoned_heal_skipped_on_mutation: false,
@@ -1148,13 +1220,17 @@ impl MultiSetCluster {
                 && stop_prefix == prefix
             {
                 let progress = new_cache.scan_progress.expect("active progress");
-                new_cache.directory_work = vec![SimDirectoryCheckpoint::new(
+                new_cache
+                    .directory_work
+                    .retain(|d| !(d.parent == prefix && d.endpoint == qplan.source));
+                new_cache.directory_work.push(SimDirectoryCheckpoint::new(
                     prefix,
                     qplan.source,
                     progress.started_plan,
                     entries_read,
-                )];
+                ));
                 new_cache.scan_resource_deferred = qplan.resource_deferred_stop;
+                let deferred_flag = new_cache.scan_resource_deferred;
                 let advanced = new_cache
                     .durable_scan_progress()
                     .advanced_from(&before_progress);
@@ -1172,7 +1248,14 @@ impl MultiSetCluster {
                 };
                 self.write_progress_checkpoint(&cp).await;
                 self.settle_set_turn(
-                    mode, bucket, set_idx, epoch, cycle, advanced, None, &new_cache,
+                    mode,
+                    bucket,
+                    set_idx,
+                    epoch,
+                    cycle,
+                    advanced,
+                    new_cache.completed_observation.as_ref(),
+                    &new_cache,
                 );
                 self.usage_state
                     .set_caches
@@ -1185,7 +1268,7 @@ impl MultiSetCluster {
                     finished_eof: false,
                     snapshot_complete: false,
                     scan_failed: false,
-                    resource_deferred: qplan.resource_deferred_stop,
+                    resource_deferred: deferred_flag,
                     durable_progress_advanced: advanced,
                     abandoned_heal_executed,
                     abandoned_heal_skipped_on_mutation,
@@ -1247,6 +1330,8 @@ impl MultiSetCluster {
                     *self
                         .usage_state
                         .bucket_failure_debt
+                        .entry(set_idx)
+                        .or_default()
                         .entry(bucket.to_string())
                         .or_insert(0) += 1;
                     self.usage_state.save(&self.scanner_disk).await;
@@ -1265,14 +1350,15 @@ impl MultiSetCluster {
                 }
 
                 // `prepare_abandoned_children` skips `AbandonedFolders` heal on mutated dir
-                // (`listing.abandoned_children.clear()`) and downgrades `scan_progress` + `scan_source_trees`.
+                // (`listing.abandoned_children.clear()`) and downgrades `scan_progress`,
+                // `scan_source_trees`, and parked `directory_work`.
                 if !stale_children_for_prefix.is_empty() {
                     abandoned_heal_skipped_on_mutation = true;
                 }
                 if mode != ExecutionMode::MutantCertifyMutatedSweep {
                     let old_progress = old_cache.scan_progress.expect("old scan_progress");
                     let downgraded =
-                        old_progress.downgrade_after_mutation(old_cache.scan_mutation_origin);
+                        old_progress.downgrade_after_mutation(old_cache.scan_mutation_origin, mode);
                     if new_cache.scan_progress != Some(downgraded) {
                         new_cache.scan_progress = Some(downgraded);
                         new_cache.scan_mutation_origin = Some(old_progress.started_plan);
@@ -1283,10 +1369,15 @@ impl MultiSetCluster {
                                 std::mem::take(&mut new_cache.scan_source_trees)
                                     .into_iter()
                                     .filter_map(|(src, tree)| {
-                                        tree.downgrade_after_mutation(&old_cache).map(|t| (src, t))
+                                        tree.downgrade_after_mutation(&old_cache, mode)
+                                            .map(|t| (src, t))
                                     })
                                     .collect();
                         }
+                        new_cache.directory_work = std::mem::take(&mut new_cache.directory_work)
+                            .into_iter()
+                            .filter_map(|d| d.downgrade_after_mutation(&old_cache, mode))
+                            .collect();
                     }
                 }
             } else if !stale_children_for_prefix.is_empty() {
@@ -1309,18 +1400,8 @@ impl MultiSetCluster {
                 .max_prefixes
                 .is_some_and(|limit| prefixes_walked_this_quantum >= limit && !prefix.is_empty())
             {
-                new_cache.directory_work = new_cache
-                    .directory_work
-                    .into_iter()
-                    .filter_map(|d| {
-                        if new_cache.scan_progress != old_cache.scan_progress {
-                            d.downgrade_after_mutation(&old_cache)
-                        } else {
-                            Some(d)
-                        }
-                    })
-                    .collect();
                 new_cache.scan_resource_deferred = qplan.resource_deferred_stop;
+                let deferred_flag = new_cache.scan_resource_deferred;
                 let advanced = new_cache
                     .durable_scan_progress()
                     .advanced_from(&before_progress);
@@ -1338,7 +1419,14 @@ impl MultiSetCluster {
                 };
                 self.write_progress_checkpoint(&cp).await;
                 self.settle_set_turn(
-                    mode, bucket, set_idx, epoch, cycle, advanced, None, &new_cache,
+                    mode,
+                    bucket,
+                    set_idx,
+                    epoch,
+                    cycle,
+                    advanced,
+                    new_cache.completed_observation.as_ref(),
+                    &new_cache,
                 );
                 self.usage_state
                     .set_caches
@@ -1351,7 +1439,7 @@ impl MultiSetCluster {
                     finished_eof: false,
                     snapshot_complete: false,
                     scan_failed: false,
-                    resource_deferred: qplan.resource_deferred_stop,
+                    resource_deferred: deferred_flag,
                     durable_progress_advanced: advanced,
                     abandoned_heal_executed,
                     abandoned_heal_skipped_on_mutation,
@@ -1359,6 +1447,15 @@ impl MultiSetCluster {
                     observed_bytes: bytes,
                 };
             }
+        }
+
+        // Negative mutant: drops durable cross-quantum taint whenever the resumed tail is clean.
+        if mode == ExecutionMode::MutantLoseCrossQuantumTaintOnCleanTail
+            && old_had_scan_position
+            && !directory_mutated_in_quantum
+            && let Some(progress) = &mut new_cache.scan_progress
+        {
+            progress.started_plan = progress.requested_plan;
         }
 
         // Reached EOF across the entire set namespace: run debt reconciliation + observation/certify!
@@ -1456,6 +1553,7 @@ impl MultiSetCluster {
         }
         new_cache.clear_sweep_position();
 
+        let deferred_flag = new_cache.scan_resource_deferred;
         self.settle_set_turn(
             mode,
             bucket,
@@ -1477,13 +1575,12 @@ impl MultiSetCluster {
             .await;
         self.usage_state.save(&self.scanner_disk).await;
 
-        let _ = directory_mutated_in_quantum;
         QuantumOutcome {
             set_idx,
             finished_eof: true,
             snapshot_complete: new_cache.snapshot_complete,
             scan_failed: false,
-            resource_deferred: false,
+            resource_deferred: deferred_flag,
             durable_progress_advanced: true,
             abandoned_heal_executed,
             abandoned_heal_skipped_on_mutation,
@@ -1497,7 +1594,7 @@ impl MultiSetCluster {
         &mut self,
         mode: ExecutionMode,
         bucket: &str,
-        _set_idx: usize,
+        set_idx: usize,
         epoch: u64,
         cycle: u64,
         checkpoint_advanced: bool,
@@ -1507,12 +1604,20 @@ impl MultiSetCluster {
         *self
             .usage_state
             .service_quanta
+            .entry(set_idx)
+            .or_default()
             .entry(bucket.to_string())
             .or_insert(0) += 1;
         if cache.snapshot_complete {
+            if let Some(per_set) = self.usage_state.bucket_failure_debt.get_mut(&set_idx) {
+                per_set.remove(bucket);
+            }
             return;
         }
+        let resource_deferred_excused = mode != ExecutionMode::MutantIgnoreResourceDeferredExcuse
+            && cache.scan_resource_deferred;
         let excused = checkpoint_advanced
+            || resource_deferred_excused
             || current_cycle_observation_excuses_failure_debt(
                 obs,
                 cache.scan_observation_recorded_this_turn,
@@ -1524,13 +1629,10 @@ impl MultiSetCluster {
             *self
                 .usage_state
                 .bucket_failure_debt
+                .entry(set_idx)
+                .or_default()
                 .entry(bucket.to_string())
                 .or_insert(0) += 1;
-        } else {
-            self.usage_state
-                .bucket_failure_debt
-                .entry(bucket.to_string())
-                .or_insert(0);
         }
     }
 
@@ -1563,9 +1665,6 @@ impl MultiSetCluster {
             },
         );
         self.usage_state.scan_bucket_observations.remove(bucket);
-        self.usage_state
-            .bucket_failure_debt
-            .insert(bucket.to_string(), 0);
         let _ = self.scanner_disk.remove_file(USAGE_PROGRESS_PATH).await;
         let _ = crate::ecstore::fsync_dir_chain(&self.scanner_disk, SCANNER_META_DIR).await;
     }
@@ -1876,19 +1975,17 @@ async fn execute_issue_10641_run(
     }
     let baseline_updated_at_ms = p1_account.usage_updated_at_ms;
 
-    // Seed stale `cached_dirs` entries on set 0 (`bbb/stale-abandoned/` under `bbb/` and
-    // `stale-abandoned/` under bucket root `""`) so Phase 2 dynamically verifies
-    // `AbandonedFolders` heal is skipped on mutated directories and executed when clean!
-    {
-        let set0 = cluster
-            .usage_state
-            .set_caches
-            .get_mut(bucket)
-            .and_then(|m| m.get_mut(&0))
-            .expect("set 0 cache");
-        set0.cached_dirs.insert("bbb/stale-abandoned/".to_string());
-        set0.cached_dirs.insert("stale-abandoned/".to_string());
-    }
+    // Seed a stale `cached_dirs` entry under `bbb/` on set 0 so Cycle 2 Q2 verifies
+    // `AbandonedFolders` heal is skipped on a mutated child directory while Cycle 2 Q3
+    // completes a CLEAN resumed tail!
+    cluster
+        .usage_state
+        .set_caches
+        .get_mut(bucket)
+        .and_then(|m| m.get_mut(&0))
+        .expect("set 0 cache")
+        .cached_dirs
+        .insert("bbb/stale-abandoned/".to_string());
 
     let mut phase2_post_eof_downgrade_ok = true;
     let mut phase2_multi_quantum_handoff_and_debt_ok = true;
@@ -1899,7 +1996,7 @@ async fn execute_issue_10641_run(
 
     // -------------------------------------------------------------------------
     // Phase 2 Cycle 2: Same-replica multi-quantum split + `ResourceDeferred` +
-    // lagging mid-walk mutation on set 0; clean full sweeps on sets 1..num_sets.
+    // lagging mid-walk mutation in Q2 (`bbb/`), followed by a CLEAN resumed tail in Q3!
     // -------------------------------------------------------------------------
     cluster.clock.advance(Duration::from_secs(7 * 3600));
     let c2_plan = PlanDigest::for_cycle(2);
@@ -1927,7 +2024,7 @@ async fn execute_issue_10641_run(
             2,
             QuantumPlan {
                 max_prefixes: Some(2),
-                mid_walk_mutation_after_prefix: Some("bbb/"), // writes `aaa/late-...` (lagging!) + `logs/` + `mpu/` + staged MPU
+                mid_walk_mutation_after_prefix: Some("bbb/"), // writes `bbb/late-...` (lagging!) + `logs/` + `mpu/` + staged MPU
                 resource_deferred_stop: true, // stops on ResourceDeferred after `compacted/`
                 ..Default::default()
             },
@@ -1935,36 +2032,36 @@ async fn execute_issue_10641_run(
             &rng,
         )
         .await;
-    // Verify mid-sweep partial checkpoint holds downgraded `started_plan != requested_plan`!
-    let c2_mid_cache_ok = cluster
-        .usage_state
+    // Verify mid-sweep partial checkpoint holds downgraded `started_plan != requested_plan`,
+    // `scan_mutation_origin == Some(c2_plan)`, and in-memory `scan_resource_deferred == true`
+    // while persisted state on disk clears `#[serde(skip)] scan_resource_deferred`!
+    let c2_disk_deferred_cleared = !PersistedUsageState::load(&cluster.scanner_disk)
+        .await
         .set_caches
         .get(bucket)
         .and_then(|m| m.get(&0))
-        .is_some_and(|c| {
-            c.has_scan_position()
-                && !c.snapshot_complete
-                && c.scan_progress
-                    == Some(SimScanProgress {
-                        started_plan: c2_plan.unverified_after_mutation(),
-                        requested_plan: c2_plan,
-                    })
-                && c.scan_mutation_origin == Some(c2_plan)
-        });
+        .is_some_and(|c| c.scan_resource_deferred);
+    let c2_mid_cache_ok = c2_disk_deferred_cleared
+        && cluster
+            .usage_state
+            .set_caches
+            .get(bucket)
+            .and_then(|m| m.get(&0))
+            .is_some_and(|c| {
+                c.has_scan_position()
+                    && !c.snapshot_complete
+                    && c.scan_resource_deferred
+                    && c.scan_progress
+                        == Some(SimScanProgress {
+                            started_plan: c2_plan.unverified_after_mutation(),
+                            requested_plan: c2_plan,
+                        })
+                    && c.scan_mutation_origin == Some(c2_plan)
+            });
+    // C2 Q3: CLEAN resumed tail (`mid_walk_mutation_after_prefix: None`) — ONLY the durable
+    // cross-quantum taint from Q2 prevents false `snapshot_complete` certification!
     let c2_q3 = cluster
-        .execute_set_quantum(
-            mode,
-            bucket,
-            0,
-            epoch,
-            2,
-            QuantumPlan {
-                mid_walk_mutation_after_prefix: Some(""),
-                ..Default::default()
-            },
-            22,
-            &rng,
-        )
+        .execute_set_quantum(mode, bucket, 0, epoch, 2, QuantumPlan::default(), 22, &rng)
         .await;
     for set_idx in 1..num_sets {
         cluster
@@ -1983,10 +2080,11 @@ async fn execute_issue_10641_run(
     ops += 6 + num_sets as u64;
 
     // Verify protocol alignment on EOF completed-observation PartialCache (`scanner_folder.rs:3587-3604`):
-    // - `completed_observation` carries `started_plan != requested_plan`
+    // - `completed_observation` carries exact `started_plan == unverified(c2_plan)` & `requested_plan == c2_plan`
     // - returned `SetBucketCache` resets `started_plan == requested_plan` and `!has_scan_position()`
+    // - `bbb/stale-abandoned/` stayed unhealed after Q2's mutation on `bbb/`
     // - deserialized `.usage-progress.json` matches set 0's observation
-    // - `obs.objects < live_objects` (lagging mid-walk observation because `aaa/late-...` was written after `aaa/`!)
+    // - `obs.objects < live_objects` (lagging mid-walk observation because `bbb/late-...` was written after `bbb/`!)
     let (c2_live_objs, c2_live_bytes) = cluster.measure_cluster_ground_truth(bucket).await;
     let c2_eof_cache_ok = cluster
         .usage_state
@@ -1996,16 +2094,19 @@ async fn execute_issue_10641_run(
         .is_some_and(|c| {
             !c.snapshot_complete
                 && !c.has_scan_position()
+                && !c.scan_resource_deferred
                 && c.scan_mutation_origin.is_none()
-                && c.cached_dirs.contains("stale-abandoned/")
+                && c.cached_dirs.contains("bbb/stale-abandoned/")
                 && c.scan_progress
                     == Some(SimScanProgress {
                         started_plan: c2_plan,
                         requested_plan: c2_plan,
                     })
-                && c.completed_observation
-                    .as_ref()
-                    .is_some_and(|o| o.started_plan != o.requested_plan && o.cycle == 2)
+                && c.completed_observation.as_ref().is_some_and(|o| {
+                    o.started_plan == c2_plan.unverified_after_mutation()
+                        && o.requested_plan == c2_plan
+                        && o.cycle == 2
+                })
         });
     let c2_prog_cp = cluster.read_progress_checkpoint().await;
     let c2_prog_file_ok = c2_prog_cp.is_some_and(|cp| {
@@ -2027,13 +2128,7 @@ async fn execute_issue_10641_run(
         || c2_q3.scan_failed
         || !c2_eof_cache_ok
         || !c2_prog_file_ok
-        || cluster
-            .usage_state
-            .bucket_failure_debt
-            .get(bucket)
-            .copied()
-            .unwrap_or(0)
-            != 0
+        || cluster.bucket_total_failure_debt(bucket) != 0
     {
         phase2_post_eof_downgrade_ok = false;
     }
@@ -2072,9 +2167,12 @@ async fn execute_issue_10641_run(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2 Cycle 3 -> Cycle 4: Clean Replica A -> Replica B `SourceTree` handoff,
-    // cross-cycle plan change (`P3 -> P4`), FIRST post-EOF live mutation on Replica B,
-    // MID-PHASE-2 `restart_nodes()` crash recovery, and handback to Replica A!
+    // Phase 2 Cycle 3 -> Cycle 4: Clean Replica A -> Replica B `SourceTree` + parked
+    // `directory_work` handoff, cross-cycle plan change (`P3 -> P4`), FIRST live mutation
+    // (`SimDirectoryCheckpoint::downgrade_after_mutation` + `SimSourceTree::downgrade_after_mutation`),
+    // SECOND / REPEATED live mutation (`scan_mutation_origin` idempotency guard!),
+    // MID-PHASE-2 `restart_nodes()` crash recovery (`#[serde(skip)] scan_resource_deferred` cleared),
+    // zero-progress `ResourceDeferred` handback (`debt == 0`), and CLEAN resumed tail on Replica A!
     // -------------------------------------------------------------------------
     cluster.clock.advance(Duration::from_secs(7 * 3600));
     let p3_plan = PlanDigest::for_cycle(3);
@@ -2096,8 +2194,27 @@ async fn execute_issue_10641_run(
             &rng,
         )
         .await;
+    // C3 Q1b (Replica A): pause mid-listing inside `bbb/` so `directory_work` holds a live
+    // `("bbb/", "replica-a", P3)` checkpoint that must be downgraded when Replica B mutates!
+    let c3_q1b_a = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            3,
+            QuantumPlan {
+                source: "replica-a",
+                stop_mid_listing_in: Some(("bbb/", 1)),
+                ..Default::default()
+            },
+            30,
+            &rng,
+        )
+        .await;
     // C3 Q2 (Replica B): switch to `replica-b` (parking Replica A's clean `SimSourceTree`
-    // in `scan_source_trees["replica-a"]`) and pause mid-listing inside `aaa/`.
+    // in `scan_source_trees["replica-a"]` while keeping Replica A's `("bbb/", "replica-a")`
+    // `directory_work`), and pause mid-listing inside `aaa/`.
     let c3_q2_b = cluster
         .execute_set_quantum(
             mode,
@@ -2115,8 +2232,8 @@ async fn execute_issue_10641_run(
         )
         .await;
 
-    // Cross into Cycle 4 (`P4 != P3`) on Replica B, trigger FIRST live mutation in `aaa/`,
-    // advance through `bbb/`, and stop on budget!
+    // C4 Q3 (Replica B, cross-cycle `P3 -> P4`): trigger FIRST live mutation in `aaa/`,
+    // downgrading BOTH `scan_source_trees["replica-a"]` AND parked `directory_work[("bbb/", "replica-a")]`!
     cluster.clock.advance(Duration::from_secs(7 * 3600));
     let c4_q3_b = cluster
         .execute_set_quantum(
@@ -2127,7 +2244,7 @@ async fn execute_issue_10641_run(
             4,
             QuantumPlan {
                 source: "replica-b",
-                max_prefixes: Some(2),
+                max_prefixes: Some(1),
                 mid_walk_mutation_after_prefix: Some("aaa/"),
                 ..Default::default()
             },
@@ -2136,8 +2253,37 @@ async fn execute_issue_10641_run(
         )
         .await;
 
-    // Verify mid-Phase-2 `ScanProgressStage::InProgress`, dormant `replica-a` tree retained &
-    // downgraded under `unverified(P3)` with `requested_plan == P4`, and `advanced_from == true`!
+    // C4 Q3b (Replica B, cross-cycle `P3 -> P4`): trigger SECOND / REPEATED live mutation in
+    // `bbb/` on the ALREADY-downgraded cross-cycle sweep (`started_plan == unverified(P3) != unverified(P4)`),
+    // exercising the `origin.is_some_and(...)` guard so `started_plan` is NOT double-hashed,
+    // and stopping on `ResourceDeferred`!
+    let c4_q3b_b = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            4,
+            QuantumPlan {
+                source: "replica-b",
+                max_prefixes: Some(1),
+                mid_walk_mutation_after_prefix: Some("bbb/"),
+                resource_deferred_stop: true,
+                ..Default::default()
+            },
+            41,
+            &rng,
+        )
+        .await;
+    let c4_pre_crash_deferred_ok = c4_q3b_b.resource_deferred
+        && cluster
+            .usage_state
+            .set_caches
+            .get(bucket)
+            .and_then(|m| m.get(&0))
+            .is_some_and(|c| c.scan_resource_deferred);
+
+    // Verify mid-Phase-2 `ScanProgressStage::InProgress`.
     let mid_p2_acc = cluster.query_accountinfo_snapshot(bucket, mode);
     let mid_p2_in_progress_ok = mid_p2_acc.usage_value_state == "carried"
         && !mid_p2_acc.initial_scan
@@ -2146,8 +2292,9 @@ async fn execute_issue_10641_run(
             Some(ScanProgressStage::InProgress { active_sets: 1 })
         );
 
-    // MID-PHASE-2 CRASH & REBOOT while partial checkpoint, dormant `SourceTree`, carried
-    // baseline, companion observations, and `.usage-progress.json` are active on disk!
+    // MID-PHASE-2 CRASH & REBOOT while partial checkpoint, dormant `SourceTree`, downgraded
+    // `directory_work`, `scan_mutation_origin`, carried baseline, companion observations,
+    // and `.usage-progress.json` are active on disk!
     cluster.restart_nodes().await;
     let post_mid_crash_cp = cluster.read_progress_checkpoint().await;
     let mid_crash_survived = post_mid_crash_cp
@@ -2158,18 +2305,64 @@ async fn execute_issue_10641_run(
             .get(bucket)
             .and_then(|m| m.get(&0))
             .is_some_and(|c| {
-                c.scan_progress
-                    == Some(SimScanProgress {
-                        started_plan: p3_plan.unverified_after_mutation(),
-                        requested_plan: p4_plan,
-                    })
+                !c.scan_resource_deferred
+                    && c.scan_mutation_origin == Some(p3_plan)
+                    && c.scan_progress
+                        == Some(SimScanProgress {
+                            started_plan: p3_plan.unverified_after_mutation(),
+                            requested_plan: p4_plan,
+                        })
                     && c.scan_source_trees
                         .get("replica-a")
                         .is_some_and(|t| t.started_plan == p3_plan.unverified_after_mutation())
+                    && c.directory_work.iter().any(|d| {
+                        d.parent == "bbb/"
+                            && d.endpoint == "replica-a"
+                            && d.started_plan == p3_plan.unverified_after_mutation()
+                            && d.is_bound_to(c)
+                    })
             });
 
-    // C4 Q4 (Replica A): hand back to `replica-a`, restoring its parked `aaa/` coverage
-    // and completing the remaining tail without false certification!
+    // C4 Q3c (Replica A): immediate `ResourceDeferred` stop with ZERO durable progress advance
+    // (`durable_progress_advanced == false`). Mirrors `io_cache.rs:2248-2249`: `scan_resource_deferred`
+    // MUST excuse failure debt (`set_failure_debt(0, bucket) == 0`) while staying `#[serde(skip)]` on disk!
+    let c4_q3c_a = cluster
+        .execute_set_quantum(
+            mode,
+            bucket,
+            0,
+            epoch,
+            4,
+            QuantumPlan {
+                source: "replica-a",
+                defer_immediately_without_progress: true,
+                ..Default::default()
+            },
+            41,
+            &rng,
+        )
+        .await;
+    let c4_q3c_deferred_ok = c4_q3c_a.resource_deferred
+        && !c4_q3c_a.durable_progress_advanced
+        && !c4_q3c_a.finished_eof
+        && !c4_q3c_a.scan_failed
+        && cluster.set_failure_debt(0, bucket) == 0
+        && cluster
+            .usage_state
+            .set_caches
+            .get(bucket)
+            .and_then(|m| m.get(&0))
+            .is_some_and(|c| c.scan_resource_deferred)
+        && !PersistedUsageState::load(&cluster.scanner_disk)
+            .await
+            .set_caches
+            .get(bucket)
+            .and_then(|m| m.get(&0))
+            .is_some_and(|c| c.scan_resource_deferred);
+
+    // C4 Q4 (Replica A): CLEAN resumed tail (`mid_walk_mutation_after_prefix: None`) restoring
+    // Replica A's parked `aaa/` coverage + downgraded `bbb/` checkpoint and completing EOF
+    // without false certification, recording exact `started_plan == unverified(P3)` & `requested_plan == P4`!
     let c4_q4_a = cluster
         .execute_set_quantum(
             mode,
@@ -2179,13 +2372,33 @@ async fn execute_issue_10641_run(
             4,
             QuantumPlan {
                 source: "replica-a",
-                mid_walk_mutation_after_prefix: Some(""),
                 ..Default::default()
             },
-            41,
+            42,
             &rng,
         )
         .await;
+    let c4_eof_obs_ok = cluster
+        .usage_state
+        .set_caches
+        .get(bucket)
+        .and_then(|m| m.get(&0))
+        .is_some_and(|c| {
+            !c.snapshot_complete
+                && !c.has_scan_position()
+                && c.directory_work.is_empty()
+                && c.scan_mutation_origin.is_none()
+                && c.scan_progress
+                    == Some(SimScanProgress {
+                        started_plan: p4_plan,
+                        requested_plan: p4_plan,
+                    })
+                && c.completed_observation.as_ref().is_some_and(|o| {
+                    o.started_plan == p3_plan.unverified_after_mutation()
+                        && o.requested_plan == p4_plan
+                        && o.cycle == 4
+                })
+        });
     for set_idx in 1..num_sets {
         cluster
             .execute_set_quantum(
@@ -2198,27 +2411,26 @@ async fn execute_issue_10641_run(
                     mid_walk_mutation_after_prefix: Some("bbb/"),
                     ..Default::default()
                 },
-                42 + set_idx as u64,
+                43 + set_idx as u64,
                 &rng,
             )
             .await;
     }
-    ops += 8 + num_sets as u64;
+    ops += 11 + num_sets as u64;
 
     if !c3_q1_a.durable_progress_advanced
+        || !c3_q1b_a.durable_progress_advanced
         || !c3_q2_b.durable_progress_advanced
         || !c4_q3_b.durable_progress_advanced
+        || !c4_q3b_b.durable_progress_advanced
+        || !c4_pre_crash_deferred_ok
         || !mid_p2_in_progress_ok
         || !mid_crash_survived
+        || !c4_q3c_deferred_ok
         || !c4_q4_a.finished_eof
         || c4_q4_a.snapshot_complete
-        || cluster
-            .usage_state
-            .bucket_failure_debt
-            .get(bucket)
-            .copied()
-            .unwrap_or(0)
-            != 0
+        || !c4_eof_obs_ok
+        || cluster.bucket_total_failure_debt(bucket) != 0
     {
         phase2_multi_quantum_handoff_and_debt_ok = false;
         phase2_post_eof_downgrade_ok = false;
@@ -2253,9 +2465,18 @@ async fn execute_issue_10641_run(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 2 Cycle 5: All-sets mid-walk continuous writes on `bkt-10641` +
-    // Debt reconciliation & Turn-2 same-cycle failure checks on `bkt-debt-10641`.
+    // Phase 2 Cycle 5: All-sets mid-walk continuous writes on `bkt-10641` (with root
+    // `stale-abandoned/` skipped on mutated root `""`) + Debt reconciliation & Turn-2
+    // same-cycle failure checks on `bkt-debt-10641`.
     // -------------------------------------------------------------------------
+    cluster
+        .usage_state
+        .set_caches
+        .get_mut(bucket)
+        .and_then(|m| m.get_mut(&0))
+        .expect("set 0 cache")
+        .cached_dirs
+        .insert("stale-abandoned/".to_string());
     cluster.clock.advance(Duration::from_secs(7 * 3600));
     for set_idx in 0..num_sets {
         let mutate_prefix = if set_idx == 0 { "" } else { "bbb/" };
@@ -2274,7 +2495,12 @@ async fn execute_issue_10641_run(
                 &rng,
             )
             .await;
-        if out.scan_failed || out.snapshot_complete || !out.finished_eof {
+        if out.scan_failed
+            || out.snapshot_complete
+            || !out.finished_eof
+            || (set_idx == 0
+                && (!out.abandoned_heal_skipped_on_mutation || out.abandoned_heal_executed))
+        {
             phase2_post_eof_downgrade_ok = false;
         }
     }
@@ -2302,8 +2528,11 @@ async fn execute_issue_10641_run(
     }
 
     // Debt Sub-check A (on `bkt-debt-10641`): Unseen `failed_objects` & `size_reconciliation`
-    // debt MUST survive a mutated full sweep and suppress clean observation, then clear on a
-    // quiet full sweep; Turn-2 same-cycle failure after Turn-1 observation MUST accrue debt == 1!
+    // debt MUST survive a mutated full sweep and suppress clean observation (accruing per-set
+    // failure debt == 1), then clear automatically inside `settle_set_turn` on a quiet full
+    // sweep (`snapshot_complete == true` -> debt == 0 without any manual reset!); next Turn-1
+    // mutated sweep records observation (`debt == 0`), and same-cycle Turn-2 mid-listing
+    // failure accrues `debt == 1`!
     cluster
         .put_object_on_set(0, debt_bucket, "aaa/debt-seed", b"debt-seed")
         .await;
@@ -2345,10 +2574,11 @@ async fn execute_issue_10641_run(
                 && dc.size_reconciliation.contains_key("unseen/reconcile-obj")
                 && dc.completed_observation.is_none()
                 && !dc.snapshot_complete
-        });
-    // Quiet sweep on `debt_bucket` prunes stale unseen debt; next Turn-1 mutated sweep records
-    // observation (`debt == 0`), and same-cycle Turn-2 mid-listing failure accrues `debt == 1`!
-    cluster
+        })
+        && cluster.set_failure_debt(0, debt_bucket) == 1;
+    // Quiet sweep on `debt_bucket` prunes stale unseen debt and `settle_set_turn` clears
+    // `(0, debt_bucket)` debt automatically on `snapshot_complete == true`!
+    let debt_quiet = cluster
         .execute_set_quantum(
             mode,
             debt_bucket,
@@ -2360,10 +2590,8 @@ async fn execute_issue_10641_run(
             &rng,
         )
         .await;
-    cluster
-        .usage_state
-        .bucket_failure_debt
-        .insert(debt_bucket.to_string(), 0);
+    let debt_cleared_by_settle =
+        debt_quiet.snapshot_complete && cluster.set_failure_debt(0, debt_bucket) == 0;
     cluster
         .execute_set_quantum(
             mode,
@@ -2379,12 +2607,7 @@ async fn execute_issue_10641_run(
             &rng,
         )
         .await;
-    let debt_after_turn1 = cluster
-        .usage_state
-        .bucket_failure_debt
-        .get(debt_bucket)
-        .copied()
-        .unwrap_or(0);
+    let debt_after_turn1 = cluster.set_failure_debt(0, debt_bucket);
     cluster
         .execute_set_quantum(
             mode,
@@ -2400,22 +2623,21 @@ async fn execute_issue_10641_run(
             &rng,
         )
         .await;
-    let debt_after_turn2 = cluster
-        .usage_state
-        .bucket_failure_debt
-        .get(debt_bucket)
-        .copied()
-        .unwrap_or(0);
+    let debt_after_turn2 = cluster.set_failure_debt(0, debt_bucket);
     ops += 5;
-    if !unseen_debt_preserved || debt_after_turn1 != 0 || debt_after_turn2 != 1 {
+    if !unseen_debt_preserved
+        || !debt_cleared_by_settle
+        || debt_after_turn1 != 0
+        || debt_after_turn2 != 1
+    {
         phase2_multi_quantum_handoff_and_debt_ok = false;
     }
 
     // -------------------------------------------------------------------------
     // Phase 2 Cycle 6 (Fresh Cycle!): Mid-listing compacted-child `DirectoryChangedError`
     // on `bkt-10641` set 0 returns `old_cache` without hard `scan_failed`, retains Cycle 5's
-    // observation, and accrues `bucket_failure_debt == 1` because no observation was recorded
-    // in Cycle 6!
+    // observation, and accrues per-set `set_failure_debt(0, bucket) == 1` while keeping
+    // `set_failure_debt(1, bucket) == 0`!
     // -------------------------------------------------------------------------
     let compacted_outcome = cluster
         .execute_set_quantum(
@@ -2433,15 +2655,11 @@ async fn execute_issue_10641_run(
         )
         .await;
     ops += 1;
-    let debt_after_compacted = cluster
-        .usage_state
-        .bucket_failure_debt
-        .get(bucket)
-        .copied()
-        .unwrap_or(0);
+    let debt_after_compacted = cluster.set_failure_debt(0, bucket);
     let phase2_compacted_child_isolated_ok = !compacted_outcome.scan_failed
         && !compacted_outcome.snapshot_complete
         && debt_after_compacted == 1
+        && cluster.set_failure_debt(1, bucket) == 0
         && cluster
             .usage_state
             .set_caches
@@ -2531,13 +2749,7 @@ async fn execute_issue_10641_run(
             .contains("stale-abandoned/")
         && final_live_objects > prev_obs_objects
         && final_live_bytes > prev_obs_bytes
-        && cluster
-            .usage_state
-            .bucket_failure_debt
-            .get(bucket)
-            .copied()
-            .unwrap_or(0)
-            == 0
+        && cluster.bucket_total_failure_debt(bucket) == 0
         && !cluster
             .usage_state
             .scan_bucket_observations
@@ -2659,6 +2871,27 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
         ExecutionMode::MutantExcuseTurn2FailureWithStaleSameCycleObs,
     )
     .await;
+    let mutant_clean_tail = execute_issue_10641_run(
+        topology,
+        seed ^ 0xBAD7,
+        3,
+        ExecutionMode::MutantLoseCrossQuantumTaintOnCleanTail,
+    )
+    .await;
+    let mutant_origin_guard = execute_issue_10641_run(
+        topology,
+        seed ^ 0xBAD8,
+        3,
+        ExecutionMode::MutantIgnoreMutationOriginGuard,
+    )
+    .await;
+    let mutant_resource_deferred = execute_issue_10641_run(
+        topology,
+        seed ^ 0xBAD9,
+        3,
+        ExecutionMode::MutantIgnoreResourceDeferredExcuse,
+    )
+    .await;
 
     let abort_detected = !mutant_abort.phase2_post_eof_downgrade_ok
         && !mutant_abort.phase2_compacted_child_isolated_ok
@@ -2674,12 +2907,23 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
         && !mutant_prune_debt.violations.is_empty();
     let stale_turn2_detected = !mutant_stale_turn2.phase2_multi_quantum_handoff_and_debt_ok
         && !mutant_stale_turn2.violations.is_empty();
+    let clean_tail_detected = !mutant_clean_tail.phase2_post_eof_downgrade_ok
+        && !mutant_clean_tail.phase2_multi_quantum_handoff_and_debt_ok
+        && !mutant_clean_tail.violations.is_empty();
+    let origin_guard_detected = !mutant_origin_guard.phase2_multi_quantum_handoff_and_debt_ok
+        && !mutant_origin_guard.violations.is_empty();
+    let resource_deferred_detected = !mutant_resource_deferred
+        .phase2_multi_quantum_handoff_and_debt_ok
+        && !mutant_resource_deferred.violations.is_empty();
     let mutants_detected = abort_detected
         && drop_detected
         && premature_cert_detected
         && wipe_dormant_detected
         && prune_debt_detected
-        && stale_turn2_detected;
+        && stale_turn2_detected
+        && clean_tail_detected
+        && origin_guard_detected
+        && resource_deferred_detected;
 
     probes.always(
         "scanner_continuous_write.phase1_initial_certified_baseline",
@@ -2736,6 +2980,9 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
             "wipe_dormant_detected": wipe_dormant_detected,
             "prune_debt_detected": prune_debt_detected,
             "stale_turn2_detected": stale_turn2_detected,
+            "clean_tail_detected": clean_tail_detected,
+            "origin_guard_detected": origin_guard_detected,
+            "resource_deferred_detected": resource_deferred_detected,
         }),
     );
 
@@ -2747,7 +2994,7 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
             "scanner_continuous_write_mutant_sensitivity",
             "bkt-10641",
             format!(
-                "mutant checks insensitive: abort={abort_detected}, drop={drop_detected}, premature_cert={premature_cert_detected}, wipe_dormant={wipe_dormant_detected}, prune_debt={prune_debt_detected}, stale_turn2={stale_turn2_detected}"
+                "mutant checks insensitive: abort={abort_detected}, drop={drop_detected}, premature_cert={premature_cert_detected}, wipe_dormant={wipe_dormant_detected}, prune_debt={prune_debt_detected}, stale_turn2={stale_turn2_detected}, clean_tail={clean_tail_detected}, origin_guard={origin_guard_detected}, resource_deferred={resource_deferred_detected}"
             ),
         );
     }
@@ -2773,6 +3020,9 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
         + mutant_wipe_dormant.ops
         + mutant_prune_debt.ops
         + mutant_stale_turn2.ops
+        + mutant_clean_tail.ops
+        + mutant_origin_guard.ops
+        + mutant_resource_deferred.ops
 }
 
 #[cfg(test)]
@@ -2921,5 +3171,90 @@ mod tests {
         )
         .await;
         assert!(!turn2_res.phase2_multi_quantum_handoff_and_debt_ok);
+
+        let clean_tail_res = execute_issue_10641_run(
+            topo,
+            10_641,
+            4,
+            ExecutionMode::MutantLoseCrossQuantumTaintOnCleanTail,
+        )
+        .await;
+        assert!(!clean_tail_res.phase2_post_eof_downgrade_ok);
+        assert!(!clean_tail_res.phase2_multi_quantum_handoff_and_debt_ok);
+
+        let origin_res = execute_issue_10641_run(
+            topo,
+            10_641,
+            4,
+            ExecutionMode::MutantIgnoreMutationOriginGuard,
+        )
+        .await;
+        assert!(!origin_res.phase2_multi_quantum_handoff_and_debt_ok);
+
+        let deferred_res = execute_issue_10641_run(
+            topo,
+            10_641,
+            4,
+            ExecutionMode::MutantIgnoreResourceDeferredExcuse,
+        )
+        .await;
+        assert!(!deferred_res.phase2_multi_quantum_handoff_and_debt_ok);
+    }
+
+    #[test]
+    fn directory_checkpoint_downgrade_after_mutation_rebinds_valid_and_drops_corrupt() {
+        let p3 = PlanDigest::for_cycle(3);
+        let p4 = PlanDigest::for_cycle(4);
+        let mut cache = SetBucketCache::new("bkt-10641", 0);
+        cache.scan_progress = Some(SimScanProgress {
+            started_plan: p3,
+            requested_plan: p4,
+        });
+
+        let valid = SimDirectoryCheckpoint::new("bbb/", "replica-a", p3, 2);
+        let downgraded = valid
+            .downgrade_after_mutation(&cache, ExecutionMode::Fixed10641)
+            .expect("valid directory checkpoint must rebind to downgraded plan");
+        assert_eq!(downgraded.started_plan, p3.unverified_after_mutation());
+
+        let mut downgraded_cache = cache.clone();
+        downgraded_cache.scan_progress = Some(SimScanProgress {
+            started_plan: p3.unverified_after_mutation(),
+            requested_plan: p4,
+        });
+        downgraded_cache.scan_mutation_origin = Some(p3);
+        assert!(downgraded.is_bound_to(&downgraded_cache));
+
+        // Repeated mutation under the same `scan_mutation_origin` must stay idempotent!
+        let repeated = downgraded
+            .clone()
+            .downgrade_after_mutation(&downgraded_cache, ExecutionMode::Fixed10641)
+            .expect("repeated mutation with matching origin must remain valid and idempotent");
+        assert_eq!(repeated, downgraded);
+
+        // Omitting `origin.is_some_and(...)` double-hashes the already-downgraded cross-cycle plan.
+        let double_hashed = downgraded
+            .downgrade_after_mutation(
+                &downgraded_cache,
+                ExecutionMode::MutantIgnoreMutationOriginGuard,
+            )
+            .expect("mutant downgrade returns double-hashed checkpoint");
+        assert_ne!(double_hashed.started_plan, p3.unverified_after_mutation());
+
+        // Tampered digest or mismatched started_plan must be rejected rather than re-signed.
+        let mut tampered_digest = SimDirectoryCheckpoint::new("bbb/", "replica-a", p3, 2);
+        tampered_digest.digest[0] ^= 0xFF;
+        assert!(
+            tampered_digest
+                .downgrade_after_mutation(&cache, ExecutionMode::Fixed10641)
+                .is_none()
+        );
+
+        let mismatched_plan = SimDirectoryCheckpoint::new("bbb/", "replica-a", p4, 2);
+        assert!(
+            mismatched_plan
+                .downgrade_after_mutation(&cache, ExecutionMode::Fixed10641)
+                .is_none()
+        );
     }
 }
