@@ -1876,6 +1876,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retired_payload_unlinks_must_be_durable_before_receipt_removal() {
+        const PART: &str = "old/part.1";
+        const RECEIPT: &str = "old/.rustfs-old-data-cleanup-receipt.json";
+        const CHILD: &str = "old/child/xl.meta";
+        let mut unsafe_order_lost_receipt = false;
+        for seed in 0..32 {
+            for cut in 0..=4 {
+                let disk = SimDiskIo::new("d1", SimRng::from_seed(seed));
+                disk.create_dir_all("old/child").await.unwrap();
+                for path in [PART, RECEIPT, CHILD, "xl.meta"] {
+                    disk.write_file(path, Bytes::from_static(path.as_bytes()))
+                        .await
+                        .unwrap();
+                    disk.fsync_file(path).await.unwrap();
+                }
+                fsync_chain(&disk, "old/child").await;
+
+                disk.remove_file(PART).await.unwrap();
+                // Cut 0 deliberately omits the barrier to exercise the failure oracle.
+                if cut >= 2 {
+                    disk.fsync_dir("old").await.unwrap();
+                }
+                if cut == 0 || cut >= 3 {
+                    disk.remove_file(RECEIPT).await.unwrap();
+                }
+                if cut == 4 {
+                    disk.fsync_dir("old").await.unwrap();
+                }
+                disk.crash_and_reboot_alice();
+                let payload = disk.read_durable_file_sync(PART).is_some();
+                let receipt = disk.read_durable_file_sync(RECEIPT).is_some();
+                if cut == 0 {
+                    unsafe_order_lost_receipt |= payload && !receipt;
+                } else {
+                    assert!(!payload || receipt, "seed {seed}, cut {cut}");
+                    if cut >= 2 {
+                        assert!(!payload);
+                    }
+                    if cut == 4 {
+                        assert!(!receipt);
+                    }
+                }
+                for path in [CHILD, "xl.meta"] {
+                    assert_eq!(disk.read_durable_file_sync(path).unwrap(), path);
+                }
+            }
+        }
+        assert!(
+            unsafe_order_lost_receipt,
+            "the schedules must expose an unsynced unlink"
+        );
+    }
+
+    #[tokio::test]
     async fn power_loss_drops_unfsynced_writes_and_preserves_fsynced_commits() {
         let disk = SimDiskIo::new("d1", SimRng::from_seed(7));
         disk.create_dir_all("bucket/obj").await.unwrap();
