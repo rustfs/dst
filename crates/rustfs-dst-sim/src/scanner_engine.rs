@@ -478,6 +478,24 @@ pub struct BucketUsageSnapshot {
     pub certified_epoch: u64,
 }
 
+/// Completed traversal of a bucket that changed while the scanner was
+/// checkpointed. These values have no certificate and cannot feed totals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketObservation {
+    pub objects: u64,
+    pub bytes: u64,
+    pub completed_cycle: u64,
+    pub leader_epoch: u64,
+}
+
+/// Model of the value selected for one bucket, separate from quota accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BucketDisplay<'a> {
+    Measured(&'a BucketUsageSnapshot),
+    Estimated(&'a BucketObservation),
+    Initial(&'a BucketUsageSnapshot),
+}
+
 /// Cold remote tier backed by a crash-consistent [`SimDiskIo`] with outage toggle.
 #[derive(Clone, Debug)]
 pub struct SimRemoteTier {
@@ -545,6 +563,8 @@ pub struct SimScannerSummary {
     pub objects_scanned: u64,
     pub sources: BTreeMap<String, SourceWorkCounters>,
     pub published_usage: BTreeMap<String, BucketUsageSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observed_usage: BTreeMap<String, BucketObservation>,
     pub mrf_drained: u64,
     pub read_repair_drained: u64,
     pub bitrot_healed_before_propagate: u64,
@@ -593,6 +613,8 @@ pub struct SimDataScanner {
     pub sweep_completed_buckets: BTreeSet<String>,
     /// Partial usage accumulator across checkpoint-sliced bucket scans.
     pub in_progress_usage: BTreeMap<String, BucketUsageSnapshot>,
+    /// Site A foreground mutations through this scanner between sweep slices.
+    changed_in_sweep: BTreeSet<String>,
     /// Latest completed per-bucket usage snapshots derived purely from drive-walk item scans.
     pub completed_bucket_usage: BTreeMap<String, BucketUsageSnapshot>,
     pub leader_epoch: u64,
@@ -646,6 +668,7 @@ impl SimDataScanner {
             bucket_checkpoints: BTreeMap::new(),
             sweep_completed_buckets: BTreeSet::new(),
             in_progress_usage: BTreeMap::new(),
+            changed_in_sweep: BTreeSet::new(),
             completed_bucket_usage: BTreeMap::new(),
             leader_epoch: 1,
             cycle: 0,
@@ -664,6 +687,33 @@ impl SimDataScanner {
             if on_site_b { "site-b" } else { "site-a" }.to_string(),
             full.to_string(),
         )
+    }
+
+    /// A carried measurement still wins. Before first certification, even a
+    /// newer or larger partial count must yield to the last complete traversal.
+    pub fn display_usage(&self, bucket: &str) -> Option<BucketDisplay<'_>> {
+        self.summary
+            .published_usage
+            .get(bucket)
+            .map(BucketDisplay::Measured)
+            .or_else(|| {
+                self.summary
+                    .observed_usage
+                    .get(bucket)
+                    .map(BucketDisplay::Estimated)
+            })
+            .or_else(|| {
+                self.in_progress_usage
+                    .get(bucket)
+                    .map(BucketDisplay::Initial)
+            })
+    }
+
+    fn note_mutation(&mut self, bucket: &str) {
+        // A small bucket may already be done while a wider one is suspended.
+        if !self.bucket_checkpoints.is_empty() {
+            self.changed_in_sweep.insert(bucket.to_owned());
+        }
     }
 
     fn record_tombstone(&mut self, on_site_b: bool, full: &str, generation: u64) {
@@ -808,6 +858,7 @@ impl SimDataScanner {
         if on_site_b {
             self.objects_b.insert(full, obj.clone());
         } else {
+            self.note_mutation(bucket);
             self.objects_a.insert(full, obj.clone());
         }
         Ok(obj)
@@ -862,6 +913,7 @@ impl SimDataScanner {
             site_stamp: now_ns.max(1),
             unrecoverable_quarantined: false,
         };
+        self.note_mutation(bucket);
         self.objects_a.insert(full, obj.clone());
         Ok(obj)
     }
@@ -901,6 +953,9 @@ impl SimDataScanner {
         .map_err(|e| e.to_string())?;
 
         self.record_tombstone(on_site_b, &full, del_res.generation);
+        if !on_site_b {
+            self.note_mutation(bucket);
+        }
         let map_mut = if on_site_b {
             &mut self.objects_b
         } else {
@@ -1017,6 +1072,7 @@ impl SimDataScanner {
         if usage_bootstrap != crate::scanner::UsageBootstrapStatus::Ready {
             self.src_mut(ScannerWorkSource::Usage).failed += 1;
             self.summary.published_usage.clear();
+            self.summary.observed_usage.clear();
             lock_client.release(&lease).await;
             trace.push(format!(
                 "cycle={cycle_id} usage_bootstrap_blocked={usage_bootstrap:?}"
@@ -1039,6 +1095,7 @@ impl SimDataScanner {
         let continuing_sweep = !self.bucket_checkpoints.is_empty();
         if !continuing_sweep {
             self.sweep_completed_buckets.clear();
+            self.changed_in_sweep.clear();
         }
         self.completed_bucket_usage
             .retain(|b, _| discovered_by_bucket.contains_key(b));
@@ -1050,16 +1107,9 @@ impl SimDataScanner {
             served_buckets.insert(bucket.clone());
             let resume_from = self.bucket_checkpoints.get(&bucket).cloned();
             let mut bucket_usage = if resume_from.is_some() {
-                let mut partial = self.in_progress_usage.remove(&bucket).unwrap_or_default();
-                partial.certified_cycle = cycle_id;
-                partial.certified_epoch = self.leader_epoch;
-                partial
+                self.in_progress_usage.remove(&bucket).unwrap_or_default()
             } else {
-                BucketUsageSnapshot {
-                    certified_cycle: cycle_id,
-                    certified_epoch: self.leader_epoch,
-                    ..Default::default()
-                }
+                BucketUsageSnapshot::default()
             };
             let keys: Vec<String> = discovered_by_bucket
                 .get(&bucket)
@@ -1117,8 +1167,8 @@ impl SimDataScanner {
         // 7. Site Replication active-active boundary signal & anti-entropy reconciliation.
         ops += self.reconcile_site_replication(&coord, trace).await;
 
-        // 8. Publish certified usage snapshot directly from scanned `completed_bucket_usage`
-        // once all bucket checkpoints have drained (testing CrashPoint::UsagePublishBeforeRename).
+        // 8. Publish only after all checkpoints drain. Completion of a walk
+        // alone does not certify buckets changed between its slices (#10810).
         if self.bucket_checkpoints.is_empty()
             && self.completed_bucket_usage.len() == discovered_by_bucket.len()
         {
@@ -1141,11 +1191,30 @@ impl SimDataScanner {
                 true
             };
             if staged_ok {
-                for snap in self.completed_bucket_usage.values_mut() {
+                self.summary
+                    .published_usage
+                    .retain(|bucket, _| self.completed_bucket_usage.contains_key(bucket));
+                self.summary.observed_usage.clear();
+                for (bucket, snap) in &mut self.completed_bucket_usage {
+                    if self.changed_in_sweep.contains(bucket) {
+                        self.summary.observed_usage.insert(
+                            bucket.clone(),
+                            BucketObservation {
+                                objects: snap.live_objects,
+                                bytes: snap.logical_bytes,
+                                completed_cycle: cycle_id,
+                                leader_epoch: self.leader_epoch,
+                            },
+                        );
+                        // Keep any older certificate intact, including its time.
+                        continue;
+                    }
                     snap.certified_cycle = cycle_id;
                     snap.certified_epoch = self.leader_epoch;
+                    self.summary
+                        .published_usage
+                        .insert(bucket.clone(), snap.clone());
                 }
-                self.summary.published_usage = self.completed_bucket_usage.clone();
                 if self.persist_usage_v2_floor {
                     let encoded = serde_json::to_vec(&self.summary.published_usage)
                         .expect("serialize published_usage v2 floor");
