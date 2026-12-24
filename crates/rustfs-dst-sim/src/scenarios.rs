@@ -218,6 +218,8 @@ pub enum ScenarioKind {
     RebalanceMpuIncarnation,
     /// Finished delete TxA + unjournaled 1/12 legacy xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on post-resolution recheck (rustfs/rustfs#9669).
     DeleteLegacyAmbiguous,
+    /// Degraded empty ListParts uses read-quorum absence on xl.meta + data_dir while failing closed on ambiguous artifacts, sub-quorum crashes, and non-ignored errors (rustfs/rustfs#10678).
+    DegradedEmptyListParts,
 }
 
 impl ScenarioKind {
@@ -316,7 +318,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 16] = [
+    pub const GAPS: [ScenarioKind; 17] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -333,6 +335,7 @@ impl ScenarioKind {
         ScenarioKind::ReplReadProxyDeleteMarker,
         ScenarioKind::RebalanceMpuIncarnation,
         ScenarioKind::DeleteLegacyAmbiguous,
+        ScenarioKind::DegradedEmptyListParts,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -342,7 +345,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 60] = [
+    pub const ALL: [ScenarioKind; 61] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -403,6 +406,7 @@ impl ScenarioKind {
         ScenarioKind::ReplReadProxyDeleteMarker,
         ScenarioKind::RebalanceMpuIncarnation,
         ScenarioKind::DeleteLegacyAmbiguous,
+        ScenarioKind::DegradedEmptyListParts,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -469,6 +473,7 @@ impl ScenarioKind {
             Self::ReplReadProxyDeleteMarker => "repl-read-proxy-delete-marker",
             Self::RebalanceMpuIncarnation => "rebalance-mpu-incarnation",
             Self::DeleteLegacyAmbiguous => "delete-legacy-ambiguous",
+            Self::DegradedEmptyListParts => "degraded-empty-list-parts",
         }
     }
 
@@ -653,6 +658,9 @@ impl ScenarioKind {
             }
             Self::DeleteLegacyAmbiguous => {
                 "[#9669] Finished delete TxA + 1/12 unjournaled xl.meta.bkp TxB parks MRF in blocked_delete_legacy_ambiguous, suppresses duplicate repair events, and converges on recheck"
+            }
+            Self::DegradedEmptyListParts => {
+                "[#10678] Degraded empty ListParts enforces xl.meta read quorum, separated data_dir, all_online_reduced, and fail-closed artifact/error boundaries"
             }
         }
     }
@@ -1281,6 +1289,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::DeleteLegacyAmbiguous => {
             ops = run_delete_legacy_ambiguous_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::DegradedEmptyListParts => {
+            ops = crate::ecstore::run_degraded_empty_list_parts_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
