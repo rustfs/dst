@@ -470,7 +470,7 @@ async fn execute_issue_10949_run(
 
     // 4. Legacy `.heal-mrf-scoped.journal` transient read error (after manifests returned NotFound)
     //    must fail closed, then recover once the journal becomes readable.
-    let legacy_disk = SimDiskIo::new("legacy-10949", SimRng::from_seed(seed ^ 0x10949_A));
+    let legacy_disk = SimDiskIo::new("legacy-10949", SimRng::from_seed(seed ^ 0x0010_949A));
     SimMrfStartupConsumer::write_legacy_scoped_journal(
         &legacy_disk,
         &[DurableObligation {
@@ -495,7 +495,7 @@ async fn execute_issue_10949_run(
         && legacy_keys.contains("legacy-journal-key");
 
     // 5. Permanent CRC/digest corruption must remain failed-closed and byte-for-byte untouched.
-    let corrupt_disk = SimDiskIo::new("corrupt-10949", SimRng::from_seed(seed ^ 0x10949_B));
+    let corrupt_disk = SimDiskIo::new("corrupt-10949", SimRng::from_seed(seed ^ 0x0010_949B));
     SimMrfStartupConsumer::write_committed_checkpoint(
         &corrupt_disk,
         303,
