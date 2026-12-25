@@ -565,9 +565,12 @@ pub(crate) async fn run_mrf_startup_checkpoint_retry_scenario(
     trace: &mut Vec<String>,
 ) -> u64 {
     let fixed = execute_issue_10949_run(topology, seed, ExecutionMode::Fixed10949).await;
-    let mutant_latch =
-        execute_issue_10949_run(topology, seed ^ 0x10949, ExecutionMode::MutantOneShotLatch10949)
-            .await;
+    let mutant_latch = execute_issue_10949_run(
+        topology,
+        seed ^ 0x10949,
+        ExecutionMode::MutantOneShotLatch10949,
+    )
+    .await;
     let mutant_legacy = execute_issue_10949_run(
         topology,
         seed ^ 0x20949,
