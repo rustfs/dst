@@ -226,6 +226,24 @@
       "seed": 3476,
       "description": "Active rebalance admits legacy beta.11 bucket lacking incarnation sidecar without prior config mutation on 3x2",
       "required": true
+    },
+    {
+      "id": "reg-scanner-continuous-write-10641-4x4",
+      "backlog_issue": "rustfs/rustfs#10641",
+      "scenario": "scanner-continuous-write-observation",
+      "topology": "4x4",
+      "seed": 10641,
+      "description": "Continuous 24/7 writes downgrade post-EOF DirectoryStamp mutations to uncertified full-tree observations with zero failure debt and advance snapshot progress monotonically on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-scanner-continuous-write-10641-3x2",
+      "backlog_issue": "rustfs/rustfs#10641",
+      "scenario": "scanner-continuous-write-observation",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Continuous 24/7 writes across multi-set 3x2 preserve carried baseline, advance datausageinfo/accountinfo snapshots monotonically, and converge on quiescent recertification and restart",
+      "required": true
     }
   ]
 }
