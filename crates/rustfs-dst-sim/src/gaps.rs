@@ -20,9 +20,11 @@
 //! invariant.
 
 mod delete_legacy_ambiguous;
+mod mrf_startup_checkpoint_retry;
 mod peer_dns;
 mod sse_key_routing;
 pub(crate) use delete_legacy_ambiguous::run_delete_legacy_ambiguous_scenario;
+pub(crate) use mrf_startup_checkpoint_retry::run_mrf_startup_checkpoint_retry_scenario;
 pub(crate) use peer_dns::run_peer_dns_bootstrap_scenario;
 pub(crate) use sse_key_routing::run_sse_key_routing_scenario;
 
