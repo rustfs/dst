@@ -4891,6 +4891,222 @@ mod continuous_write_usage_tests {
     }
 
     #[tokio::test]
+    async fn later_sweep_resume_after_retry_exhaustion_preserves_baseline_and_counts_once() {
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10965);
+        let bucket = "later-sweep-resume";
+        let (inc, mut sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10965).await;
+        let baseline_bytes: u64 = sizes.values().sum();
+
+        // Complete and certify initial Cycle 1 baseline (4 objects, 1 per source set).
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut c1_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut c1_ops = 0u64;
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c1_cursor,
+                &mut tracker,
+                &mut c1_ops,
+            )
+            .await
+            .expect("cycle 1 baseline completes cleanly")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(
+            tracker.buckets[bucket].state,
+            BucketUsageProjectionState::Certified
+        );
+        assert_eq!(tracker.buckets[bucket].completed_sweep_gen, 1);
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, baseline_bytes);
+
+        // Add 5 new objects so Cycle 2 has 2 objects in sets 0..3 and 3 objects in set 3 (9 total).
+        let rng = SimRng::from_seed(10966);
+        for (set_idx, name, sz) in [
+            (0usize, "new-00", 600usize),
+            (1, "new-01", 673),
+            (2, "new-02", 746),
+            (3, "new-03", 819),
+            (3, "extra-03", 892),
+        ] {
+            let key = format!("set-{set_idx}/{name}");
+            let mut payload = vec![0u8; sz];
+            rng.fill_bytes(&mut payload);
+            cluster
+                .put_object(&nodes[0], bucket, &key, &payload, PutConditions::default())
+                .await
+                .expect("seed cycle 2 object");
+            sizes.insert(key, payload.len() as u64);
+        }
+        let expected_c2_bytes: u64 = sizes.values().sum();
+        assert_eq!(sizes.len(), 9);
+
+        let mut c2_cursor = BucketSweepCursor::snapshot_from_cluster(
+            2,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut c2_ops = 0u64;
+
+        // Tick 1 (healthy): observe 1 object from each set (4 observed, 0 EOFs).
+        let tick1_done = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+        )
+        .await
+        .expect("cycle 2 tick 1 succeeds");
+        assert!(!tick1_done);
+        assert_eq!(c2_ops, 4);
+        assert_eq!(tracker.buckets[bucket].partial_objects, 4);
+        assert!(tracker.buckets[bucket].completed_source_sets.is_empty());
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, baseline_bytes);
+        assert!(tracker.buckets[bucket].is_carried());
+
+        // Tick 2: sets 0 and 1 finish and report EOF (6 observed total, EOFs {0, 1}),
+        // then `set-2/obj-02` hits transient read faults and exhausts retries.
+        let err = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+            async |key, _attempt| {
+                let inject = key == "set-2/obj-02";
+                let fault = if inject {
+                    DiskFaultConfig {
+                        read_error_prob: 1.0,
+                        ..Default::default()
+                    }
+                } else {
+                    DiskFaultConfig::default()
+                };
+                set_all_drive_faults(&cluster, &fault);
+                let res = cluster.head_object(&nodes[0], bucket, key).await;
+                if inject {
+                    assert!(matches!(res, Err(StoreError::ReadQuorumNotMet { .. })));
+                }
+                res
+            },
+        )
+        .await
+        .expect_err("exhausted transient read error must abort cycle 2 tick 2");
+        set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+
+        assert!(matches!(
+            err,
+            BucketSweepError::MetadataReadFailed {
+                ref key,
+                attempts,
+                transient: true,
+                ..
+            } if key == "set-2/obj-02" && attempts == SWEEP_META_READ_MAX_RETRIES + 1
+        ));
+        assert!(!c2_cursor.finished);
+        assert_eq!(
+            c2_cursor.set_queues[2].front().map(String::as_str),
+            Some("set-2/obj-02")
+        );
+        assert_eq!(c2_ops, 4 + 2 + (SWEEP_META_READ_MAX_RETRIES as u64 + 1));
+
+        // Even after persist/certify attempt, Cycle 1 baseline stays intact while {0, 1} have EOF'd.
+        tracker.certify_and_persist_v2(&cluster).await;
+        let mid_fail = &tracker.buckets[bucket];
+        assert_eq!(mid_fail.state, BucketUsageProjectionState::Certified);
+        assert!(mid_fail.is_carried());
+        assert_eq!(mid_fail.completed_sweep_gen, 1);
+        assert_eq!(mid_fail.displayed_objects, 4);
+        assert_eq!(mid_fail.displayed_bytes, baseline_bytes);
+        assert_eq!(mid_fail.partial_objects, 6);
+        assert_eq!(mid_fail.completed_source_sets, BTreeSet::from([0, 1]));
+
+        // Resume Tick 3 after clearing faults: `set-2/obj-02` recovers (EOF 2) and `set-3/new-03`
+        // is observed (8 observed, 3 of 4 EOFs arrived). Baseline must STILL be retained.
+        let tick3_done = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+        )
+        .await
+        .expect("cycle 2 resume tick 3 succeeds");
+        assert!(!tick3_done);
+        let mid_resume = &tracker.buckets[bucket];
+        assert_eq!(mid_resume.state, BucketUsageProjectionState::Certified);
+        assert!(mid_resume.is_carried());
+        assert_eq!(mid_resume.completed_sweep_gen, 1);
+        assert_eq!(mid_resume.displayed_objects, 4);
+        assert_eq!(mid_resume.displayed_bytes, baseline_bytes);
+        assert_eq!(mid_resume.partial_objects, 8);
+        assert_eq!(mid_resume.completed_source_sets, BTreeSet::from([0, 1, 2]));
+
+        // Resume Tick 4: final object `set-3/obj-03` completes EOF 3; every object counted once.
+        let tick4_done = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+        )
+        .await
+        .expect("cycle 2 resume tick 4 completes");
+        assert!(tick4_done);
+        assert!(c2_cursor.finished);
+        assert_eq!(c2_cursor.observed_objects, 9);
+        assert_eq!(c2_cursor.observed_bytes, expected_c2_bytes);
+        assert_eq!(c2_ops, 9 + (SWEEP_META_READ_MAX_RETRIES as u64 + 1));
+
+        let done_proj = &tracker.buckets[bucket];
+        assert_eq!(
+            done_proj.state,
+            BucketUsageProjectionState::CompletedObserved
+        );
+        assert_eq!(done_proj.completed_sweep_gen, 2);
+        assert_eq!(done_proj.displayed_objects, 9);
+        assert_eq!(done_proj.displayed_bytes, expected_c2_bytes);
+        assert!(!tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_none());
+
+        tracker.certify_and_persist_v2(&cluster).await;
+        let final_proj = &tracker.buckets[bucket];
+        assert_eq!(final_proj.state, BucketUsageProjectionState::Certified);
+        assert!(!final_proj.is_carried());
+        assert_eq!(final_proj.displayed_objects, 9);
+        assert_eq!(final_proj.displayed_bytes, expected_c2_bytes);
+    }
+
+    #[tokio::test]
     async fn continuous_write_scenario_runs_deterministically_across_topologies() {
         for topo in [
             TopologyKind::OneByOne,
