@@ -3097,6 +3097,7 @@ pub enum UsageObservationFenced {
     },
     StaleSweepGen {
         current_completed: u64,
+        current_active: u64,
         observed: u64,
     },
     InvalidSourceSet {
@@ -3175,9 +3176,13 @@ impl BucketUsageProjection {
                 observed: leader_epoch,
             });
         }
-        if sweep_gen == 0 || sweep_gen <= self.completed_sweep_gen {
+        if sweep_gen == 0
+            || sweep_gen <= self.completed_sweep_gen
+            || sweep_gen < self.active_sweep_gen
+        {
             return Err(UsageObservationFenced::StaleSweepGen {
                 current_completed: self.completed_sweep_gen,
+                current_active: self.active_sweep_gen,
                 observed: sweep_gen,
             });
         }
@@ -3185,6 +3190,10 @@ impl BucketUsageProjection {
     }
 
     fn advance_sweep_if_needed(&mut self, sweep_gen: u64, leader_epoch: u64) {
+        debug_assert!(
+            sweep_gen >= self.active_sweep_gen,
+            "validate_fence must reject sweep_gen < active_sweep_gen"
+        );
         self.leader_epoch = self.leader_epoch.max(leader_epoch);
         if sweep_gen > self.active_sweep_gen {
             self.active_sweep_gen = sweep_gen;
@@ -3511,6 +3520,48 @@ fn source_set_for_key(key: &str, num_source_sets: usize) -> usize {
     0
 }
 
+const SWEEP_META_READ_MAX_RETRIES: usize = 2;
+const SWEEP_META_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Errors that abort a bucket usage sweep without certifying reduced totals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BucketSweepError {
+    Fenced(UsageObservationFenced),
+    /// Non-absence metadata read error (permanent or transient retries exhausted).
+    MetadataReadFailed {
+        bucket: String,
+        key: String,
+        attempts: usize,
+        transient: bool,
+        reason: String,
+    },
+}
+
+impl From<UsageObservationFenced> for BucketSweepError {
+    fn from(err: UsageObservationFenced) -> Self {
+        Self::Fenced(err)
+    }
+}
+
+enum SweepHeadErrorClass {
+    /// Genuine object absence (`ENOENT` / concurrent delete / ILM expiration).
+    Absent,
+    /// Transient metadata read timeout / quorum failure eligible for bounded retry.
+    Transient(String),
+    /// Permanent non-absence metadata read failure; abort without certifying.
+    Permanent(String),
+}
+
+fn classify_sweep_head_error(err: &StoreError) -> SweepHeadErrorClass {
+    match err {
+        StoreError::NotFound(_) => SweepHeadErrorClass::Absent,
+        StoreError::ReadQuorumNotMet { .. } | StoreError::MissingQuorum { .. } => {
+            SweepHeadErrorClass::Transient(err.to_string())
+        }
+        other => SweepHeadErrorClass::Permanent(other.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn step_bucket_sweep_quantum(
     cluster: &SimCluster,
@@ -3522,7 +3573,36 @@ async fn step_bucket_sweep_quantum(
     cursor: &mut BucketSweepCursor,
     tracker: &mut ClusterUsageProjectionTracker,
     ops: &mut u64,
-) -> Result<bool, UsageObservationFenced> {
+) -> Result<bool, BucketSweepError> {
+    step_bucket_sweep_quantum_with_head(
+        cluster,
+        bucket,
+        incarnation_uuid,
+        leader_epoch,
+        quantum_per_set,
+        cursor,
+        tracker,
+        ops,
+        async |key, _attempt| cluster.head_object(via_node, bucket, key).await,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn step_bucket_sweep_quantum_with_head<F>(
+    cluster: &SimCluster,
+    bucket: &str,
+    incarnation_uuid: Uuid,
+    leader_epoch: u64,
+    quantum_per_set: usize,
+    cursor: &mut BucketSweepCursor,
+    tracker: &mut ClusterUsageProjectionTracker,
+    ops: &mut u64,
+    mut head_fn: F,
+) -> Result<bool, BucketSweepError>
+where
+    F: AsyncFnMut(&str, usize) -> Result<crate::ecstore::HeadResult, StoreError>,
+{
     if cursor.finished {
         return Ok(true);
     }
@@ -3534,31 +3614,58 @@ async fn step_bucket_sweep_quantum(
                 break;
             };
             processed += 1;
-            *ops += 1;
-            if let Ok(obj) = cluster.head_object(via_node, bucket, &key).await {
-                let sz = obj.orig_len as u64;
-                cursor.observed_objects += 1;
-                cursor.observed_bytes += sz;
-                tracker.record_source_partial(
-                    bucket,
-                    incarnation_uuid,
-                    cursor.sweep_gen,
-                    leader_epoch,
-                    1,
-                    sz,
-                )?;
-            } else {
-                // Concurrent delete / ILM expiration between snapshot and stat (ENOENT):
-                // record zero-delta partial checkpoint so empty/all-deleted sweeps still enter InitialPartial/Carried.
-                tracker.record_source_partial(
-                    bucket,
-                    incarnation_uuid,
-                    cursor.sweep_gen,
-                    leader_epoch,
-                    0,
-                    0,
-                )?;
-            }
+            let mut attempt = 0usize;
+            let delta = loop {
+                *ops += 1;
+                match head_fn(&key, attempt).await {
+                    Ok(obj) => {
+                        let sz = obj.orig_len as u64;
+                        cursor.observed_objects += 1;
+                        cursor.observed_bytes += sz;
+                        break (1u64, sz);
+                    }
+                    Err(err) => match classify_sweep_head_error(&err) {
+                        SweepHeadErrorClass::Absent => {
+                            // Genuine concurrent delete / ILM expiration between snapshot and stat (ENOENT):
+                            // record zero-delta partial checkpoint so empty/all-deleted sweeps still advance.
+                            break (0u64, 0u64);
+                        }
+                        SweepHeadErrorClass::Transient(reason) => {
+                            if attempt < SWEEP_META_READ_MAX_RETRIES {
+                                attempt += 1;
+                                cluster.clock.advance(SWEEP_META_RETRY_BACKOFF);
+                                continue;
+                            }
+                            cursor.set_queues[set_idx].push_front(key.clone());
+                            return Err(BucketSweepError::MetadataReadFailed {
+                                bucket: bucket.to_string(),
+                                key,
+                                attempts: attempt + 1,
+                                transient: true,
+                                reason,
+                            });
+                        }
+                        SweepHeadErrorClass::Permanent(reason) => {
+                            cursor.set_queues[set_idx].push_front(key.clone());
+                            return Err(BucketSweepError::MetadataReadFailed {
+                                bucket: bucket.to_string(),
+                                key,
+                                attempts: attempt + 1,
+                                transient: false,
+                                reason,
+                            });
+                        }
+                    },
+                }
+            };
+            tracker.record_source_partial(
+                bucket,
+                incarnation_uuid,
+                cursor.sweep_gen,
+                leader_epoch,
+                delta.0,
+                delta.1,
+            )?;
         }
         if cursor.set_queues[set_idx].is_empty() {
             let all_eof = tracker.record_source_eof(
@@ -4305,6 +4412,482 @@ mod continuous_write_usage_tests {
             BucketUsageProjectionState::InitialPartial
         );
         assert_eq!(tracker.buckets["large"].displayed_objects, 3);
+    }
+
+    #[test]
+    fn delayed_partial_and_eof_from_older_uncompleted_gen_same_epoch_are_rejected() {
+        let rng = SimRng::from_seed(10811);
+        let inc = rng.gen_uuid_v4();
+        let mut tracker = ClusterUsageProjectionTracker::new("node-0", 1);
+        tracker.ensure_bucket("large", inc, 4);
+
+        // Start uncompleted gen 1, then advance to gen 2 on the same leader epoch (1).
+        tracker
+            .record_source_partial("large", inc, 1, 1, 10, 1000)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 1, 1, 0).unwrap());
+
+        tracker
+            .record_source_partial("large", inc, 2, 1, 5, 500)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 2, 1, 0).unwrap());
+        let snapshot_gen2 = tracker.buckets["large"].clone();
+
+        // Delayed partial and EOFs from uncompleted gen 1 (same epoch 1) must be rejected
+        // without mutating gen 2's partial counters or completed_source_sets.
+        assert_eq!(
+            tracker.record_source_partial("large", inc, 1, 1, 99, 99_999),
+            Err(UsageObservationFenced::StaleSweepGen {
+                current_completed: 0,
+                current_active: 2,
+                observed: 1,
+            })
+        );
+        for stale_set in 1..4 {
+            assert_eq!(
+                tracker.record_source_eof("large", inc, 1, 1, stale_set),
+                Err(UsageObservationFenced::StaleSweepGen {
+                    current_completed: 0,
+                    current_active: 2,
+                    observed: 1,
+                })
+            );
+        }
+        assert_eq!(tracker.buckets["large"], snapshot_gen2);
+
+        // Gen 2 completes only once its own source sets 1..4 reach EOF.
+        tracker
+            .record_source_partial("large", inc, 2, 1, 7, 700)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 2, 1, 1).unwrap());
+        assert!(!tracker.record_source_eof("large", inc, 2, 1, 2).unwrap());
+        assert!(tracker.record_source_eof("large", inc, 2, 1, 3).unwrap());
+        assert_eq!(tracker.buckets["large"].completed_sweep_gen, 2);
+        assert_eq!(tracker.buckets["large"].displayed_objects, 12);
+        assert_eq!(tracker.buckets["large"].displayed_bytes, 1200);
+
+        // Certify gen 2, start uncompleted gen 3, then advance to gen 4 (same epoch 1).
+        tracker.buckets.get_mut("large").unwrap().certify();
+        tracker
+            .record_source_partial("large", inc, 3, 1, 4, 400)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 3, 1, 0).unwrap());
+        tracker
+            .record_source_partial("large", inc, 4, 1, 6, 600)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 4, 1, 1).unwrap());
+        let snapshot_gen4 = tracker.buckets["large"].clone();
+
+        // Delayed partial/EOF from uncompleted gen 3 (same epoch 1) and even a higher epoch
+        // must not mutate gen 4's counters, EOF set, or leader_epoch.
+        assert_eq!(
+            tracker.record_source_partial("large", inc, 3, 1, 50, 50_000),
+            Err(UsageObservationFenced::StaleSweepGen {
+                current_completed: 2,
+                current_active: 4,
+                observed: 3,
+            })
+        );
+        assert_eq!(
+            tracker.record_source_partial("large", inc, 3, 2, 50, 50_000),
+            Err(UsageObservationFenced::StaleSweepGen {
+                current_completed: 2,
+                current_active: 4,
+                observed: 3,
+            })
+        );
+        for stale_set in [0, 2, 3] {
+            assert_eq!(
+                tracker.record_source_eof("large", inc, 3, 1, stale_set),
+                Err(UsageObservationFenced::StaleSweepGen {
+                    current_completed: 2,
+                    current_active: 4,
+                    observed: 3,
+                })
+            );
+        }
+        assert_eq!(tracker.buckets["large"], snapshot_gen4);
+
+        // Gen 4 finishes strictly from its own remaining EOFs (0, 2, 3).
+        assert!(!tracker.record_source_eof("large", inc, 4, 1, 0).unwrap());
+        assert!(!tracker.record_source_eof("large", inc, 4, 1, 2).unwrap());
+        assert!(tracker.record_source_eof("large", inc, 4, 1, 3).unwrap());
+        assert_eq!(tracker.buckets["large"].completed_sweep_gen, 4);
+        assert_eq!(tracker.buckets["large"].displayed_objects, 6);
+        assert_eq!(tracker.buckets["large"].displayed_bytes, 600);
+    }
+
+    async fn seed_four_set_bucket(
+        cluster: &SimCluster,
+        via_node: &str,
+        bucket: &str,
+        seed: u64,
+    ) -> (Uuid, BTreeMap<String, u64>) {
+        let rng = SimRng::from_seed(seed);
+        let inc = rng.gen_uuid_v4();
+        let mut sizes = BTreeMap::new();
+        for i in 0..4usize {
+            let key = format!("set-{i}/obj-{i:02}");
+            let mut payload = vec![0u8; 256 + i * 64];
+            rng.fill_bytes(&mut payload);
+            cluster
+                .put_object(via_node, bucket, &key, &payload, PutConditions::default())
+                .await
+                .expect("seed object");
+            sizes.insert(key, payload.len() as u64);
+        }
+        (inc, sizes)
+    }
+
+    fn set_all_drive_faults(cluster: &SimCluster, config: &DiskFaultConfig) {
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.set_faults(config.clone());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_recovers_from_transient_metadata_read_timeout_and_converges() {
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10961);
+        let bucket = "meta-timeout-recover";
+        let (inc, sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10961).await;
+        let expected_bytes: u64 = sizes.values().sum();
+
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut ops = 0u64;
+        let start = cluster.clock.global_instant();
+
+        // Inject transient drive read faults for the first 2 attempts on `set-1/obj-01`
+        // so `head_object` genuinely returns `ReadQuorumNotMet` before recovering on attempt 2.
+        let finished = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            bucket,
+            inc,
+            1,
+            1,
+            &mut cursor,
+            &mut tracker,
+            &mut ops,
+            async |key, attempt| {
+                let inject = key == "set-1/obj-01" && attempt < SWEEP_META_READ_MAX_RETRIES;
+                let fault = if inject {
+                    DiskFaultConfig {
+                        read_error_prob: 1.0,
+                        ..Default::default()
+                    }
+                } else {
+                    DiskFaultConfig::default()
+                };
+                set_all_drive_faults(&cluster, &fault);
+                let res = cluster.head_object(&nodes[0], bucket, key).await;
+                if inject {
+                    assert!(matches!(res, Err(StoreError::ReadQuorumNotMet { .. })));
+                    set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+                }
+                res
+            },
+        )
+        .await
+        .expect("transient metadata read timeout must recover within retry budget");
+
+        assert!(finished);
+        assert!(cursor.finished);
+        assert_eq!(ops, 4 + SWEEP_META_READ_MAX_RETRIES as u64);
+        assert_eq!(
+            cluster
+                .clock
+                .global_instant()
+                .saturating_duration_since(start),
+            SWEEP_META_RETRY_BACKOFF * SWEEP_META_READ_MAX_RETRIES as u32
+        );
+        let proj = &tracker.buckets[bucket];
+        assert_eq!(proj.state, BucketUsageProjectionState::CompletedObserved);
+        assert_eq!(proj.completed_sweep_gen, 1);
+        assert_eq!(proj.displayed_objects, 4);
+        assert_eq!(proj.displayed_bytes, expected_bytes);
+        assert!(!tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_none());
+    }
+
+    #[tokio::test]
+    async fn sweep_fails_uncertified_on_exhausted_transient_and_permanent_read_errors() {
+        // (a) Exhausted transient read error keeps Cycle 1 uncertified and preserves Cycle 1 floor on Cycle 2.
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10962);
+        let bucket = "meta-timeout-exhausted";
+        let (inc, sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10962).await;
+        let expected_bytes: u64 = sizes.values().sum();
+
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut c1_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut ops = 0u64;
+
+        let err = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c1_cursor,
+            &mut tracker,
+            &mut ops,
+            async |key, _attempt| {
+                if key == "set-1/obj-01" {
+                    set_all_drive_faults(
+                        &cluster,
+                        &DiskFaultConfig {
+                            read_error_prob: 1.0,
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+                }
+                cluster.head_object(&nodes[0], bucket, key).await
+            },
+        )
+        .await
+        .expect_err("exhausted transient read error must fail the sweep");
+        set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+
+        assert!(matches!(
+            err,
+            BucketSweepError::MetadataReadFailed {
+                ref key,
+                attempts,
+                transient: true,
+                ..
+            } if key == "set-1/obj-01" && attempts == SWEEP_META_READ_MAX_RETRIES + 1
+        ));
+        assert!(!c1_cursor.finished);
+        assert_eq!(
+            c1_cursor.set_queues[1].front().map(String::as_str),
+            Some("set-1/obj-01")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        let c1_proj = &tracker.buckets[bucket];
+        assert_eq!(c1_proj.state, BucketUsageProjectionState::InitialPartial);
+        assert_eq!(c1_proj.completed_sweep_gen, 0);
+        assert!(tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_some());
+
+        // Complete Cycle 1 once drives recover, certify it, then ensure Cycle 2 failure
+        // keeps Cycle 1's certified total instead of certifying a reduced count.
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c1_cursor,
+                &mut tracker,
+                &mut ops,
+            )
+            .await
+            .expect("cycle 1 finishes after drives recover")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(tracker.buckets[bucket].completed_sweep_gen, 1);
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, expected_bytes);
+
+        let mut c2_cursor = BucketSweepCursor::snapshot_from_cluster(
+            2,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        set_all_drive_faults(
+            &cluster,
+            &DiskFaultConfig {
+                read_error_prob: 1.0,
+                ..Default::default()
+            },
+        );
+        let c2_err = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut ops,
+        )
+        .await
+        .expect_err("persistent drive failure on cycle 2 must fail the sweep");
+        set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+        assert!(matches!(
+            c2_err,
+            BucketSweepError::MetadataReadFailed {
+                attempts,
+                transient: true,
+                ..
+            } if attempts == SWEEP_META_READ_MAX_RETRIES + 1
+        ));
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert!(!c2_cursor.finished);
+        assert_eq!(tracker.buckets[bucket].completed_sweep_gen, 1);
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, expected_bytes);
+
+        // (b) Permanent non-absence read error fails fast without retry and stays uncertified.
+        let perm_bucket = "meta-permanent-error";
+        let (perm_inc, perm_sizes) =
+            seed_four_set_bucket(&cluster, &nodes[0], perm_bucket, 10963).await;
+        tracker.ensure_bucket(perm_bucket, perm_inc, 4);
+        let mut perm_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            perm_sizes
+                .keys()
+                .map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut perm_ops = 0u64;
+        let perm_err = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            perm_bucket,
+            perm_inc,
+            1,
+            1,
+            &mut perm_cursor,
+            &mut tracker,
+            &mut perm_ops,
+            async |key, _attempt| {
+                if key == "set-1/obj-01" {
+                    return Err(StoreError::UnrecoverableBitrot {
+                        healthy: 1,
+                        required: 3,
+                        corrupted: 3,
+                    });
+                }
+                cluster.head_object(&nodes[0], perm_bucket, key).await
+            },
+        )
+        .await
+        .expect_err("permanent metadata read error must abort the sweep");
+        assert!(matches!(
+            perm_err,
+            BucketSweepError::MetadataReadFailed {
+                ref key,
+                attempts: 1,
+                transient: false,
+                ..
+            } if key == "set-1/obj-01"
+        ));
+        assert_eq!(perm_ops, 2);
+        assert!(!perm_cursor.finished);
+        assert_eq!(
+            perm_cursor.set_queues[1].front().map(String::as_str),
+            Some("set-1/obj-01")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(
+            tracker.buckets[perm_bucket].state,
+            BucketUsageProjectionState::InitialPartial
+        );
+        assert_eq!(tracker.buckets[perm_bucket].completed_sweep_gen, 0);
+        assert!(tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_some());
+    }
+
+    #[tokio::test]
+    async fn sweep_absent_object_control_converges_cleanly_after_deletion() {
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10964);
+        let bucket = "meta-absent-control";
+        let (inc, mut sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10964).await;
+
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut c1_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut ops = 0u64;
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c1_cursor,
+                &mut tracker,
+                &mut ops,
+            )
+            .await
+            .expect("cycle 1 completes cleanly")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+
+        // Snapshot includes `set-1/obj-01`, which is genuinely deleted before stat.
+        let mut c2_cursor = BucketSweepCursor::snapshot_from_cluster(
+            2,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        cluster
+            .delete_object(&nodes[0], bucket, "set-1/obj-01")
+            .await
+            .expect("delete object");
+        sizes.remove("set-1/obj-01");
+        let expected_bytes: u64 = sizes.values().sum();
+        assert!(matches!(
+            cluster.head_object(&nodes[0], bucket, "set-1/obj-01").await,
+            Err(StoreError::NotFound(_))
+        ));
+
+        let mut c2_ops = 0u64;
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c2_cursor,
+                &mut tracker,
+                &mut c2_ops,
+            )
+            .await
+            .expect("genuine deletion must converge cleanly without retry")
+        );
+        assert_eq!(c2_ops, 4);
+        let proj = &tracker.buckets[bucket];
+        assert_eq!(proj.state, BucketUsageProjectionState::CompletedObserved);
+        assert_eq!(proj.completed_sweep_gen, 2);
+        assert_eq!(proj.displayed_objects, 3);
+        assert_eq!(proj.displayed_bytes, expected_bytes);
+        assert!(!tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_none());
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(
+            tracker.buckets[bucket].state,
+            BucketUsageProjectionState::Certified
+        );
     }
 
     #[tokio::test]
