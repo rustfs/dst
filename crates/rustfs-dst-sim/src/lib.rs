@@ -32,6 +32,7 @@ pub mod refinement_oracle;
 pub mod replication;
 pub mod scanner;
 pub mod scanner_engine;
+pub mod scanner_hdd;
 pub mod scanner_perf;
 pub mod scenarios;
 pub mod security_obs;
