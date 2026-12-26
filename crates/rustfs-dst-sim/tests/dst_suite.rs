@@ -23,11 +23,11 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 60);
+    assert_eq!(ScenarioKind::ALL.len(), 61);
     assert_eq!(ScenarioKind::GAPS.len(), 16);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
-    assert_eq!(ScenarioKind::SCANNER.len(), 11);
+    assert_eq!(ScenarioKind::SCANNER.len(), 12);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
@@ -748,6 +748,62 @@ fn delete_legacy_ambiguous_verifies_issue_9669_probes_deterministically() {
             assert_eq!(
                 first, second,
                 "non-determinism in DeleteLegacyAmbiguous ({topo} seed={seed})"
+            );
+            if seed == 1 {
+                traces.insert(first.trace_sha256.clone());
+            }
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+    assert_eq!(
+        traces.len(),
+        3,
+        "each topology must drive a distinct cluster execution trace"
+    );
+}
+
+#[test]
+fn scanner_continuous_write_usage_convergence_verifies_issue_10810_probes_deterministically() {
+    let required = [
+        "continuous_usage.cycle1_initial_partial_before_full_eof",
+        "continuous_usage.cycle1_completed_observed_and_server_info_available",
+        "continuous_usage.cycles2_3_never_regress_to_initial_partial_or_partial_counts",
+        "continuous_usage.leader_handoff_preserves_certified_floor_and_fences_stale_epoch",
+        "continuous_usage.completed_sweep_updates_exact_count_after_deletes_and_ilm",
+        "continuous_usage.bucket_recreate_new_incarnation_fences_old_and_restarts_initial_partial",
+    ];
+    let mut traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::FourByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+    ] {
+        for seed in 1..=5u64 {
+            let first = run_scenario(
+                ScenarioKind::ScannerContinuousWriteUsageConvergence,
+                topo,
+                seed,
+            );
+            let second = run_scenario(
+                ScenarioKind::ScannerContinuousWriteUsageConvergence,
+                topo,
+                seed,
+            );
+            assert!(
+                first.passed,
+                "ScannerContinuousWriteUsageConvergence failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in ScannerContinuousWriteUsageConvergence ({topo} seed={seed})"
             );
             if seed == 1 {
                 traces.insert(first.trace_sha256.clone());

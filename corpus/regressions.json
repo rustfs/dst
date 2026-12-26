@@ -226,6 +226,15 @@
       "seed": 3476,
       "description": "Active rebalance admits legacy beta.11 bucket lacking incarnation sidecar without prior config mutation on 3x2",
       "required": true
+    },
+    {
+      "id": "reg-scanner-continuous-write-usage-convergence-10810-4x4",
+      "backlog_issue": "rustfs/rustfs#10810",
+      "scenario": "scanner-continuous-write-usage-convergence",
+      "topology": "4x4",
+      "seed": 10810,
+      "description": "Non-quiescent continuous-write 4-state bucket usage projection convergence across multi-cycle sweeps, leader handoff, and incarnation fencing",
+      "required": true
     }
   ]
 }

@@ -1028,6 +1028,41 @@ mod tests {
         for expected in ScenarioKind::SCANNER {
             assert!(combined.contains(&expected), "missing {expected:?}");
         }
+
+        let single = parse_scenarios("scanner-continuous-write-usage-convergence")
+            .expect("issue 10810 scenario slug");
+        assert_eq!(
+            single,
+            vec![ScenarioKind::ScannerContinuousWriteUsageConvergence]
+        );
+        assert!(combined.contains(&ScenarioKind::ScannerContinuousWriteUsageConvergence));
+    }
+
+    #[test]
+    fn continuous_write_usage_campaign_aggregates_cleanly_for_issue_10810() {
+        let scenarios = vec![ScenarioKind::ScannerContinuousWriteUsageConvergence];
+        let outcomes: Vec<_> = (1..=3u64)
+            .map(|seed| {
+                run_campaign_case(
+                    ScenarioKind::ScannerContinuousWriteUsageConvergence,
+                    TopologyKind::FourByFour,
+                    seed,
+                    false,
+                    run_scenario,
+                )
+            })
+            .collect();
+        let agg = aggregate_campaign(outcomes, &scenarios, 3, false);
+        assert!(agg.failures.is_empty(), "failures: {:?}", agg.failures);
+        let summary =
+            build_run_json_summary(TopologyKind::FourByFour, &scenarios, &(1..=3), 3, 3, &agg);
+        assert_eq!(summary["passed_runs"], 3);
+        assert_eq!(summary["failed_runs"], 0);
+        assert_eq!(
+            summary["probes"]["continuous_usage.cycle1_completed_observed_and_server_info_available"]
+                ["pass_count"],
+            3
+        );
     }
 
     fn sample_expansion_report(seed: u64, passed: bool) -> ScenarioReport {

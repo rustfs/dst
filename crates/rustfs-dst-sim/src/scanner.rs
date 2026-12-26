@@ -50,6 +50,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 
 fn scanner_skips_internal_metadata(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -3059,4 +3060,2089 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
         );
     }
     ops
+}
+
+// ---------------------------------------------------------------------------
+// 8. Non-Quiescent Continuous-Write Bucket Usage Convergence (rustfs#10810)
+//    4-state bucket usage projection (`Unmeasured`, `InitialPartial`,
+//    `CompletedObserved`, `Certified` / `Carried`) under `T_sweep >> T_write_interval`,
+//    multi-cycle sweeps, leader handoff, and incarnation UUID fencing.
+// ---------------------------------------------------------------------------
+
+/// Four-state per-bucket usage projection lifecycle (`rustfs/rustfs#10810`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BucketUsageProjectionState {
+    /// Bucket has never reported any partial or completed sweep for this incarnation.
+    Unmeasured,
+    /// Cycle 1 (or post-recreate incarnation) has partial progress prior to 100% source-set EOF.
+    InitialPartial,
+    /// 100% of source sets reached EOF on a completed sweep (`initial_scan = false`).
+    CompletedObserved,
+    /// Durably certified completed floor; carried forward (`carried = true`) across
+    /// subsequent in-progress partial sweeps and leader handoffs without regressing.
+    Certified,
+}
+
+/// Fencing error raised when a stale or mismatched-incarnation observation arrives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsageObservationFenced {
+    UnknownBucket(String),
+    IncarnationMismatch {
+        expected: Uuid,
+        observed: Uuid,
+    },
+    StaleLeaderEpoch {
+        current: u64,
+        observed: u64,
+    },
+    StaleSweepGen {
+        current_completed: u64,
+        current_active: u64,
+        observed: u64,
+    },
+    InvalidSourceSet {
+        source_set_idx: usize,
+        total_source_sets: usize,
+    },
+}
+
+/// Per-bucket usage projection preserving completed full-sweep counts across
+/// non-quiescent continuous-write cycles and incarnation changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketUsageProjection {
+    pub bucket: String,
+    pub incarnation_uuid: Uuid,
+    pub state: BucketUsageProjectionState,
+    pub carried: bool,
+    pub initial_scan: bool,
+    pub completed_sweep_gen: u64,
+    pub displayed_objects: u64,
+    pub displayed_bytes: u64,
+    pub active_sweep_gen: u64,
+    pub partial_objects: u64,
+    pub partial_bytes: u64,
+    pub completed_source_sets: BTreeSet<usize>,
+    pub total_source_sets: usize,
+    pub leader_epoch: u64,
+}
+
+impl BucketUsageProjection {
+    /// Construct a fresh `Unmeasured` bucket projection for `incarnation_uuid`.
+    pub fn new_unmeasured(
+        bucket: impl Into<String>,
+        incarnation_uuid: Uuid,
+        total_source_sets: usize,
+        leader_epoch: u64,
+    ) -> Self {
+        Self {
+            bucket: bucket.into(),
+            incarnation_uuid,
+            state: BucketUsageProjectionState::Unmeasured,
+            carried: false,
+            initial_scan: true,
+            completed_sweep_gen: 0,
+            displayed_objects: 0,
+            displayed_bytes: 0,
+            active_sweep_gen: 0,
+            partial_objects: 0,
+            partial_bytes: 0,
+            completed_source_sets: BTreeSet::new(),
+            total_source_sets: total_source_sets.max(1),
+            leader_epoch,
+        }
+    }
+
+    /// True when the bucket is carrying a prior `Certified` completed observation
+    /// while a newer partial sweep generation is running.
+    pub fn is_carried(&self) -> bool {
+        self.state == BucketUsageProjectionState::Certified && self.carried
+    }
+
+    fn validate_fence(
+        &self,
+        incarnation_uuid: Uuid,
+        sweep_gen: u64,
+        leader_epoch: u64,
+    ) -> Result<(), UsageObservationFenced> {
+        if incarnation_uuid != self.incarnation_uuid {
+            return Err(UsageObservationFenced::IncarnationMismatch {
+                expected: self.incarnation_uuid,
+                observed: incarnation_uuid,
+            });
+        }
+        if leader_epoch < self.leader_epoch {
+            return Err(UsageObservationFenced::StaleLeaderEpoch {
+                current: self.leader_epoch,
+                observed: leader_epoch,
+            });
+        }
+        if sweep_gen == 0
+            || sweep_gen <= self.completed_sweep_gen
+            || sweep_gen < self.active_sweep_gen
+        {
+            return Err(UsageObservationFenced::StaleSweepGen {
+                current_completed: self.completed_sweep_gen,
+                current_active: self.active_sweep_gen,
+                observed: sweep_gen,
+            });
+        }
+        Ok(())
+    }
+
+    fn advance_sweep_if_needed(&mut self, sweep_gen: u64, leader_epoch: u64) {
+        debug_assert!(
+            sweep_gen >= self.active_sweep_gen,
+            "validate_fence must reject sweep_gen < active_sweep_gen"
+        );
+        self.leader_epoch = self.leader_epoch.max(leader_epoch);
+        if sweep_gen > self.active_sweep_gen {
+            self.active_sweep_gen = sweep_gen;
+            self.partial_objects = 0;
+            self.partial_bytes = 0;
+            self.completed_source_sets.clear();
+            if self.completed_sweep_gen > 0 {
+                self.state = BucketUsageProjectionState::Certified;
+                self.carried = true;
+                self.initial_scan = false;
+            }
+        }
+    }
+
+    /// Record partial checkpoint progress for `sweep_gen`.
+    ///
+    /// Before Cycle 1 reaches 100% source-set EOF (`completed_sweep_gen == 0`),
+    /// transitions `Unmeasured -> InitialPartial`. Once a completed full-source
+    /// sweep exists (`completed_sweep_gen >= 1`), partial checkpoints stay in
+    /// `Certified` (`carried = true`, `initial_scan = false`) and NEVER mutate
+    /// `displayed_objects` / `displayed_bytes`.
+    pub fn record_source_partial(
+        &mut self,
+        incarnation_uuid: Uuid,
+        sweep_gen: u64,
+        leader_epoch: u64,
+        delta_objects: u64,
+        delta_bytes: u64,
+    ) -> Result<(), UsageObservationFenced> {
+        self.validate_fence(incarnation_uuid, sweep_gen, leader_epoch)?;
+        self.advance_sweep_if_needed(sweep_gen, leader_epoch);
+        self.partial_objects = self.partial_objects.saturating_add(delta_objects);
+        self.partial_bytes = self.partial_bytes.saturating_add(delta_bytes);
+
+        if self.completed_sweep_gen == 0 {
+            self.state = BucketUsageProjectionState::InitialPartial;
+            self.carried = false;
+            self.initial_scan = true;
+            self.displayed_objects = self.partial_objects;
+            self.displayed_bytes = self.partial_bytes;
+        } else {
+            self.state = BucketUsageProjectionState::Certified;
+            self.carried = true;
+            self.initial_scan = false;
+        }
+        Ok(())
+    }
+
+    /// Record EOF for `source_set_idx`. Returns `Ok(true)` once 100% of source
+    /// sets have reached EOF for `sweep_gen`, transitioning to `CompletedObserved`.
+    pub fn record_source_eof(
+        &mut self,
+        incarnation_uuid: Uuid,
+        sweep_gen: u64,
+        leader_epoch: u64,
+        source_set_idx: usize,
+    ) -> Result<bool, UsageObservationFenced> {
+        self.validate_fence(incarnation_uuid, sweep_gen, leader_epoch)?;
+        if source_set_idx >= self.total_source_sets {
+            return Err(UsageObservationFenced::InvalidSourceSet {
+                source_set_idx,
+                total_source_sets: self.total_source_sets,
+            });
+        }
+        self.advance_sweep_if_needed(sweep_gen, leader_epoch);
+        self.completed_source_sets.insert(source_set_idx);
+
+        if self.completed_source_sets.len() == self.total_source_sets {
+            self.state = BucketUsageProjectionState::CompletedObserved;
+            self.carried = false;
+            self.initial_scan = false;
+            self.completed_sweep_gen = sweep_gen;
+            self.displayed_objects = self.partial_objects;
+            self.displayed_bytes = self.partial_bytes;
+            self.partial_objects = 0;
+            self.partial_bytes = 0;
+            self.completed_source_sets.clear();
+            return Ok(true);
+        }
+
+        if self.completed_sweep_gen == 0 {
+            self.state = BucketUsageProjectionState::InitialPartial;
+            self.carried = false;
+            self.initial_scan = true;
+        } else {
+            self.state = BucketUsageProjectionState::Certified;
+            self.carried = true;
+            self.initial_scan = false;
+        }
+        Ok(false)
+    }
+
+    /// Promote a `CompletedObserved` bucket into the durable `Certified` floor.
+    pub fn certify(&mut self) {
+        if self.state == BucketUsageProjectionState::CompletedObserved {
+            self.state = BucketUsageProjectionState::Certified;
+            self.carried = false;
+            self.initial_scan = false;
+        }
+    }
+}
+
+/// `mc admin info` / `server_info` data usage view derived from per-bucket projections.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfoUsageReport {
+    pub initial_scan: bool,
+    pub total_objects: u64,
+    pub total_bytes: u64,
+    pub buckets_total: usize,
+    pub buckets_complete: usize,
+    pub error: Option<String>,
+    pub per_bucket: BTreeMap<String, BucketUsageProjection>,
+}
+
+/// Cluster-wide coordinator tracking 4-state projections and `.usage.v2.json` durability.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClusterUsageProjectionTracker {
+    pub leader_node: String,
+    pub leader_epoch: u64,
+    pub buckets: BTreeMap<String, BucketUsageProjection>,
+}
+
+impl ClusterUsageProjectionTracker {
+    pub fn new(leader_node: impl Into<String>, leader_epoch: u64) -> Self {
+        Self {
+            leader_node: leader_node.into(),
+            leader_epoch,
+            buckets: BTreeMap::new(),
+        }
+    }
+
+    pub fn ensure_bucket(
+        &mut self,
+        bucket: &str,
+        incarnation_uuid: Uuid,
+        total_source_sets: usize,
+    ) {
+        match self.buckets.get(bucket) {
+            Some(existing) if existing.incarnation_uuid == incarnation_uuid => {}
+            _ => {
+                self.buckets.insert(
+                    bucket.to_string(),
+                    BucketUsageProjection::new_unmeasured(
+                        bucket,
+                        incarnation_uuid,
+                        total_source_sets,
+                        self.leader_epoch,
+                    ),
+                );
+            }
+        }
+    }
+
+    pub fn recreate_bucket(
+        &mut self,
+        bucket: &str,
+        new_incarnation_uuid: Uuid,
+        total_source_sets: usize,
+    ) {
+        self.buckets.insert(
+            bucket.to_string(),
+            BucketUsageProjection::new_unmeasured(
+                bucket,
+                new_incarnation_uuid,
+                total_source_sets,
+                self.leader_epoch,
+            ),
+        );
+    }
+
+    pub fn record_source_partial(
+        &mut self,
+        bucket: &str,
+        incarnation_uuid: Uuid,
+        sweep_gen: u64,
+        leader_epoch: u64,
+        delta_objects: u64,
+        delta_bytes: u64,
+    ) -> Result<(), UsageObservationFenced> {
+        if leader_epoch < self.leader_epoch {
+            return Err(UsageObservationFenced::StaleLeaderEpoch {
+                current: self.leader_epoch,
+                observed: leader_epoch,
+            });
+        }
+        let proj = self
+            .buckets
+            .get_mut(bucket)
+            .ok_or_else(|| UsageObservationFenced::UnknownBucket(bucket.to_string()))?;
+        proj.record_source_partial(
+            incarnation_uuid,
+            sweep_gen,
+            leader_epoch,
+            delta_objects,
+            delta_bytes,
+        )
+    }
+
+    pub fn record_source_eof(
+        &mut self,
+        bucket: &str,
+        incarnation_uuid: Uuid,
+        sweep_gen: u64,
+        leader_epoch: u64,
+        source_set_idx: usize,
+    ) -> Result<bool, UsageObservationFenced> {
+        if leader_epoch < self.leader_epoch {
+            return Err(UsageObservationFenced::StaleLeaderEpoch {
+                current: self.leader_epoch,
+                observed: leader_epoch,
+            });
+        }
+        let proj = self
+            .buckets
+            .get_mut(bucket)
+            .ok_or_else(|| UsageObservationFenced::UnknownBucket(bucket.to_string()))?;
+        proj.record_source_eof(incarnation_uuid, sweep_gen, leader_epoch, source_set_idx)
+    }
+
+    pub async fn certify_and_persist_v2(&mut self, cluster: &SimCluster) {
+        for proj in self.buckets.values_mut() {
+            proj.certify();
+        }
+        let encoded = serde_json::to_vec(self).expect("serialize ClusterUsageProjectionTracker v2");
+        write_durable_metadata_all_drives(cluster, V2_DATA_USAGE_OBJECT_NAME, &encoded).await;
+    }
+
+    pub fn load_from_durable_v2(
+        cluster: &SimCluster,
+        new_leader: impl Into<String>,
+        new_leader_epoch: u64,
+    ) -> Option<Self> {
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                if let Some(bytes) = disk.read_durable_file_sync(V2_DATA_USAGE_OBJECT_NAME)
+                    && let Ok(mut loaded) = serde_json::from_slice::<Self>(&bytes)
+                {
+                    loaded.leader_node = new_leader.into();
+                    loaded.leader_epoch = new_leader_epoch;
+                    for proj in loaded.buckets.values_mut() {
+                        proj.leader_epoch = new_leader_epoch;
+                        if proj.completed_sweep_gen > 0 {
+                            proj.state = BucketUsageProjectionState::Certified;
+                            proj.initial_scan = false;
+                        }
+                    }
+                    return Some(loaded);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn server_info(&self) -> ServerInfoUsageReport {
+        let buckets_total = self.buckets.len();
+        let mut buckets_complete = 0usize;
+        let mut total_objects = 0u64;
+        let mut total_bytes = 0u64;
+        let mut any_initial = buckets_total == 0;
+
+        for proj in self.buckets.values() {
+            match proj.state {
+                BucketUsageProjectionState::Unmeasured
+                | BucketUsageProjectionState::InitialPartial => {
+                    any_initial = true;
+                }
+                BucketUsageProjectionState::CompletedObserved
+                | BucketUsageProjectionState::Certified => {
+                    buckets_complete += 1;
+                    total_objects = total_objects.saturating_add(proj.displayed_objects);
+                    total_bytes = total_bytes.saturating_add(proj.displayed_bytes);
+                }
+            }
+        }
+
+        ServerInfoUsageReport {
+            initial_scan: any_initial,
+            total_objects,
+            total_bytes,
+            buckets_total,
+            buckets_complete,
+            error: any_initial.then(|| "data usage snapshot unavailable".to_string()),
+            per_bucket: self.buckets.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BucketSweepCursor {
+    sweep_gen: u64,
+    set_queues: Vec<VecDeque<String>>,
+    observed_objects: u64,
+    observed_bytes: u64,
+    finished: bool,
+}
+
+impl BucketSweepCursor {
+    fn snapshot_from_cluster(
+        sweep_gen: u64,
+        num_source_sets: usize,
+        keys_and_sets: impl IntoIterator<Item = (usize, String)>,
+    ) -> Self {
+        let mut set_queues = vec![VecDeque::new(); num_source_sets];
+        for (set_idx, key) in keys_and_sets {
+            set_queues[set_idx % num_source_sets].push_back(key);
+        }
+        Self {
+            sweep_gen,
+            set_queues,
+            observed_objects: 0,
+            observed_bytes: 0,
+            finished: false,
+        }
+    }
+}
+
+fn source_set_for_key(key: &str, num_source_sets: usize) -> usize {
+    if let Some(rest) = key.strip_prefix("set-")
+        && let Some((set_str, _)) = rest.split_once('/')
+        && let Ok(idx) = set_str.parse::<usize>()
+    {
+        return idx % num_source_sets;
+    }
+    0
+}
+
+const SWEEP_META_READ_MAX_RETRIES: usize = 2;
+const SWEEP_META_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Errors that abort a bucket usage sweep without certifying reduced totals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BucketSweepError {
+    Fenced(UsageObservationFenced),
+    /// Non-absence metadata read error (permanent or transient retries exhausted).
+    MetadataReadFailed {
+        bucket: String,
+        key: String,
+        attempts: usize,
+        transient: bool,
+        reason: String,
+    },
+}
+
+impl From<UsageObservationFenced> for BucketSweepError {
+    fn from(err: UsageObservationFenced) -> Self {
+        Self::Fenced(err)
+    }
+}
+
+enum SweepHeadErrorClass {
+    /// Genuine object absence (`ENOENT` / concurrent delete / ILM expiration).
+    Absent,
+    /// Transient metadata read timeout / quorum failure eligible for bounded retry.
+    Transient(String),
+    /// Permanent non-absence metadata read failure; abort without certifying.
+    Permanent(String),
+}
+
+fn classify_sweep_head_error(err: &StoreError) -> SweepHeadErrorClass {
+    match err {
+        StoreError::NotFound(_) => SweepHeadErrorClass::Absent,
+        StoreError::ReadQuorumNotMet { .. } | StoreError::MissingQuorum { .. } => {
+            SweepHeadErrorClass::Transient(err.to_string())
+        }
+        other => SweepHeadErrorClass::Permanent(other.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn step_bucket_sweep_quantum(
+    cluster: &SimCluster,
+    via_node: &str,
+    bucket: &str,
+    incarnation_uuid: Uuid,
+    leader_epoch: u64,
+    quantum_per_set: usize,
+    cursor: &mut BucketSweepCursor,
+    tracker: &mut ClusterUsageProjectionTracker,
+    ops: &mut u64,
+) -> Result<bool, BucketSweepError> {
+    step_bucket_sweep_quantum_with_head(
+        cluster,
+        bucket,
+        incarnation_uuid,
+        leader_epoch,
+        quantum_per_set,
+        cursor,
+        tracker,
+        ops,
+        async |key, _attempt| cluster.head_object(via_node, bucket, key).await,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn step_bucket_sweep_quantum_with_head<F>(
+    cluster: &SimCluster,
+    bucket: &str,
+    incarnation_uuid: Uuid,
+    leader_epoch: u64,
+    quantum_per_set: usize,
+    cursor: &mut BucketSweepCursor,
+    tracker: &mut ClusterUsageProjectionTracker,
+    ops: &mut u64,
+    mut head_fn: F,
+) -> Result<bool, BucketSweepError>
+where
+    F: AsyncFnMut(&str, usize) -> Result<crate::ecstore::HeadResult, StoreError>,
+{
+    if cursor.finished {
+        return Ok(true);
+    }
+    let num_sets = cursor.set_queues.len();
+    for set_idx in 0..num_sets {
+        let mut processed = 0usize;
+        while processed < quantum_per_set {
+            let Some(key) = cursor.set_queues[set_idx].pop_front() else {
+                break;
+            };
+            processed += 1;
+            let mut attempt = 0usize;
+            let delta = loop {
+                *ops += 1;
+                match head_fn(&key, attempt).await {
+                    Ok(obj) => {
+                        let sz = obj.orig_len as u64;
+                        cursor.observed_objects += 1;
+                        cursor.observed_bytes += sz;
+                        break (1u64, sz);
+                    }
+                    Err(err) => match classify_sweep_head_error(&err) {
+                        SweepHeadErrorClass::Absent => {
+                            // Genuine concurrent delete / ILM expiration between snapshot and stat (ENOENT):
+                            // record zero-delta partial checkpoint so empty/all-deleted sweeps still advance.
+                            break (0u64, 0u64);
+                        }
+                        SweepHeadErrorClass::Transient(reason) => {
+                            if attempt < SWEEP_META_READ_MAX_RETRIES {
+                                attempt += 1;
+                                cluster.clock.advance(SWEEP_META_RETRY_BACKOFF);
+                                continue;
+                            }
+                            cursor.set_queues[set_idx].push_front(key.clone());
+                            return Err(BucketSweepError::MetadataReadFailed {
+                                bucket: bucket.to_string(),
+                                key,
+                                attempts: attempt + 1,
+                                transient: true,
+                                reason,
+                            });
+                        }
+                        SweepHeadErrorClass::Permanent(reason) => {
+                            cursor.set_queues[set_idx].push_front(key.clone());
+                            return Err(BucketSweepError::MetadataReadFailed {
+                                bucket: bucket.to_string(),
+                                key,
+                                attempts: attempt + 1,
+                                transient: false,
+                                reason,
+                            });
+                        }
+                    },
+                }
+            };
+            tracker.record_source_partial(
+                bucket,
+                incarnation_uuid,
+                cursor.sweep_gen,
+                leader_epoch,
+                delta.0,
+                delta.1,
+            )?;
+        }
+        if cursor.set_queues[set_idx].is_empty() {
+            let all_eof = tracker.record_source_eof(
+                bucket,
+                incarnation_uuid,
+                cursor.sweep_gen,
+                leader_epoch,
+                set_idx,
+            )?;
+            if all_eof {
+                cursor.finished = true;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Entrypoint for [`crate::scenarios::ScenarioKind::ScannerContinuousWriteUsageConvergence`]
+/// (`rustfs/rustfs#10810`).
+pub async fn run_scanner_continuous_write_usage_convergence_scenario(
+    topology: TopologySpec,
+    seed: u64,
+    probes: ProbeRegistry,
+    oracle: &mut ConsistencyOracle,
+    trace: &mut Vec<String>,
+) -> u64 {
+    let cluster = SimCluster::new(topology, seed);
+    let rng = SimRng::from_seed(seed).fork("scanner-10810");
+    let nodes = topology.node_ids();
+    let num_source_sets = 4usize;
+    let mut ops = 0u64;
+
+    let small_a = "small-fast-a";
+    let small_b = "small-fast-b";
+    let large_a = "large-slow-a";
+    let large_b = "large-slow-b";
+    let bucket_names = [small_a, small_b, large_a, large_b];
+
+    let mut incarnations: BTreeMap<String, Uuid> = BTreeMap::new();
+    for b in bucket_names {
+        incarnations.insert(b.to_string(), rng.gen_uuid_v4());
+    }
+
+    // Seed multi-bucket deployment:
+    // - small_a / small_b: 4 objects (1 per source set -> finishes in 1 tick)
+    // - large_a: 16 objects (4 per source set -> takes 4 ticks at quantum=1/set)
+    // - large_b: 12 objects (3 per source set -> takes 3 ticks at quantum=1/set)
+    let mut live_sizes: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut next_write_seq = 0u64;
+
+    let seed_put = |bucket: &str, key: String, size: usize| {
+        let mut buf = vec![0u8; size];
+        rng.fill_bytes(&mut buf);
+        (bucket.to_string(), key, buf)
+    };
+    let mut initial_puts = Vec::new();
+    for (b, count) in [
+        (small_a, 4usize),
+        (small_b, 4),
+        (large_a, 16),
+        (large_b, 12),
+    ] {
+        for i in 0..count {
+            let set_idx = i % num_source_sets;
+            let key = format!("set-{set_idx}/init-{i:03}");
+            let sz = 256 + ((i * 37) % 512);
+            initial_puts.push(seed_put(b, key, sz));
+        }
+    }
+    for (b, k, payload) in initial_puts {
+        cluster
+            .put_object(&nodes[0], &b, &k, &payload, PutConditions::default())
+            .await
+            .expect("seed initial object");
+        live_sizes
+            .entry(b)
+            .or_default()
+            .insert(k, payload.len() as u64);
+        ops += 1;
+    }
+
+    // Leader 0 acquires scanner-leader quorum lock.
+    let mut leader_idx = 0usize;
+    let mut leader_epoch = 1u64;
+    let mut leader_lease = cluster
+        .lock_client(&nodes[leader_idx])
+        .acquire(
+            SCANNER_LEADER_LOCK_RESOURCE,
+            &nodes[leader_idx],
+            5_000,
+            false,
+        )
+        .await
+        .expect("acquire initial scanner leader lock");
+    let mut tracker = ClusterUsageProjectionTracker::new(&nodes[leader_idx], leader_epoch);
+    for b in bucket_names {
+        tracker.ensure_bucket(b, incarnations[b], num_source_sets);
+    }
+
+    let initial_unmeasured = tracker.server_info();
+    let saw_unmeasured_initially = initial_unmeasured.initial_scan
+        && initial_unmeasured.error.as_deref() == Some("data usage snapshot unavailable")
+        && initial_unmeasured
+            .per_bucket
+            .values()
+            .all(|p| p.state == BucketUsageProjectionState::Unmeasured);
+
+    // Helper: continuous non-quiescent foreground writes + deletions between sweep ticks
+    // (`T_write_interval = 1s << T_sweep`). Never pauses across Cycles 1..=3.
+    let mut fg_write_pulse = async |cluster: &SimCluster,
+                                    live: &mut BTreeMap<String, BTreeMap<String, u64>>,
+                                    ops: &mut u64,
+                                    delete_from_large_a: bool| {
+        for _ in 0..3 {
+            cluster.clock.advance(Duration::from_secs(1));
+            next_write_seq += 1;
+            let seq = next_write_seq;
+            let target_bucket = if seq.is_multiple_of(2) {
+                large_a
+            } else {
+                large_b
+            };
+            let set_idx = (seq as usize) % num_source_sets;
+            let key = format!("set-{set_idx}/live-{seq:04}");
+            let mut payload = vec![0u8; 320 + ((seq as usize * 19) % 256)];
+            rng.fill_bytes(&mut payload);
+            let via = &nodes[(seq as usize) % nodes.len()];
+            cluster
+                .put_object(via, target_bucket, &key, &payload, PutConditions::default())
+                .await
+                .expect("continuous live write");
+            live.entry(target_bucket.to_string())
+                .or_default()
+                .insert(key, payload.len() as u64);
+            *ops += 1;
+        }
+        if delete_from_large_a
+            && let Some(del_key) = live.get(large_a).and_then(|m| m.keys().next().cloned())
+        {
+            let via = &nodes[0];
+            cluster
+                .delete_object(via, large_a, &del_key)
+                .await
+                .expect("concurrent delete on large_a");
+            live.get_mut(large_a).expect("large_a").remove(&del_key);
+            *ops += 1;
+        }
+    };
+
+    let build_cursors = |sweep_gen: u64,
+                         live: &BTreeMap<String, BTreeMap<String, u64>>|
+     -> BTreeMap<String, BucketSweepCursor> {
+        let mut cursors = BTreeMap::new();
+        for b in bucket_names {
+            let items = live
+                .get(b)
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .map(|k| (source_set_for_key(k, num_source_sets), k.clone()));
+            cursors.insert(
+                b.to_string(),
+                BucketSweepCursor::snapshot_from_cluster(sweep_gen, num_source_sets, items),
+            );
+        }
+        cursors
+    };
+
+    // -----------------------------------------------------------------------
+    // Cycle 1: small buckets finish fast, large buckets take multiple ticks
+    //          while continuous live writes arrive every 1s.
+    // -----------------------------------------------------------------------
+    let mut cycle1_cursors = build_cursors(1, &live_sizes);
+    let mut cycle1_large_initial_partial_ok = false;
+    let mut cycle1_completed_observed_ok = false;
+    let mut cycle1_server_info_ok = false;
+
+    for tick in 0..8usize {
+        fg_write_pulse(&cluster, &mut live_sizes, &mut ops, tick == 1).await;
+        cluster.clock.advance(Duration::from_secs(2));
+        for b in bucket_names {
+            let cursor = cycle1_cursors.get_mut(b).expect("cursor");
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[leader_idx],
+                b,
+                incarnations[b],
+                leader_epoch,
+                1,
+                cursor,
+                &mut tracker,
+                &mut ops,
+            )
+            .await
+            .expect("cycle 1 sweep step");
+        }
+
+        if tick == 0 {
+            let info = tracker.server_info();
+            let la = &info.per_bucket[large_a];
+            let lb = &info.per_bucket[large_b];
+            let sa = &info.per_bucket[small_a];
+            cycle1_large_initial_partial_ok = la.state
+                == BucketUsageProjectionState::InitialPartial
+                && la.initial_scan
+                && lb.state == BucketUsageProjectionState::InitialPartial
+                && lb.initial_scan
+                && sa.state == BucketUsageProjectionState::CompletedObserved
+                && !sa.initial_scan
+                && info.initial_scan
+                && info.error.as_deref() == Some("data usage snapshot unavailable");
+        }
+
+        if cycle1_cursors.values().all(|c| c.finished) {
+            let info = tracker.server_info();
+            let la = &info.per_bucket[large_a];
+            let lb = &info.per_bucket[large_b];
+            let c1_la = &cycle1_cursors[large_a];
+            let c1_lb = &cycle1_cursors[large_b];
+            let expected_total_objs: u64 =
+                cycle1_cursors.values().map(|c| c.observed_objects).sum();
+            let expected_total_bytes: u64 = cycle1_cursors.values().map(|c| c.observed_bytes).sum();
+            cycle1_completed_observed_ok = la.state
+                == BucketUsageProjectionState::CompletedObserved
+                && !la.initial_scan
+                && la.completed_sweep_gen == 1
+                && la.displayed_objects == c1_la.observed_objects
+                && la.displayed_bytes == c1_la.observed_bytes
+                && lb.state == BucketUsageProjectionState::CompletedObserved
+                && !lb.initial_scan
+                && lb.displayed_objects == c1_lb.observed_objects;
+            cycle1_server_info_ok = !info.initial_scan
+                && info.error.is_none()
+                && info.buckets_complete == bucket_names.len()
+                && info.total_objects == expected_total_objs
+                && info.total_bytes == expected_total_bytes;
+            break;
+        }
+    }
+    tracker.certify_and_persist_v2(&cluster).await;
+    let cycle1_large_a_objs = tracker.buckets[large_a].displayed_objects;
+    let cycle1_large_a_bytes = tracker.buckets[large_a].displayed_bytes;
+    trace.push(format!(
+        "c1_done:large_a_objs={cycle1_large_a_objs}:large_a_bytes={cycle1_large_a_bytes}"
+    ));
+
+    // -----------------------------------------------------------------------
+    // Cycle 2: Deliberate object deletions + ILM expirations + continuous writes,
+    //          plus mid-sweep Leader Handoff!
+    // -----------------------------------------------------------------------
+    // Delete 10 objects + expire via unversioned/ILM deletes on `large_a` so Cycle 2
+    // full count distinctly drops below Cycle 1 even with concurrent live writes.
+    let del_keys: Vec<String> = live_sizes[large_a].keys().take(10).cloned().collect();
+    for k in del_keys {
+        cluster
+            .delete_object(&nodes[0], large_a, &k)
+            .await
+            .expect("delete/ILM expire on large_a");
+        live_sizes.get_mut(large_a).expect("large_a").remove(&k);
+        ops += 1;
+    }
+
+    let mut cycle2_cursors = build_cursors(2, &live_sizes);
+    let mut cycle2_never_regressed = true;
+    let mut leader_handoff_ok = false;
+    let mut cycle2_updated_exact = false;
+
+    for tick in 0..16usize {
+        fg_write_pulse(&cluster, &mut live_sizes, &mut ops, false).await;
+        cluster.clock.advance(Duration::from_secs(2));
+        for b in bucket_names {
+            let cursor = cycle2_cursors.get_mut(b).expect("cursor");
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[leader_idx],
+                b,
+                incarnations[b],
+                leader_epoch,
+                1,
+                cursor,
+                &mut tracker,
+                &mut ops,
+            )
+            .await
+            .expect("cycle 2 sweep step");
+        }
+
+        if !cycle2_cursors[large_a].finished {
+            let info = tracker.server_info();
+            let la = &info.per_bucket[large_a];
+            // Must NEVER regress to InitialPartial or partial running checkpoint counts!
+            let holds = la.state == BucketUsageProjectionState::Certified
+                && la.is_carried()
+                && !la.initial_scan
+                && la.displayed_objects == cycle1_large_a_objs
+                && la.displayed_bytes == cycle1_large_a_bytes
+                && !info.initial_scan
+                && info.error.is_none();
+            cycle2_never_regressed &= holds;
+        }
+
+        // Inject real leader handoff after tick 0 while large_a is partway through Cycle 2!
+        if tick == 0 {
+            let old_epoch = leader_epoch;
+            let new_leader_idx = if nodes.len() > 1 { 1 } else { 0 };
+            if nodes.len() > 1 {
+                cluster.crash_node(&nodes[leader_idx]);
+                // Let old leader lease TTL (5s) expire cleanly on SimClock.
+                cluster.clock.advance(Duration::from_secs(6));
+            } else {
+                cluster
+                    .lock_client(&nodes[leader_idx])
+                    .release(&leader_lease)
+                    .await;
+                cluster.restart_node(&nodes[leader_idx]);
+            }
+            leader_idx = new_leader_idx;
+            leader_epoch += 1;
+            leader_lease = cluster
+                .lock_client(&nodes[leader_idx])
+                .acquire(
+                    SCANNER_LEADER_LOCK_RESOURCE,
+                    &nodes[leader_idx],
+                    5_000,
+                    false,
+                )
+                .await
+                .expect("new leader acquires scanner-leader lock");
+
+            let mut reloaded = ClusterUsageProjectionTracker::load_from_durable_v2(
+                &cluster,
+                &nodes[leader_idx],
+                leader_epoch,
+            )
+            .expect("reload durable .usage.v2.json on leader handoff");
+
+            // Stale leader epoch observation MUST be fenced out!
+            let stale_fenced = matches!(
+                reloaded.record_source_partial(
+                    large_a,
+                    incarnations[large_a],
+                    2,
+                    old_epoch,
+                    1,
+                    100,
+                ),
+                Err(UsageObservationFenced::StaleLeaderEpoch { .. })
+            );
+            let post_handoff_info = reloaded.server_info();
+            let preserved = !post_handoff_info.initial_scan
+                && post_handoff_info.error.is_none()
+                && post_handoff_info.per_bucket[large_a].displayed_objects == cycle1_large_a_objs
+                && post_handoff_info.per_bucket[large_a].state
+                    == BucketUsageProjectionState::Certified;
+            leader_handoff_ok = stale_fenced && preserved;
+            tracker = reloaded;
+            // New leader starts Cycle 2 sweep fresh from SATB snapshot at new epoch,
+            // continuing to carry Cycle 1 certified counts until Cycle 2 hits 100% EOF!
+            cycle2_cursors = build_cursors(2, &live_sizes);
+            if nodes.len() > 1 {
+                cluster.restart_node(&nodes[0]);
+            }
+            trace.push(format!(
+                "leader_handoff:new_leader={}:epoch={leader_epoch}:fenced={stale_fenced}",
+                nodes[leader_idx]
+            ));
+        }
+
+        if cycle2_cursors.values().all(|c| c.finished) {
+            let info = tracker.server_info();
+            let la = &info.per_bucket[large_a];
+            let c2_la = &cycle2_cursors[large_a];
+            cycle2_updated_exact = la.state == BucketUsageProjectionState::CompletedObserved
+                && !la.initial_scan
+                && la.completed_sweep_gen == 2
+                && la.displayed_objects == c2_la.observed_objects
+                && la.displayed_bytes == c2_la.observed_bytes
+                && la.displayed_objects != cycle1_large_a_objs
+                && info.error.is_none();
+            break;
+        }
+    }
+    tracker.certify_and_persist_v2(&cluster).await;
+    let cycle2_large_a_objs = tracker.buckets[large_a].displayed_objects;
+    let cycle2_large_a_bytes = tracker.buckets[large_a].displayed_bytes;
+    trace.push(format!(
+        "c2_done:large_a_objs={cycle2_large_a_objs}:large_a_bytes={cycle2_large_a_bytes}"
+    ));
+
+    // -----------------------------------------------------------------------
+    // Cycle 3: Third consecutive completed cycle under continuous writes.
+    // -----------------------------------------------------------------------
+    let mut cycle3_cursors = build_cursors(3, &live_sizes);
+    let mut cycle3_never_regressed = true;
+    let mut cycle3_completed_ok = false;
+
+    for _tick in 0..16usize {
+        fg_write_pulse(&cluster, &mut live_sizes, &mut ops, true).await;
+        cluster.clock.advance(Duration::from_secs(2));
+        for b in bucket_names {
+            let cursor = cycle3_cursors.get_mut(b).expect("cursor");
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[leader_idx],
+                b,
+                incarnations[b],
+                leader_epoch,
+                1,
+                cursor,
+                &mut tracker,
+                &mut ops,
+            )
+            .await
+            .expect("cycle 3 sweep step");
+        }
+
+        if !cycle3_cursors[large_a].finished {
+            let info = tracker.server_info();
+            let la = &info.per_bucket[large_a];
+            let holds = la.state == BucketUsageProjectionState::Certified
+                && la.is_carried()
+                && !la.initial_scan
+                && la.displayed_objects == cycle2_large_a_objs
+                && la.displayed_bytes == cycle2_large_a_bytes
+                && !info.initial_scan
+                && info.error.is_none();
+            cycle3_never_regressed &= holds;
+        }
+
+        if cycle3_cursors.values().all(|c| c.finished) {
+            let info = tracker.server_info();
+            let la = &info.per_bucket[large_a];
+            let c3_la = &cycle3_cursors[large_a];
+            let expected_total_objs: u64 =
+                cycle3_cursors.values().map(|c| c.observed_objects).sum();
+            let expected_total_bytes: u64 = cycle3_cursors.values().map(|c| c.observed_bytes).sum();
+            cycle3_completed_ok = la.state == BucketUsageProjectionState::CompletedObserved
+                && !la.initial_scan
+                && la.completed_sweep_gen == 3
+                && la.displayed_objects == c3_la.observed_objects
+                && la.displayed_bytes == c3_la.observed_bytes
+                && !info.initial_scan
+                && info.error.is_none()
+                && info.total_objects == expected_total_objs
+                && info.total_bytes == expected_total_bytes;
+            break;
+        }
+    }
+    tracker.certify_and_persist_v2(&cluster).await;
+    trace.push(format!(
+        "c3_done:large_a_objs={}:total_objs={}",
+        tracker.buckets[large_a].displayed_objects,
+        tracker.server_info().total_objects
+    ));
+
+    // -----------------------------------------------------------------------
+    // 4. Bucket Delete + Recreate with New Incarnation UUID:
+    //    Old observations are fenced out, recreated bucket restarts at
+    //    InitialPartial while sibling buckets stay Certified, then converges.
+    // -----------------------------------------------------------------------
+    let old_incarnation_b = incarnations[large_b];
+    let lb_keys: Vec<String> = live_sizes[large_b].keys().cloned().collect();
+    for k in lb_keys {
+        cluster
+            .delete_object_unversioned_absence(&nodes[leader_idx], large_b, &k)
+            .await
+            .expect("delete large_b object before bucket delete");
+        ops += 1;
+    }
+    let del_outcome = cluster
+        .delete_bucket(&nodes[leader_idx], large_b)
+        .await
+        .expect("delete_bucket large_b");
+    let bucket_deleted = matches!(del_outcome, crate::ecstore::DeleteBucketOutcome::Deleted);
+
+    let new_incarnation_b = rng.gen_uuid_v4();
+    assert_ne!(old_incarnation_b, new_incarnation_b);
+    incarnations.insert(large_b.to_string(), new_incarnation_b);
+    live_sizes.insert(large_b.to_string(), BTreeMap::new());
+    for i in 0..8usize {
+        let set_idx = i % num_source_sets;
+        let key = format!("set-{set_idx}/reborn-{i:03}");
+        let mut payload = vec![0u8; 512 + i * 32];
+        rng.fill_bytes(&mut payload);
+        cluster
+            .put_object(
+                &nodes[leader_idx],
+                large_b,
+                &key,
+                &payload,
+                PutConditions::default(),
+            )
+            .await
+            .expect("seed recreated large_b");
+        live_sizes
+            .get_mut(large_b)
+            .expect("large_b")
+            .insert(key, payload.len() as u64);
+        ops += 1;
+    }
+
+    tracker.recreate_bucket(large_b, new_incarnation_b, num_source_sets);
+    let stale_partial_fenced = matches!(
+        tracker.record_source_partial(large_b, old_incarnation_b, 1, leader_epoch, 99, 99_999),
+        Err(UsageObservationFenced::IncarnationMismatch { .. })
+    );
+    let stale_eof_fenced = matches!(
+        tracker.record_source_eof(large_b, old_incarnation_b, 1, leader_epoch, 0),
+        Err(UsageObservationFenced::IncarnationMismatch { .. })
+    );
+
+    let mut recreated_cursor = BucketSweepCursor::snapshot_from_cluster(
+        1,
+        num_source_sets,
+        live_sizes[large_b]
+            .keys()
+            .map(|k| (source_set_for_key(k, num_source_sets), k.clone())),
+    );
+    // Tick 1 on recreated bucket: must enter InitialPartial while large_a stays Certified!
+    step_bucket_sweep_quantum(
+        &cluster,
+        &nodes[leader_idx],
+        large_b,
+        new_incarnation_b,
+        leader_epoch,
+        1,
+        &mut recreated_cursor,
+        &mut tracker,
+        &mut ops,
+    )
+    .await
+    .expect("recreated bucket tick 1");
+    let mid_recreate_info = tracker.server_info();
+    let recreated_started_initial_partial = mid_recreate_info.per_bucket[large_b].state
+        == BucketUsageProjectionState::InitialPartial
+        && mid_recreate_info.per_bucket[large_b].initial_scan
+        && mid_recreate_info.per_bucket[large_b].completed_sweep_gen == 0
+        && mid_recreate_info.per_bucket[large_a].state == BucketUsageProjectionState::Certified
+        && mid_recreate_info.initial_scan
+        && mid_recreate_info.error.as_deref() == Some("data usage snapshot unavailable");
+
+    while !recreated_cursor.finished {
+        step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[leader_idx],
+            large_b,
+            new_incarnation_b,
+            leader_epoch,
+            1,
+            &mut recreated_cursor,
+            &mut tracker,
+            &mut ops,
+        )
+        .await
+        .expect("recreated bucket finish");
+    }
+    tracker.certify_and_persist_v2(&cluster).await;
+    let final_info = tracker.server_info();
+    let recreated_converged = final_info.per_bucket[large_b].state
+        == BucketUsageProjectionState::Certified
+        && !final_info.per_bucket[large_b].initial_scan
+        && final_info.per_bucket[large_b].completed_sweep_gen == 1
+        && final_info.per_bucket[large_b].displayed_objects == recreated_cursor.observed_objects
+        && final_info.per_bucket[large_b].displayed_bytes == recreated_cursor.observed_bytes
+        && !final_info.initial_scan
+        && final_info.error.is_none();
+
+    cluster
+        .lock_client(&nodes[leader_idx])
+        .release(&leader_lease)
+        .await;
+
+    let recreate_fencing_ok = bucket_deleted
+        && stale_partial_fenced
+        && stale_eof_fenced
+        && recreated_started_initial_partial
+        && recreated_converged;
+
+    probes.always(
+        "continuous_usage.cycle1_initial_partial_before_full_eof",
+        saw_unmeasured_initially && cycle1_large_initial_partial_ok,
+        json!({"unmeasured": saw_unmeasured_initially, "initial_partial": cycle1_large_initial_partial_ok}),
+    );
+    probes.always(
+        "continuous_usage.cycle1_completed_observed_and_server_info_available",
+        cycle1_completed_observed_ok && cycle1_server_info_ok,
+        json!({"completed_observed": cycle1_completed_observed_ok, "server_info_ok": cycle1_server_info_ok}),
+    );
+    probes.always(
+        "continuous_usage.cycles2_3_never_regress_to_initial_partial_or_partial_counts",
+        cycle2_never_regressed && cycle3_never_regressed && cycle3_completed_ok,
+        json!({"c2_no_regress": cycle2_never_regressed, "c3_no_regress": cycle3_never_regressed, "c3_ok": cycle3_completed_ok}),
+    );
+    probes.always(
+        "continuous_usage.leader_handoff_preserves_certified_floor_and_fences_stale_epoch",
+        leader_handoff_ok,
+        json!({"leader_handoff_ok": leader_handoff_ok}),
+    );
+    probes.always(
+        "continuous_usage.completed_sweep_updates_exact_count_after_deletes_and_ilm",
+        cycle2_updated_exact && cycle3_completed_ok,
+        json!({"c1_objs": cycle1_large_a_objs, "c2_objs": cycle2_large_a_objs}),
+    );
+    probes.always(
+        "continuous_usage.bucket_recreate_new_incarnation_fences_old_and_restarts_initial_partial",
+        recreate_fencing_ok,
+        json!({"bucket_deleted": bucket_deleted, "stale_fenced": stale_partial_fenced && stale_eof_fenced, "recreated_ok": recreated_converged}),
+    );
+
+    if !(saw_unmeasured_initially
+        && cycle1_large_initial_partial_ok
+        && cycle1_completed_observed_ok
+        && cycle1_server_info_ok
+        && cycle2_never_regressed
+        && leader_handoff_ok
+        && cycle2_updated_exact
+        && cycle3_never_regressed
+        && cycle3_completed_ok
+        && recreate_fencing_ok)
+    {
+        oracle.record_violation(
+            "scanner_continuous_write_usage_convergence",
+            "usage.v2",
+            format!(
+                "continuous-write 4-state usage projection failed: unmeasured={saw_unmeasured_initially}, c1_partial={cycle1_large_initial_partial_ok}, c1_obs={cycle1_completed_observed_ok}, c1_info={cycle1_server_info_ok}, c2_no_reg={cycle2_never_regressed}, handoff={leader_handoff_ok}, c2_upd={cycle2_updated_exact}, c3_no_reg={cycle3_never_regressed}, c3_ok={cycle3_completed_ok}, recreate={recreate_fencing_ok} (del={bucket_deleted}, start_partial={recreated_started_initial_partial}, conv={recreated_converged})"
+            ),
+        );
+    }
+
+    ops
+}
+
+#[cfg(test)]
+mod continuous_write_usage_tests {
+    use super::*;
+    use crate::topology::TopologyKind;
+
+    #[test]
+    fn four_state_projection_transitions_never_regress_and_fence_incarnation_and_epoch() {
+        let rng = SimRng::from_seed(10810);
+        let inc1 = rng.gen_uuid_v4();
+        let inc2 = rng.gen_uuid_v4();
+        assert_ne!(inc1, inc2);
+
+        let mut tracker = ClusterUsageProjectionTracker::new("node-0", 1);
+        tracker.ensure_bucket("large", inc1, 4);
+
+        // 1. Unmeasured before any checkpoint.
+        assert_eq!(
+            tracker.buckets["large"].state,
+            BucketUsageProjectionState::Unmeasured
+        );
+        assert!(tracker.server_info().initial_scan);
+        assert_eq!(
+            tracker.server_info().error.as_deref(),
+            Some("data usage snapshot unavailable")
+        );
+
+        // 2. Partial progress + <100% source sets stay InitialPartial.
+        tracker
+            .record_source_partial("large", inc1, 1, 1, 10, 1024)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc1, 1, 1, 0).unwrap());
+        assert_eq!(
+            tracker.buckets["large"].state,
+            BucketUsageProjectionState::InitialPartial
+        );
+        assert!(tracker.buckets["large"].initial_scan);
+
+        // 3. Remaining source sets reach 100% EOF -> CompletedObserved (`initial_scan = false`).
+        tracker
+            .record_source_partial("large", inc1, 1, 1, 30, 3072)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc1, 1, 1, 1).unwrap());
+        assert!(!tracker.record_source_eof("large", inc1, 1, 1, 2).unwrap());
+        assert!(tracker.record_source_eof("large", inc1, 1, 1, 3).unwrap());
+        assert_eq!(
+            tracker.buckets["large"].state,
+            BucketUsageProjectionState::CompletedObserved
+        );
+        assert!(!tracker.buckets["large"].initial_scan);
+        assert_eq!(tracker.buckets["large"].completed_sweep_gen, 1);
+        assert_eq!(tracker.buckets["large"].displayed_objects, 40);
+        assert_eq!(tracker.buckets["large"].displayed_bytes, 4096);
+        assert!(tracker.server_info().error.is_none());
+
+        // 4. Promote to Certified, then start Cycle 2 partial sweep: must stay Certified (carried)
+        //    and NEVER regress displayed_objects to partial count (5)!
+        tracker.buckets.get_mut("large").unwrap().certify();
+        tracker
+            .record_source_partial("large", inc1, 2, 1, 5, 512)
+            .unwrap();
+        assert_eq!(
+            tracker.buckets["large"].state,
+            BucketUsageProjectionState::Certified
+        );
+        assert!(tracker.buckets["large"].is_carried());
+        assert!(!tracker.buckets["large"].initial_scan);
+        assert_eq!(tracker.buckets["large"].displayed_objects, 40);
+        assert_eq!(tracker.buckets["large"].displayed_bytes, 4096);
+        assert!(tracker.server_info().error.is_none());
+
+        // 5. Complete Cycle 2 after deletions (only 25 objects observed) -> exact update to 25.
+        tracker
+            .record_source_partial("large", inc1, 2, 1, 20, 2048)
+            .unwrap();
+        for s in 0..3 {
+            assert!(!tracker.record_source_eof("large", inc1, 2, 1, s).unwrap());
+        }
+        assert!(tracker.record_source_eof("large", inc1, 2, 1, 3).unwrap());
+        assert_eq!(
+            tracker.buckets["large"].state,
+            BucketUsageProjectionState::CompletedObserved
+        );
+        assert_eq!(tracker.buckets["large"].completed_sweep_gen, 2);
+        assert_eq!(tracker.buckets["large"].displayed_objects, 25);
+
+        // 6. Stale sweep gen and stale leader epoch are fenced out.
+        assert!(matches!(
+            tracker.record_source_partial("large", inc1, 1, 1, 99, 999),
+            Err(UsageObservationFenced::StaleSweepGen { .. })
+        ));
+        tracker.leader_epoch = 2;
+        assert!(matches!(
+            tracker.record_source_partial("large", inc1, 3, 1, 1, 10),
+            Err(UsageObservationFenced::StaleLeaderEpoch { .. })
+        ));
+
+        // 7. Recreate bucket with new incarnation UUID fences old observations and starts Unmeasured -> InitialPartial.
+        tracker.recreate_bucket("large", inc2, 4);
+        assert_eq!(
+            tracker.buckets["large"].state,
+            BucketUsageProjectionState::Unmeasured
+        );
+        assert!(matches!(
+            tracker.record_source_partial("large", inc1, 3, 2, 99, 999),
+            Err(UsageObservationFenced::IncarnationMismatch { .. })
+        ));
+        tracker
+            .record_source_partial("large", inc2, 1, 2, 3, 300)
+            .unwrap();
+        assert_eq!(
+            tracker.buckets["large"].state,
+            BucketUsageProjectionState::InitialPartial
+        );
+        assert_eq!(tracker.buckets["large"].displayed_objects, 3);
+    }
+
+    #[test]
+    fn delayed_partial_and_eof_from_older_uncompleted_gen_same_epoch_are_rejected() {
+        let rng = SimRng::from_seed(10811);
+        let inc = rng.gen_uuid_v4();
+        let mut tracker = ClusterUsageProjectionTracker::new("node-0", 1);
+        tracker.ensure_bucket("large", inc, 4);
+
+        // Start uncompleted gen 1, then advance to gen 2 on the same leader epoch (1).
+        tracker
+            .record_source_partial("large", inc, 1, 1, 10, 1000)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 1, 1, 0).unwrap());
+
+        tracker
+            .record_source_partial("large", inc, 2, 1, 5, 500)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 2, 1, 0).unwrap());
+        let snapshot_gen2 = tracker.buckets["large"].clone();
+
+        // Delayed partial and EOFs from uncompleted gen 1 (same epoch 1) must be rejected
+        // without mutating gen 2's partial counters or completed_source_sets.
+        assert_eq!(
+            tracker.record_source_partial("large", inc, 1, 1, 99, 99_999),
+            Err(UsageObservationFenced::StaleSweepGen {
+                current_completed: 0,
+                current_active: 2,
+                observed: 1,
+            })
+        );
+        for stale_set in 1..4 {
+            assert_eq!(
+                tracker.record_source_eof("large", inc, 1, 1, stale_set),
+                Err(UsageObservationFenced::StaleSweepGen {
+                    current_completed: 0,
+                    current_active: 2,
+                    observed: 1,
+                })
+            );
+        }
+        assert_eq!(tracker.buckets["large"], snapshot_gen2);
+
+        // Gen 2 completes only once its own source sets 1..4 reach EOF.
+        tracker
+            .record_source_partial("large", inc, 2, 1, 7, 700)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 2, 1, 1).unwrap());
+        assert!(!tracker.record_source_eof("large", inc, 2, 1, 2).unwrap());
+        assert!(tracker.record_source_eof("large", inc, 2, 1, 3).unwrap());
+        assert_eq!(tracker.buckets["large"].completed_sweep_gen, 2);
+        assert_eq!(tracker.buckets["large"].displayed_objects, 12);
+        assert_eq!(tracker.buckets["large"].displayed_bytes, 1200);
+
+        // Certify gen 2, start uncompleted gen 3, then advance to gen 4 (same epoch 1).
+        tracker.buckets.get_mut("large").unwrap().certify();
+        tracker
+            .record_source_partial("large", inc, 3, 1, 4, 400)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 3, 1, 0).unwrap());
+        tracker
+            .record_source_partial("large", inc, 4, 1, 6, 600)
+            .unwrap();
+        assert!(!tracker.record_source_eof("large", inc, 4, 1, 1).unwrap());
+        let snapshot_gen4 = tracker.buckets["large"].clone();
+
+        // Delayed partial/EOF from uncompleted gen 3 (same epoch 1) and even a higher epoch
+        // must not mutate gen 4's counters, EOF set, or leader_epoch.
+        assert_eq!(
+            tracker.record_source_partial("large", inc, 3, 1, 50, 50_000),
+            Err(UsageObservationFenced::StaleSweepGen {
+                current_completed: 2,
+                current_active: 4,
+                observed: 3,
+            })
+        );
+        assert_eq!(
+            tracker.record_source_partial("large", inc, 3, 2, 50, 50_000),
+            Err(UsageObservationFenced::StaleSweepGen {
+                current_completed: 2,
+                current_active: 4,
+                observed: 3,
+            })
+        );
+        for stale_set in [0, 2, 3] {
+            assert_eq!(
+                tracker.record_source_eof("large", inc, 3, 1, stale_set),
+                Err(UsageObservationFenced::StaleSweepGen {
+                    current_completed: 2,
+                    current_active: 4,
+                    observed: 3,
+                })
+            );
+        }
+        assert_eq!(tracker.buckets["large"], snapshot_gen4);
+
+        // Gen 4 finishes strictly from its own remaining EOFs (0, 2, 3).
+        assert!(!tracker.record_source_eof("large", inc, 4, 1, 0).unwrap());
+        assert!(!tracker.record_source_eof("large", inc, 4, 1, 2).unwrap());
+        assert!(tracker.record_source_eof("large", inc, 4, 1, 3).unwrap());
+        assert_eq!(tracker.buckets["large"].completed_sweep_gen, 4);
+        assert_eq!(tracker.buckets["large"].displayed_objects, 6);
+        assert_eq!(tracker.buckets["large"].displayed_bytes, 600);
+    }
+
+    async fn seed_four_set_bucket(
+        cluster: &SimCluster,
+        via_node: &str,
+        bucket: &str,
+        seed: u64,
+    ) -> (Uuid, BTreeMap<String, u64>) {
+        let rng = SimRng::from_seed(seed);
+        let inc = rng.gen_uuid_v4();
+        let mut sizes = BTreeMap::new();
+        for i in 0..4usize {
+            let key = format!("set-{i}/obj-{i:02}");
+            let mut payload = vec![0u8; 256 + i * 64];
+            rng.fill_bytes(&mut payload);
+            cluster
+                .put_object(via_node, bucket, &key, &payload, PutConditions::default())
+                .await
+                .expect("seed object");
+            sizes.insert(key, payload.len() as u64);
+        }
+        (inc, sizes)
+    }
+
+    fn set_all_drive_faults(cluster: &SimCluster, config: &DiskFaultConfig) {
+        for env in cluster.nodes.values() {
+            for disk in &env.disks {
+                disk.set_faults(config.clone());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_recovers_from_transient_metadata_read_timeout_and_converges() {
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10961);
+        let bucket = "meta-timeout-recover";
+        let (inc, sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10961).await;
+        let expected_bytes: u64 = sizes.values().sum();
+
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut ops = 0u64;
+        let start = cluster.clock.global_instant();
+
+        // Inject transient drive read faults for the first 2 attempts on `set-1/obj-01`
+        // so `head_object` genuinely returns `ReadQuorumNotMet` before recovering on attempt 2.
+        let finished = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            bucket,
+            inc,
+            1,
+            1,
+            &mut cursor,
+            &mut tracker,
+            &mut ops,
+            async |key, attempt| {
+                let inject = key == "set-1/obj-01" && attempt < SWEEP_META_READ_MAX_RETRIES;
+                let fault = if inject {
+                    DiskFaultConfig {
+                        read_error_prob: 1.0,
+                        ..Default::default()
+                    }
+                } else {
+                    DiskFaultConfig::default()
+                };
+                set_all_drive_faults(&cluster, &fault);
+                let res = cluster.head_object(&nodes[0], bucket, key).await;
+                if inject {
+                    assert!(matches!(res, Err(StoreError::ReadQuorumNotMet { .. })));
+                    set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+                }
+                res
+            },
+        )
+        .await
+        .expect("transient metadata read timeout must recover within retry budget");
+
+        assert!(finished);
+        assert!(cursor.finished);
+        assert_eq!(ops, 4 + SWEEP_META_READ_MAX_RETRIES as u64);
+        assert_eq!(
+            cluster
+                .clock
+                .global_instant()
+                .saturating_duration_since(start),
+            SWEEP_META_RETRY_BACKOFF * SWEEP_META_READ_MAX_RETRIES as u32
+        );
+        let proj = &tracker.buckets[bucket];
+        assert_eq!(proj.state, BucketUsageProjectionState::CompletedObserved);
+        assert_eq!(proj.completed_sweep_gen, 1);
+        assert_eq!(proj.displayed_objects, 4);
+        assert_eq!(proj.displayed_bytes, expected_bytes);
+        assert!(!tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_none());
+    }
+
+    #[tokio::test]
+    async fn sweep_fails_uncertified_on_exhausted_transient_and_permanent_read_errors() {
+        // (a) Exhausted transient read error keeps Cycle 1 uncertified and preserves Cycle 1 floor on Cycle 2.
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10962);
+        let bucket = "meta-timeout-exhausted";
+        let (inc, sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10962).await;
+        let expected_bytes: u64 = sizes.values().sum();
+
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut c1_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut ops = 0u64;
+
+        let err = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c1_cursor,
+            &mut tracker,
+            &mut ops,
+            async |key, _attempt| {
+                if key == "set-1/obj-01" {
+                    set_all_drive_faults(
+                        &cluster,
+                        &DiskFaultConfig {
+                            read_error_prob: 1.0,
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+                }
+                cluster.head_object(&nodes[0], bucket, key).await
+            },
+        )
+        .await
+        .expect_err("exhausted transient read error must fail the sweep");
+        set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+
+        assert!(matches!(
+            err,
+            BucketSweepError::MetadataReadFailed {
+                ref key,
+                attempts,
+                transient: true,
+                ..
+            } if key == "set-1/obj-01" && attempts == SWEEP_META_READ_MAX_RETRIES + 1
+        ));
+        assert!(!c1_cursor.finished);
+        assert_eq!(
+            c1_cursor.set_queues[1].front().map(String::as_str),
+            Some("set-1/obj-01")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        let c1_proj = &tracker.buckets[bucket];
+        assert_eq!(c1_proj.state, BucketUsageProjectionState::InitialPartial);
+        assert_eq!(c1_proj.completed_sweep_gen, 0);
+        assert!(tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_some());
+
+        // Complete Cycle 1 once drives recover, certify it, then ensure Cycle 2 failure
+        // keeps Cycle 1's certified total instead of certifying a reduced count.
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c1_cursor,
+                &mut tracker,
+                &mut ops,
+            )
+            .await
+            .expect("cycle 1 finishes after drives recover")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(tracker.buckets[bucket].completed_sweep_gen, 1);
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, expected_bytes);
+
+        let mut c2_cursor = BucketSweepCursor::snapshot_from_cluster(
+            2,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        set_all_drive_faults(
+            &cluster,
+            &DiskFaultConfig {
+                read_error_prob: 1.0,
+                ..Default::default()
+            },
+        );
+        let c2_err = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut ops,
+        )
+        .await
+        .expect_err("persistent drive failure on cycle 2 must fail the sweep");
+        set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+        assert!(matches!(
+            c2_err,
+            BucketSweepError::MetadataReadFailed {
+                attempts,
+                transient: true,
+                ..
+            } if attempts == SWEEP_META_READ_MAX_RETRIES + 1
+        ));
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert!(!c2_cursor.finished);
+        assert_eq!(tracker.buckets[bucket].completed_sweep_gen, 1);
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, expected_bytes);
+
+        // (b) Permanent non-absence read error fails fast without retry and stays uncertified.
+        let perm_bucket = "meta-permanent-error";
+        let (perm_inc, perm_sizes) =
+            seed_four_set_bucket(&cluster, &nodes[0], perm_bucket, 10963).await;
+        tracker.ensure_bucket(perm_bucket, perm_inc, 4);
+        let mut perm_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            perm_sizes
+                .keys()
+                .map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut perm_ops = 0u64;
+        let perm_err = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            perm_bucket,
+            perm_inc,
+            1,
+            1,
+            &mut perm_cursor,
+            &mut tracker,
+            &mut perm_ops,
+            async |key, _attempt| {
+                if key == "set-1/obj-01" {
+                    return Err(StoreError::UnrecoverableBitrot {
+                        healthy: 1,
+                        required: 3,
+                        corrupted: 3,
+                    });
+                }
+                cluster.head_object(&nodes[0], perm_bucket, key).await
+            },
+        )
+        .await
+        .expect_err("permanent metadata read error must abort the sweep");
+        assert!(matches!(
+            perm_err,
+            BucketSweepError::MetadataReadFailed {
+                ref key,
+                attempts: 1,
+                transient: false,
+                ..
+            } if key == "set-1/obj-01"
+        ));
+        assert_eq!(perm_ops, 2);
+        assert!(!perm_cursor.finished);
+        assert_eq!(
+            perm_cursor.set_queues[1].front().map(String::as_str),
+            Some("set-1/obj-01")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(
+            tracker.buckets[perm_bucket].state,
+            BucketUsageProjectionState::InitialPartial
+        );
+        assert_eq!(tracker.buckets[perm_bucket].completed_sweep_gen, 0);
+        assert!(tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_some());
+    }
+
+    #[tokio::test]
+    async fn sweep_absent_object_control_converges_cleanly_after_deletion() {
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10964);
+        let bucket = "meta-absent-control";
+        let (inc, mut sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10964).await;
+
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut c1_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut ops = 0u64;
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c1_cursor,
+                &mut tracker,
+                &mut ops,
+            )
+            .await
+            .expect("cycle 1 completes cleanly")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+
+        // Snapshot includes `set-1/obj-01`, which is genuinely deleted before stat.
+        let mut c2_cursor = BucketSweepCursor::snapshot_from_cluster(
+            2,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        cluster
+            .delete_object(&nodes[0], bucket, "set-1/obj-01")
+            .await
+            .expect("delete object");
+        sizes.remove("set-1/obj-01");
+        let expected_bytes: u64 = sizes.values().sum();
+        assert!(matches!(
+            cluster.head_object(&nodes[0], bucket, "set-1/obj-01").await,
+            Err(StoreError::NotFound(_))
+        ));
+
+        let mut c2_ops = 0u64;
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c2_cursor,
+                &mut tracker,
+                &mut c2_ops,
+            )
+            .await
+            .expect("genuine deletion must converge cleanly without retry")
+        );
+        assert_eq!(c2_ops, 4);
+        let proj = &tracker.buckets[bucket];
+        assert_eq!(proj.state, BucketUsageProjectionState::CompletedObserved);
+        assert_eq!(proj.completed_sweep_gen, 2);
+        assert_eq!(proj.displayed_objects, 3);
+        assert_eq!(proj.displayed_bytes, expected_bytes);
+        assert!(!tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_none());
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(
+            tracker.buckets[bucket].state,
+            BucketUsageProjectionState::Certified
+        );
+    }
+
+    #[tokio::test]
+    async fn later_sweep_resume_after_retry_exhaustion_preserves_baseline_and_counts_once() {
+        let topo = TopologyKind::FourByFour.spec();
+        let nodes = topo.node_ids();
+        let cluster = SimCluster::new(topo, 10965);
+        let bucket = "later-sweep-resume";
+        let (inc, mut sizes) = seed_four_set_bucket(&cluster, &nodes[0], bucket, 10965).await;
+        let baseline_bytes: u64 = sizes.values().sum();
+
+        // Complete and certify initial Cycle 1 baseline (4 objects, 1 per source set).
+        let mut tracker = ClusterUsageProjectionTracker::new(&nodes[0], 1);
+        tracker.ensure_bucket(bucket, inc, 4);
+        let mut c1_cursor = BucketSweepCursor::snapshot_from_cluster(
+            1,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut c1_ops = 0u64;
+        assert!(
+            step_bucket_sweep_quantum(
+                &cluster,
+                &nodes[0],
+                bucket,
+                inc,
+                1,
+                1,
+                &mut c1_cursor,
+                &mut tracker,
+                &mut c1_ops,
+            )
+            .await
+            .expect("cycle 1 baseline completes cleanly")
+        );
+        tracker.certify_and_persist_v2(&cluster).await;
+        assert_eq!(
+            tracker.buckets[bucket].state,
+            BucketUsageProjectionState::Certified
+        );
+        assert_eq!(tracker.buckets[bucket].completed_sweep_gen, 1);
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, baseline_bytes);
+
+        // Add 5 new objects so Cycle 2 has 2 objects in sets 0..3 and 3 objects in set 3 (9 total).
+        let rng = SimRng::from_seed(10966);
+        for (set_idx, name, sz) in [
+            (0usize, "new-00", 600usize),
+            (1, "new-01", 673),
+            (2, "new-02", 746),
+            (3, "new-03", 819),
+            (3, "extra-03", 892),
+        ] {
+            let key = format!("set-{set_idx}/{name}");
+            let mut payload = vec![0u8; sz];
+            rng.fill_bytes(&mut payload);
+            cluster
+                .put_object(&nodes[0], bucket, &key, &payload, PutConditions::default())
+                .await
+                .expect("seed cycle 2 object");
+            sizes.insert(key, payload.len() as u64);
+        }
+        let expected_c2_bytes: u64 = sizes.values().sum();
+        assert_eq!(sizes.len(), 9);
+
+        let mut c2_cursor = BucketSweepCursor::snapshot_from_cluster(
+            2,
+            4,
+            sizes.keys().map(|k| (source_set_for_key(k, 4), k.clone())),
+        );
+        let mut c2_ops = 0u64;
+
+        // Tick 1 (healthy): observe 1 object from each set (4 observed, 0 EOFs).
+        let tick1_done = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+        )
+        .await
+        .expect("cycle 2 tick 1 succeeds");
+        assert!(!tick1_done);
+        assert_eq!(c2_ops, 4);
+        assert_eq!(tracker.buckets[bucket].partial_objects, 4);
+        assert!(tracker.buckets[bucket].completed_source_sets.is_empty());
+        assert_eq!(tracker.buckets[bucket].displayed_objects, 4);
+        assert_eq!(tracker.buckets[bucket].displayed_bytes, baseline_bytes);
+        assert!(tracker.buckets[bucket].is_carried());
+
+        // Tick 2: sets 0 and 1 finish and report EOF (6 observed total, EOFs {0, 1}),
+        // then `set-2/obj-02` hits transient read faults and exhausts retries.
+        let err = step_bucket_sweep_quantum_with_head(
+            &cluster,
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+            async |key, _attempt| {
+                let inject = key == "set-2/obj-02";
+                let fault = if inject {
+                    DiskFaultConfig {
+                        read_error_prob: 1.0,
+                        ..Default::default()
+                    }
+                } else {
+                    DiskFaultConfig::default()
+                };
+                set_all_drive_faults(&cluster, &fault);
+                let res = cluster.head_object(&nodes[0], bucket, key).await;
+                if inject {
+                    assert!(matches!(res, Err(StoreError::ReadQuorumNotMet { .. })));
+                }
+                res
+            },
+        )
+        .await
+        .expect_err("exhausted transient read error must abort cycle 2 tick 2");
+        set_all_drive_faults(&cluster, &DiskFaultConfig::default());
+
+        assert!(matches!(
+            err,
+            BucketSweepError::MetadataReadFailed {
+                ref key,
+                attempts,
+                transient: true,
+                ..
+            } if key == "set-2/obj-02" && attempts == SWEEP_META_READ_MAX_RETRIES + 1
+        ));
+        assert!(!c2_cursor.finished);
+        assert_eq!(
+            c2_cursor.set_queues[2].front().map(String::as_str),
+            Some("set-2/obj-02")
+        );
+        assert_eq!(c2_ops, 4 + 2 + (SWEEP_META_READ_MAX_RETRIES as u64 + 1));
+
+        // Even after persist/certify attempt, Cycle 1 baseline stays intact while {0, 1} have EOF'd.
+        tracker.certify_and_persist_v2(&cluster).await;
+        let mid_fail = &tracker.buckets[bucket];
+        assert_eq!(mid_fail.state, BucketUsageProjectionState::Certified);
+        assert!(mid_fail.is_carried());
+        assert_eq!(mid_fail.completed_sweep_gen, 1);
+        assert_eq!(mid_fail.displayed_objects, 4);
+        assert_eq!(mid_fail.displayed_bytes, baseline_bytes);
+        assert_eq!(mid_fail.partial_objects, 6);
+        assert_eq!(mid_fail.completed_source_sets, BTreeSet::from([0, 1]));
+
+        // Resume Tick 3 after clearing faults: `set-2/obj-02` recovers (EOF 2) and `set-3/new-03`
+        // is observed (8 observed, 3 of 4 EOFs arrived). Baseline must STILL be retained.
+        let tick3_done = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+        )
+        .await
+        .expect("cycle 2 resume tick 3 succeeds");
+        assert!(!tick3_done);
+        let mid_resume = &tracker.buckets[bucket];
+        assert_eq!(mid_resume.state, BucketUsageProjectionState::Certified);
+        assert!(mid_resume.is_carried());
+        assert_eq!(mid_resume.completed_sweep_gen, 1);
+        assert_eq!(mid_resume.displayed_objects, 4);
+        assert_eq!(mid_resume.displayed_bytes, baseline_bytes);
+        assert_eq!(mid_resume.partial_objects, 8);
+        assert_eq!(mid_resume.completed_source_sets, BTreeSet::from([0, 1, 2]));
+
+        // Resume Tick 4: final object `set-3/obj-03` completes EOF 3; every object counted once.
+        let tick4_done = step_bucket_sweep_quantum(
+            &cluster,
+            &nodes[0],
+            bucket,
+            inc,
+            1,
+            1,
+            &mut c2_cursor,
+            &mut tracker,
+            &mut c2_ops,
+        )
+        .await
+        .expect("cycle 2 resume tick 4 completes");
+        assert!(tick4_done);
+        assert!(c2_cursor.finished);
+        assert_eq!(c2_cursor.observed_objects, 9);
+        assert_eq!(c2_cursor.observed_bytes, expected_c2_bytes);
+        assert_eq!(c2_ops, 9 + (SWEEP_META_READ_MAX_RETRIES as u64 + 1));
+
+        let done_proj = &tracker.buckets[bucket];
+        assert_eq!(
+            done_proj.state,
+            BucketUsageProjectionState::CompletedObserved
+        );
+        assert_eq!(done_proj.completed_sweep_gen, 2);
+        assert_eq!(done_proj.displayed_objects, 9);
+        assert_eq!(done_proj.displayed_bytes, expected_c2_bytes);
+        assert!(!tracker.server_info().initial_scan);
+        assert!(tracker.server_info().error.is_none());
+
+        tracker.certify_and_persist_v2(&cluster).await;
+        let final_proj = &tracker.buckets[bucket];
+        assert_eq!(final_proj.state, BucketUsageProjectionState::Certified);
+        assert!(!final_proj.is_carried());
+        assert_eq!(final_proj.displayed_objects, 9);
+        assert_eq!(final_proj.displayed_bytes, expected_c2_bytes);
+    }
+
+    #[tokio::test]
+    async fn continuous_write_scenario_runs_deterministically_across_topologies() {
+        for topo in [
+            TopologyKind::OneByOne,
+            TopologyKind::ThreeByTwo,
+            TopologyKind::FourByTwo,
+            TopologyKind::FourByFour,
+        ] {
+            let p1 = ProbeRegistry::new();
+            let mut o1 = ConsistencyOracle::new(p1.clone());
+            let mut t1 = Vec::new();
+            let ops1 = run_scanner_continuous_write_usage_convergence_scenario(
+                topo.spec(),
+                10810,
+                p1.clone(),
+                &mut o1,
+                &mut t1,
+            )
+            .await;
+
+            let p2 = ProbeRegistry::new();
+            let mut o2 = ConsistencyOracle::new(p2.clone());
+            let mut t2 = Vec::new();
+            let ops2 = run_scanner_continuous_write_usage_convergence_scenario(
+                topo.spec(),
+                10810,
+                p2.clone(),
+                &mut o2,
+                &mut t2,
+            )
+            .await;
+
+            assert!(o1.is_valid(), "{topo} failed: {:?}", o1.violations());
+            assert!(p1.violations().is_empty(), "{topo} probe failures");
+            assert_eq!(ops1, ops2);
+            assert_eq!(t1, t2);
+            assert_eq!(p1.snapshot(), p2.snapshot());
+        }
+    }
 }
