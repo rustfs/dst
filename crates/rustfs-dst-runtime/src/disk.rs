@@ -365,6 +365,27 @@ pub enum CrashSemantics {
     /// prefixes, zero-filled delayed-allocation extents, or zero-length
     /// metadata-only inodes. A completed background writeback can also survive intact.
     DirtySubsetAndSectorTear,
+    /// Extended ALICE out-of-order crash-consistency model combining out-of-order
+    /// 4 KiB dirty blocks, 512 B sector tears, out-of-order leaf directory entry
+    /// writeback, and arbitrary byte-range tears (non-block/non-sector truncations,
+    /// zeroed holes, corrupted mid-record ranges, and prior-durable mixes) on
+    /// un-`fsync`ed dirty files.
+    AliceOutOfOrder,
+}
+
+/// Strategy applied by [`SimDiskIo::tear_byte_range`] and
+/// [`SimDiskIo::inject_torn_record`] when simulating arbitrary byte-range torn writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByteRangeTearMode {
+    /// Truncate the file cleanly at `start`, discarding `[start..]` (tail or mid-record cut).
+    TruncateAtStart,
+    /// Zero-fill bytes `[start..end]` (unwritten extent / torn header / zeroed hole).
+    ZeroFill,
+    /// Deterministically XOR/corrupt every byte in `[start..end]` (torn bytes / broken CRC or length).
+    CorruptBytes,
+    /// Revert bytes `[start..end]` to the prior durable media image (or `0x00` past prior durable length).
+    RevertToPriorDurable,
 }
 
 /// Fault injection parameters for a simulated drive.
@@ -383,6 +404,14 @@ pub struct DiskFaultConfig {
     /// Power-loss crash persistence model (defaults to [`CrashSemantics::CleanUnfsyncedDrop`]).
     #[serde(default)]
     pub crash_semantics: CrashSemantics,
+    /// Drop `fsync_file` durability barriers (return `Ok(())` without flushing
+    /// dirty volatile bytes to durable media) for ALICE missing-fsync testing.
+    #[serde(default)]
+    pub drop_file_fsync: bool,
+    /// Drop `fsync_dir` durability barriers (return `Ok(())` without flushing
+    /// dirty directory entries to durable media) for ALICE missing-parent-fsync testing.
+    #[serde(default)]
+    pub drop_dir_fsync: bool,
 }
 
 /// Inode tracked separately from directory entries so file bytes and names
@@ -452,6 +481,14 @@ struct SimDiskInner {
     bg_sec_buckets: BTreeMap<u64, (u64, u64)>,
     /// Collected deterministic latency & I/O class metrics.
     metrics: DiskIoMetrics,
+    /// One-shot normalized file paths whose next `fsync_file` barrier will be dropped.
+    dropped_file_fsync_paths: BTreeSet<String>,
+    /// One-shot normalized directory paths whose next `fsync_dir` barrier will be dropped.
+    dropped_dir_fsync_paths: BTreeSet<String>,
+    /// Total number of `fsync_file` barriers dropped via hooks or config.
+    dropped_file_fsync_count: u64,
+    /// Total number of `fsync_dir` barriers dropped via hooks or config.
+    dropped_dir_fsync_count: u64,
 }
 
 impl SimDiskInner {
@@ -474,6 +511,10 @@ impl SimDiskInner {
             bg_waiters: VecDeque::new(),
             bg_sec_buckets: BTreeMap::new(),
             metrics: DiskIoMetrics::default(),
+            dropped_file_fsync_paths: BTreeSet::new(),
+            dropped_dir_fsync_paths: BTreeSet::new(),
+            dropped_file_fsync_count: 0,
+            dropped_dir_fsync_count: 0,
         }
     }
 
@@ -604,6 +645,14 @@ impl SimDiskInner {
     }
 
     fn crash_and_reboot_alice(&mut self, rng: &SimRng) {
+        self.crash_and_reboot_alice_inner(rng, false);
+    }
+
+    fn crash_and_reboot_arbitrary_tear(&mut self, rng: &SimRng) {
+        self.crash_and_reboot_alice_inner(rng, true);
+    }
+
+    fn crash_and_reboot_alice_inner(&mut self, rng: &SimRng, allow_arbitrary_range_tear: bool) {
         // 1. Track all inodes currently referenced by durable directory entries,
         //    plus all inodes still live in volatile directories so cross-directory
         //    POSIX `rename` never loses a durable file at both endpoints or
@@ -684,13 +733,29 @@ impl SimDiskInner {
 
         // 3. Reconstruct file inodes: clean (`fsync_file`d) files remain 100%
         //    intact; dirty un-`fsync_file`d files undergo ALICE block/sector
-        //    power-loss reconstruction and become the rebooted media state.
+        //    (or arbitrary byte-range) power-loss reconstruction and become the
+        //    rebooted media state.
         for inode in self.inodes.values_mut() {
             if inode.is_dir {
                 continue;
             }
             let post_crash = if inode.dirty_data {
-                reconstruct_alice_dirty_file(inode.durable_data.as_ref(), &inode.volatile_data, rng)
+                if allow_arbitrary_range_tear
+                    && !inode.volatile_data.is_empty()
+                    && rng.gen_bool(0.6)
+                {
+                    reconstruct_arbitrary_byte_range_tear(
+                        inode.durable_data.as_ref(),
+                        &inode.volatile_data,
+                        rng,
+                    )
+                } else {
+                    reconstruct_alice_dirty_file(
+                        inode.durable_data.as_ref(),
+                        &inode.volatile_data,
+                        rng,
+                    )
+                }
             } else {
                 inode.durable_data.clone().unwrap_or_else(Bytes::new)
             };
@@ -870,6 +935,81 @@ fn reconstruct_alice_dirty_file(durable: Option<&Bytes>, volatile: &Bytes, rng: 
             Bytes::from(out)
         }
     }
+}
+
+fn apply_byte_range_tear(
+    volatile: &Bytes,
+    durable: Option<&Bytes>,
+    start: usize,
+    end: usize,
+    mode: ByteRangeTearMode,
+    rng: &SimRng,
+) -> Option<Bytes> {
+    let len = volatile.len();
+    match mode {
+        ByteRangeTearMode::TruncateAtStart => {
+            if start >= len {
+                return None;
+            }
+            Some(volatile.slice(..start))
+        }
+        ByteRangeTearMode::ZeroFill => {
+            if start >= len || start >= end {
+                return None;
+            }
+            let eff_end = end.min(len);
+            let mut out = volatile.to_vec();
+            out[start..eff_end].fill(0);
+            Some(Bytes::from(out))
+        }
+        ByteRangeTearMode::CorruptBytes => {
+            if start >= len || start >= end {
+                return None;
+            }
+            let eff_end = end.min(len);
+            let mut out = volatile.to_vec();
+            for byte in &mut out[start..eff_end] {
+                let mask = ((rng.next_u64() & 0xFF) as u8).max(1);
+                *byte ^= mask;
+            }
+            Some(Bytes::from(out))
+        }
+        ByteRangeTearMode::RevertToPriorDurable => {
+            if start >= len || start >= end {
+                return None;
+            }
+            let eff_end = end.min(len);
+            let mut out = volatile.to_vec();
+            for (offset, slot) in out[start..eff_end].iter_mut().enumerate() {
+                let idx = start + offset;
+                *slot = durable.and_then(|old| old.get(idx).copied()).unwrap_or(0);
+            }
+            Some(Bytes::from(out))
+        }
+    }
+}
+
+fn reconstruct_arbitrary_byte_range_tear(
+    durable: Option<&Bytes>,
+    volatile: &Bytes,
+    rng: &SimRng,
+) -> Bytes {
+    let len = volatile.len();
+    if len == 0 {
+        return Bytes::new();
+    }
+    let start = rng.gen_range_usize(len);
+    let remaining = len - start;
+    let span = 1 + rng.gen_range_usize(remaining);
+    let end = (start + span).min(len);
+    let mode = match rng.gen_range_usize(4) {
+        0 => ByteRangeTearMode::TruncateAtStart,
+        1 => ByteRangeTearMode::ZeroFill,
+        2 => ByteRangeTearMode::CorruptBytes,
+        _ => ByteRangeTearMode::RevertToPriorDurable,
+    };
+    apply_byte_range_tear(volatile, durable, start, end, mode, rng)
+        .unwrap_or_else(|| volatile.clone())
 }
 
 fn compute_service_ns(perf: &DiskPerfConfig, kind: DiskOpKind, bytes: u64) -> u64 {
@@ -1227,6 +1367,50 @@ impl SimDiskIo {
             .offline
     }
 
+    /// Enable or disable dropping `fsync_file` durability barriers on this drive.
+    pub fn set_drop_file_fsync(&self, drop: bool) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.faults.drop_file_fsync = drop;
+    }
+
+    /// Enable or disable dropping `fsync_dir` durability barriers on this drive.
+    pub fn set_drop_dir_fsync(&self, drop: bool) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.faults.drop_dir_fsync = drop;
+    }
+
+    /// Arm a one-shot hook that drops the next `fsync_file` barrier for `path`.
+    pub fn drop_next_file_fsync(&self, path: impl Into<String>) {
+        if let Ok(norm) = normalize_path(&path.into()) {
+            let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.dropped_file_fsync_paths.insert(norm);
+        }
+    }
+
+    /// Arm a one-shot hook that drops the next `fsync_dir` barrier for `dir_path`.
+    pub fn drop_next_dir_fsync(&self, dir_path: impl Into<String>) {
+        if let Ok(norm) = normalize_path(&dir_path.into()) {
+            let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            inner.dropped_dir_fsync_paths.insert(norm);
+        }
+    }
+
+    /// Return how many `fsync_file` barriers were dropped via fault hooks.
+    pub fn dropped_file_fsync_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .dropped_file_fsync_count
+    }
+
+    /// Return how many `fsync_dir` barriers were dropped via fault hooks.
+    pub fn dropped_dir_fsync_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .dropped_dir_fsync_count
+    }
+
     /// Simulate an abrupt power failure and reboot according to this drive's
     /// configured [`CrashSemantics`].
     pub fn crash_and_reboot(&self) {
@@ -1234,6 +1418,7 @@ impl SimDiskIo {
         match inner.faults.crash_semantics {
             CrashSemantics::CleanUnfsyncedDrop => inner.crash_and_reboot_clean(),
             CrashSemantics::DirtySubsetAndSectorTear => inner.crash_and_reboot_alice(&self.rng),
+            CrashSemantics::AliceOutOfOrder => inner.crash_and_reboot_arbitrary_tear(&self.rng),
         }
     }
 
@@ -1245,6 +1430,60 @@ impl SimDiskIo {
     pub fn crash_and_reboot_alice(&self) {
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.crash_and_reboot_alice(&self.rng);
+    }
+
+    /// Deterministically tear an arbitrary byte range `[start..end]` of `path`
+    /// using `mode` (supporting non-block and non-sector boundaries such as
+    /// record lengths, CRCs, record tails, and cross-4KiB-block boundaries).
+    /// Persists the torn image across both volatile and durable layers so
+    /// crash-recovery parsers observe the exact torn on-disk state.
+    pub fn tear_byte_range(
+        &self,
+        path: &str,
+        start: usize,
+        end: usize,
+        mode: ByteRangeTearMode,
+    ) -> bool {
+        let Ok(norm) = normalize_path(path) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let Some(id) = inner.lookup(&norm, false) else {
+            return false;
+        };
+        let Some((volatile, durable)) = inner.inodes.get(&id).and_then(|inode| {
+            if inode.is_dir {
+                None
+            } else {
+                Some((inode.volatile_data.clone(), inode.durable_data.clone()))
+            }
+        }) else {
+            return false;
+        };
+        let Some(torn) =
+            apply_byte_range_tear(&volatile, durable.as_ref(), start, end, mode, &self.rng)
+        else {
+            return false;
+        };
+        let inode = inner.inodes.get_mut(&id).expect("inode");
+        inode.volatile_data = torn.clone();
+        inode.durable_data = Some(torn);
+        inode.dirty_data = false;
+        true
+    }
+
+    /// Inject a torn record at `[record_offset..record_offset + tear_len]` in `path`.
+    /// Convenience wrapper over [`SimDiskIo::tear_byte_range`] tailored for framed
+    /// log, index, and metadata records.
+    pub fn inject_torn_record(
+        &self,
+        path: &str,
+        record_offset: usize,
+        tear_len: usize,
+        mode: ByteRangeTearMode,
+    ) -> bool {
+        let end = record_offset.saturating_add(tear_len);
+        self.tear_byte_range(path, record_offset, end, mode)
     }
 
     /// Deterministically corrupt one byte of `path` on both volatile and durable
@@ -1757,10 +1996,14 @@ impl DiskIo for SimDiskIo {
         let id = inner
             .lookup(&norm, false)
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
-        let inode = inner.inodes.get_mut(&id).expect("inode");
-        if inode.is_dir {
+        if inner.inodes.get(&id).is_some_and(|inode| inode.is_dir) {
             return Err(DiskError::InvalidPath(path.to_string()));
         }
+        if inner.faults.drop_file_fsync || inner.dropped_file_fsync_paths.remove(&norm) {
+            inner.dropped_file_fsync_count += 1;
+            return Ok(());
+        }
+        let inode = inner.inodes.get_mut(&id).expect("inode");
         inode.durable_data = Some(inode.volatile_data.clone());
         inode.dirty_data = false;
         Ok(())
@@ -1790,6 +2033,10 @@ impl DiskIo for SimDiskIo {
             .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
         if !inner.inodes.get(&id).is_some_and(|inode| inode.is_dir) {
             return Err(DiskError::InvalidPath(path.to_string()));
+        }
+        if inner.faults.drop_dir_fsync || inner.dropped_dir_fsync_paths.remove(&norm) {
+            inner.dropped_dir_fsync_count += 1;
+            return Ok(());
         }
         // POSIX fidelity: fsync ONLY this directory's entries — never silently
         // publish un-fsynced ancestor directories!
@@ -2620,5 +2867,107 @@ mod tests {
             (1_000_000..1_100_000).contains(&dt_slow),
             "expected 5x slowdown (~1ms), got {dt_slow}ns"
         );
+    }
+
+    #[tokio::test]
+    async fn arbitrary_byte_range_tear_and_fsync_drop_hooks_work_deterministically() {
+        let disk = SimDiskIo::new("alice-express", SimRng::from_seed(77));
+        disk.create_dir_all("express/log").await.unwrap();
+        let v1 = Bytes::from(vec![0xAAu8; 4200]);
+        disk.write_file("express/log/wal.bin", v1.clone())
+            .await
+            .unwrap();
+        disk.fsync_file("express/log/wal.bin").await.unwrap();
+        fsync_chain(&disk, "express/log").await;
+
+        // 1. Corrupt bytes across 4 KiB boundary [4090..4106].
+        assert!(disk.tear_byte_range(
+            "express/log/wal.bin",
+            4090,
+            4106,
+            ByteRangeTearMode::CorruptBytes,
+        ));
+        let corrupted = disk.read_file("express/log/wal.bin").await.unwrap();
+        assert_eq!(corrupted.len(), 4200);
+        assert_eq!(&corrupted[..4090], &v1[..4090]);
+        assert_ne!(&corrupted[4090..4106], &v1[4090..4106]);
+        assert_eq!(&corrupted[4106..], &v1[4106..]);
+
+        // 2. ZeroFill header length field [4..8] via inject_torn_record.
+        assert!(disk.inject_torn_record("express/log/wal.bin", 4, 4, ByteRangeTearMode::ZeroFill));
+        let zeroed = disk.read_file("express/log/wal.bin").await.unwrap();
+        assert_eq!(&zeroed[4..8], &[0, 0, 0, 0]);
+
+        // 3. RevertToPriorDurable on dirty write restores prior durable slice.
+        let v2 = Bytes::from(vec![0xBBu8; 4200]);
+        disk.write_file("express/log/wal.bin", v2.clone())
+            .await
+            .unwrap();
+        assert!(disk.tear_byte_range(
+            "express/log/wal.bin",
+            0,
+            16,
+            ByteRangeTearMode::RevertToPriorDurable,
+        ));
+        let mixed = disk.read_file("express/log/wal.bin").await.unwrap();
+        assert_eq!(&mixed[0..4], &[0xAAu8; 4]);
+        assert_eq!(&mixed[4..8], &[0u8; 4]);
+        assert_eq!(&mixed[16..32], &[0xBBu8; 16]);
+
+        // 4. TruncateAtStart cuts record tail cleanly.
+        assert!(disk.inject_torn_record(
+            "express/log/wal.bin",
+            100,
+            0,
+            ByteRangeTearMode::TruncateAtStart,
+        ));
+        assert_eq!(
+            disk.read_file("express/log/wal.bin").await.unwrap().len(),
+            100
+        );
+
+        // 5. Independent drop_next_file_fsync loses dirty file bytes on reboot.
+        disk.write_file("express/log/wal.bin", v1.clone())
+            .await
+            .unwrap();
+        disk.fsync_file("express/log/wal.bin").await.unwrap();
+        disk.write_file("express/log/wal.bin", v2.clone())
+            .await
+            .unwrap();
+        disk.drop_next_file_fsync("express/log/wal.bin");
+        disk.fsync_file("express/log/wal.bin").await.unwrap();
+        assert_eq!(disk.dropped_file_fsync_count(), 1);
+        disk.crash_and_reboot();
+        assert_eq!(disk.read_file("express/log/wal.bin").await.unwrap(), v1);
+
+        // 6. Independent drop_next_dir_fsync loses un-synced rename on reboot.
+        disk.write_file("express/log/wal.tmp", v2.clone())
+            .await
+            .unwrap();
+        disk.fsync_file("express/log/wal.tmp").await.unwrap();
+        disk.rename("express/log/wal.tmp", "express/log/wal.bin")
+            .await
+            .unwrap();
+        disk.drop_next_dir_fsync("express/log");
+        disk.fsync_dir("express/log").await.unwrap();
+        assert_eq!(disk.dropped_dir_fsync_count(), 1);
+        disk.crash_and_reboot();
+        assert_eq!(disk.read_file("express/log/wal.bin").await.unwrap(), v1);
+
+        // 7. Persistent toggle hooks (`set_drop_file_fsync` / `set_drop_dir_fsync`).
+        disk.set_drop_file_fsync(true);
+        disk.write_file("express/log/wal.bin", v2.clone())
+            .await
+            .unwrap();
+        disk.fsync_file("express/log/wal.bin").await.unwrap();
+        assert_eq!(disk.dropped_file_fsync_count(), 2);
+        disk.set_drop_file_fsync(false);
+        disk.crash_and_reboot();
+        assert_eq!(disk.read_file("express/log/wal.bin").await.unwrap(), v1);
+
+        disk.set_drop_dir_fsync(true);
+        disk.fsync_dir("express/log").await.unwrap();
+        assert_eq!(disk.dropped_dir_fsync_count(), 2);
+        disk.set_drop_dir_fsync(false);
     }
 }
