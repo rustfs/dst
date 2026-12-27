@@ -316,6 +316,15 @@
       "seed": 2026,
       "description": "Cross-disk resumed orphan debt clearing without 24h failed_objects deadlock and single-drive missing xl.meta heal across 1x1 and 3x2",
       "required": true
+    },
+    {
+      "id": "reg-list-objects-v1-marker-10053-4x4",
+      "backlog_issue": "rustfs/rustfs#10053",
+      "scenario": "list-objects-v1-marker",
+      "topology": "4x4",
+      "seed": 10053,
+      "description": "ListObjects V1 delimiter scan-cursor resumption (<fallback>[rustfs_cache:v2,scan:1,payload:...]), pending_prefix directory boundary preservation, #10256 literal/cross-scope marker routing, and degraded SimCluster listing on 4x4",
+      "required": true
     }
   ]
 }

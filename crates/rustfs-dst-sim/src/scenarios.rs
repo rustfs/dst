@@ -34,9 +34,10 @@ use crate::enterprise_data::{
 use crate::gaps::{
     run_conditional_etag_scenario, run_delete_legacy_ambiguous_scenario,
     run_ec0_fail_closed_scenario, run_ec1_heal_scenario, run_format_bootstrap_scenario,
-    run_lock_congestion_scenario, run_mrf_startup_checkpoint_retry_scenario,
-    run_peer_dns_bootstrap_scenario, run_scanner_continuous_write_observation_scenario,
-    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
+    run_list_objects_v1_marker_scenario, run_lock_congestion_scenario,
+    run_mrf_startup_checkpoint_retry_scenario, run_peer_dns_bootstrap_scenario,
+    run_scanner_continuous_write_observation_scenario, run_sse_key_routing_scenario,
+    run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -239,6 +240,8 @@ pub enum ScenarioKind {
     MrfStartupCheckpointRetry,
     /// Degraded empty ListParts uses read-quorum absence on xl.meta + data_dir while failing closed on split-brain data_dir ties, ambiguous part/txn artifacts, sub-quorum crashes, and Phase-2 listing errors (rustfs/rustfs#10678).
     DegradedEmptyListParts,
+    /// ListObjects V1 delimiter pagination with delete-marker-heavy common prefixes, `<fallback>[rustfs_cache:v2,scan:1,payload:...]` resumption, `pending_prefix` directory boundaries, and `#10256` literal/cross-scope marker routing (rustfs/rustfs#10053, #10256).
+    ListObjectsV1Marker,
 }
 
 impl ScenarioKind {
@@ -370,7 +373,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 20] = [
+    pub const GAPS: [ScenarioKind; 21] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -391,6 +394,7 @@ impl ScenarioKind {
         ScenarioKind::ScannerContinuousWriteObservation,
         ScenarioKind::MrfStartupCheckpointRetry,
         ScenarioKind::DegradedEmptyListParts,
+        ScenarioKind::ListObjectsV1Marker,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -400,7 +404,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 67] = [
+    pub const ALL: [ScenarioKind; 68] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -468,6 +472,7 @@ impl ScenarioKind {
         ScenarioKind::ScannerContinuousWriteObservation,
         ScenarioKind::MrfStartupCheckpointRetry,
         ScenarioKind::DegradedEmptyListParts,
+        ScenarioKind::ListObjectsV1Marker,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -543,6 +548,7 @@ impl ScenarioKind {
             Self::ScannerContinuousWriteObservation => "scanner-continuous-write-observation",
             Self::MrfStartupCheckpointRetry => "mrf-startup-checkpoint-retry",
             Self::DegradedEmptyListParts => "degraded-empty-list-parts",
+            Self::ListObjectsV1Marker => "list-objects-v1-marker",
         }
     }
 
@@ -748,6 +754,9 @@ impl ScenarioKind {
             }
             Self::DegradedEmptyListParts => {
                 "[#10678] Degraded empty ListParts enforces xl.meta read quorum and split-brain tie rejection, separated data_dir, all_online_reduced, and fail-closed artifact/error boundaries"
+            }
+            Self::ListObjectsV1Marker => {
+                "[G31] ListObjects V1 delimiter pagination advances <fallback>[rustfs_cache:v2,scan:1,payload:...] NextMarker over delete-marker-heavy prefixes without re-wrapping, preserves pending_prefix directory boundaries, and routes literal/cross-scope markers cleanly (intent: rustfs#10053, #10256)"
             }
         }
     }
@@ -1445,6 +1454,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::DegradedEmptyListParts => {
             ops = crate::ecstore::run_degraded_empty_list_parts_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ListObjectsV1Marker => {
+            ops = run_list_objects_v1_marker_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),

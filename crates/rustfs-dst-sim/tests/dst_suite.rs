@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 67);
-    assert_eq!(ScenarioKind::GAPS.len(), 20);
+    assert_eq!(ScenarioKind::ALL.len(), 68);
+    assert_eq!(ScenarioKind::GAPS.len(), 21);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 14);
@@ -1033,4 +1033,58 @@ fn scanner_hdd_issue_10746_scenarios_pass_deterministically_across_topologies() 
             "expected topology-distinct execution traces for {scenario}"
         );
     }
+}
+
+#[test]
+fn list_objects_v1_marker_verifies_issue_10053_and_10256_probes_deterministically() {
+    let required = [
+        "list_v1.issue_10053_resumes_and_terminates_with_expected_prefixes",
+        "list_v1.scan_cursor_advances_strictly_without_nesting_and_stays_bounded",
+        "list_v1.all_delete_marker_prefix_omitted_across_cursor_pages",
+        "list_v1.dash_delimiter_resumes_and_preserves_direct_keys",
+        "list_v1.literal_cache_and_scan_shaped_keys_and_10256_scope_routing",
+        "list_v1.cache_shaped_prefix_with_2000_delete_markers_no_false_positive",
+        "list_v1.pending_prefix_preserves_dir_entry_and_clears_at_fallback_boundary",
+        "list_v1.v1_passthrough_disabled_reproduces_exact_10053_rewrap_bug",
+        "list_v1.sim_cluster_quorum_degraded_listing_and_subquorum_floor",
+    ];
+    let mut traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        for seed in [2026u64, 10053, 4242] {
+            let first = run_scenario(ScenarioKind::ListObjectsV1Marker, topo, seed);
+            let second = run_scenario(ScenarioKind::ListObjectsV1Marker, topo, seed);
+            assert!(
+                first.passed,
+                "ListObjectsV1Marker on {topo} seed={seed} failed: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism detected in ListObjectsV1Marker on {topo} seed={seed}"
+            );
+            if seed == 10053 {
+                traces.insert(first.trace_sha256.clone());
+            }
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+    assert_eq!(
+        traces.len(),
+        6,
+        "each of 1x1, 1x4, 3x1, 3x2, 4x2, and 4x4 must produce a distinct execution trace"
+    );
 }
