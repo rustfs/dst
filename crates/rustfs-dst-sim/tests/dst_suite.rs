@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 60);
-    assert_eq!(ScenarioKind::GAPS.len(), 16);
+    assert_eq!(ScenarioKind::ALL.len(), 61);
+    assert_eq!(ScenarioKind::GAPS.len(), 17);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);

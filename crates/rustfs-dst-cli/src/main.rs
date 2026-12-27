@@ -255,6 +255,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
         "security" => Ok(vec![
             ScenarioKind::OidcStsAuth,
             ScenarioKind::PostObjectSts,
+            ScenarioKind::PostObjectPolicyLifetime,
             ScenarioKind::BucketNotification,
             ScenarioKind::AuditLogging,
         ]),

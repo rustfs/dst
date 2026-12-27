@@ -226,6 +226,15 @@
       "seed": 3476,
       "description": "Active rebalance admits legacy beta.11 bucket lacking incarnation sidecar without prior config mutation on 3x2",
       "required": true
+    },
+    {
+      "id": "reg-post-object-policy-lifetime-10856-4x4",
+      "backlog_issue": "rustfs/rustfs#10856",
+      "scenario": "post-object-policy-lifetime",
+      "topology": "4x4",
+      "seed": 10856,
+      "description": "Standalone DST model of SigV4 PostObject policy lifetime (gateway#1987 + #2007): 7-day signing-key ceiling, positive TTL, STS intersection, future skew, and distinct header/query rules on 4x4",
+      "required": true
     }
   ]
 }
