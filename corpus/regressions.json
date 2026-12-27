@@ -280,6 +280,42 @@
       "seed": 10810,
       "description": "Non-quiescent continuous-write usage convergence (Observed vs Carried/Certified), #10961 transient metadata retry with 25ms*attempt backoff, surviving-quorum leader handoff, and incarnation fencing on 4x4",
       "required": true
+    },
+    {
+      "id": "reg-scanner-paged-cache-slow-hdd-backup-10746-4x4",
+      "backlog_issue": "rustfs/rustfs#10746",
+      "scenario": "scanner-paged-cache-slow-hdd-backup",
+      "topology": "4x4",
+      "seed": 10746,
+      "description": "Primary-first paged .usage-cache.bin + .bkp persistence under shared slow HDD, 5s backup budget + 60s retry cooldown + final-save bypass, and VerifiedBackupPages cold-reload repair/rotation on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-scanner-paged-cache-slow-hdd-backup-10816-1x1",
+      "backlog_issue": "rustfs/rustfs#10816",
+      "scenario": "scanner-paged-cache-slow-hdd-backup",
+      "topology": "1x1",
+      "seed": 2026,
+      "description": "Primary-first paged .usage-cache.bin + .bkp persistence, stalled-shutdown primary survival, and cold-reload backup leaf repair/rotation on single-drive 1x1 slow HDD",
+      "required": true
+    },
+    {
+      "id": "reg-scanner-orphan-payload-missing-xlmeta-10746-4x4",
+      "backlog_issue": "rustfs/rustfs#10746",
+      "scenario": "scanner-orphan-payload-missing-xlmeta",
+      "topology": "4x4",
+      "seed": 10746,
+      "description": "Non-destructive orphan_erasure_objects classification preserving part.1, set_drive_count offline/sub-quorum fail-closed guards, 30s rename grace, and cross-disk resumed failed_objects/pending_heals clearing on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-scanner-orphan-payload-missing-xlmeta-10816-3x2",
+      "backlog_issue": "rustfs/rustfs#10816",
+      "scenario": "scanner-orphan-payload-missing-xlmeta",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Cross-disk resumed orphan debt clearing without 24h failed_objects deadlock and single-drive missing xl.meta heal across 1x1 and 3x2",
+      "required": true
     }
   ]
 }

@@ -23,11 +23,11 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 65);
+    assert_eq!(ScenarioKind::ALL.len(), 67);
     assert_eq!(ScenarioKind::GAPS.len(), 20);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
-    assert_eq!(ScenarioKind::SCANNER.len(), 12);
+    assert_eq!(ScenarioKind::SCANNER.len(), 14);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
@@ -971,4 +971,66 @@ fn scanner_continuous_write_usage_convergence_verifies_issue_10810_probes_determ
         3,
         "each topology must drive a distinct cluster execution trace"
     );
+}
+
+#[test]
+fn scanner_hdd_issue_10746_scenarios_pass_deterministically_across_topologies() {
+    use rustfs_dst_sim::scanner_hdd::{
+        SCENARIO_1_ALWAYS_PROBES, SCENARIO_1_REACHABLE_PROBES, SCENARIO_2_ALWAYS_PROBES,
+        SCENARIO_2_REACHABLE_PROBES,
+    };
+
+    let topologies = [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ];
+
+    for (scenario, always_probes, reachable_probes) in [
+        (
+            ScenarioKind::ScannerPagedCacheSlowHddBackup,
+            SCENARIO_1_ALWAYS_PROBES.as_slice(),
+            SCENARIO_1_REACHABLE_PROBES.as_slice(),
+        ),
+        (
+            ScenarioKind::ScannerOrphanPayloadMissingXlmeta,
+            SCENARIO_2_ALWAYS_PROBES.as_slice(),
+            SCENARIO_2_REACHABLE_PROBES.as_slice(),
+        ),
+    ] {
+        let mut distinct_traces = std::collections::BTreeSet::new();
+        for topo in topologies {
+            for seed in [10_746u64, 2026] {
+                let first = run_scenario(scenario, topo, seed);
+                let second = run_scenario(scenario, topo, seed);
+                assert!(
+                    first.passed,
+                    "{scenario} failed on {topo} seed={seed}: {:?}",
+                    first.violations
+                );
+                assert_eq!(
+                    first, second,
+                    "non-determinism in {scenario} ({topo} seed={seed})"
+                );
+                if seed == 10_746 {
+                    distinct_traces.insert(first.trace_sha256.clone());
+                }
+                for probe_id in always_probes.iter().chain(reachable_probes.iter()) {
+                    let stats = first
+                        .probes
+                        .get(*probe_id)
+                        .unwrap_or_else(|| panic!("missing probe {probe_id} in {scenario}"));
+                    assert!(stats.pass_count > 0, "{probe_id} was not hit in {scenario}");
+                    assert_eq!(stats.fail_count, 0, "{probe_id} had failures in {scenario}");
+                }
+            }
+        }
+        assert!(
+            distinct_traces.len() >= 4,
+            "expected topology-distinct execution traces for {scenario}"
+        );
+    }
 }

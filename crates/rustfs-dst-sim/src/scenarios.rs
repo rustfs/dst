@@ -65,6 +65,10 @@ use crate::scanner_engine::{
     run_scanner_all_duties_concurrent_scenario, run_scanner_cross_duty_ordering_chaos_scenario,
     run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario,
 };
+use crate::scanner_hdd::{
+    run_scanner_orphan_payload_missing_xlmeta_scenario,
+    run_scanner_paged_cache_slow_hdd_backup_scenario,
+};
 use crate::scanner_perf::run_scanner_fg_io_isolation_and_budget_scenario;
 use crate::security_obs::{
     run_audit_logging_scenario, run_bucket_notification_scenario, run_oidc_sts_scenario,
@@ -150,6 +154,7 @@ pub enum ScenarioKind {
     OnDemandMigration,
 
     // --- Scanner-Centric Issue-Driven Chaos Scenarios (12) ---
+    // --- Scanner-Centric Issue-Driven Chaos Scenarios (13) ---
     /// [S1] Scanner SATB convergence, checkpoint survival across lock timeout/errors, and leader failover (#7108, #8494, #8461, #8457, #8618, #8141, #8297, #8888).
     ScannerCheckpointFailover,
     /// [S2] Scanner usage census durability, follower dirty-journal observation, ENOENT debt safety, read-only /tmp, and ILM decrement (#9520, #9471, #9664, #9672, #8478, #8670, #6958, #8106, #8924).
@@ -174,6 +179,10 @@ pub enum ScenarioKind {
     ScannerDriveReplacementAndUnrecoverableBitrot,
     /// [S12] Non-quiescent continuous-write bucket usage convergence (`Observed` vs `Carried` / `Certified`), `#10961` transient metadata retry, surviving-quorum leader handoff, and incarnation fencing (rustfs/rustfs#10810, #10828, #10961).
     ScannerContinuousWriteUsageConvergence,
+    /// [S12] Primary-first paged `.usage-cache.bin` + `.bkp` persistence under slow HDD + gray slowdown, 5s backup budget + 60s retry cooldown + final-save bypass, and `VerifiedBackupPages` cold-reload leaf repair/rotation (`rustfs/rustfs#10746`, `#10816`).
+    ScannerPagedCacheSlowHddBackup,
+    /// [S13] Wide multi-prefix non-destructive `orphan_erasure_objects` tracking, `set_drive_count` offline/sub-quorum fail-closed guards, 30s in-flight rename grace, and cross-disk resumed `failed_objects`/`pending_heals` debt clearing (`rustfs/rustfs#10746`, `#10816`).
+    ScannerOrphanPayloadMissingXlmeta,
 
     // --- Multi-Pool Expansion + Concurrent All-Features & Zero-Downtime Hot-Reload Scenarios (4) ---
     /// [C1] Live 3x2/4x4 multi-pool expansion followed by Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot healing.
@@ -281,6 +290,26 @@ impl ScenarioKind {
             "ecstore.list_parts_fail_closed_rejected",
             AssertionKind::Reachable,
         ),
+        (
+            Self::ScannerPagedCacheSlowHddBackup,
+            "scanner_10746.bkp_timeout_cooldown_armed",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::ScannerPagedCacheSlowHddBackup,
+            "scanner_10746.cold_reload_bkp_bundle_rotated_on_unreadable_leaf",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::ScannerOrphanPayloadMissingXlmeta,
+            "scanner_10746.cross_disk_resumed_peer_debt_cleared",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::ScannerOrphanPayloadMissingXlmeta,
+            "scanner_10746.subquorum_xlmeta_preserved_without_part1_deletion",
+            AssertionKind::Reachable,
+        ),
     ];
 
     pub const CORE: [ScenarioKind; 9] = [
@@ -317,7 +346,7 @@ impl ScenarioKind {
         ScenarioKind::OnDemandMigration,
     ];
 
-    pub const SCANNER: [ScenarioKind; 12] = [
+    pub const SCANNER: [ScenarioKind; 14] = [
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -330,6 +359,8 @@ impl ScenarioKind {
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
         ScenarioKind::ScannerContinuousWriteUsageConvergence,
+        ScenarioKind::ScannerPagedCacheSlowHddBackup,
+        ScenarioKind::ScannerOrphanPayloadMissingXlmeta,
     ];
 
     pub const COMPOSITE: [ScenarioKind; 4] = [
@@ -369,7 +400,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 65] = [
+    pub const ALL: [ScenarioKind; 67] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -410,6 +441,8 @@ impl ScenarioKind {
         ScenarioKind::ScannerFgIoIsolationAndBudget,
         ScenarioKind::ScannerDriveReplacementAndUnrecoverableBitrot,
         ScenarioKind::ScannerContinuousWriteUsageConvergence,
+        ScenarioKind::ScannerPagedCacheSlowHddBackup,
+        ScenarioKind::ScannerOrphanPayloadMissingXlmeta,
         ScenarioKind::ExpansionDecommissionAllFeatures,
         ScenarioKind::ExpansionRebalanceAllFeatures,
         ScenarioKind::PoolHotReloadExpansion,
@@ -483,6 +516,8 @@ impl ScenarioKind {
             Self::ScannerContinuousWriteUsageConvergence => {
                 "scanner-continuous-write-usage-convergence"
             }
+            Self::ScannerPagedCacheSlowHddBackup => "scanner-paged-cache-slow-hdd-backup",
+            Self::ScannerOrphanPayloadMissingXlmeta => "scanner-orphan-payload-missing-xlmeta",
             Self::ExpansionDecommissionAllFeatures => "expansion-decommission-all-features",
             Self::ExpansionRebalanceAllFeatures => "expansion-rebalance-all-features",
             Self::PoolHotReloadExpansion => "pool-hot-reload-expansion",
@@ -632,6 +667,12 @@ impl ScenarioKind {
             }
             Self::ScannerContinuousWriteUsageConvergence => {
                 "[S12] Non-quiescent continuous-write usage convergence (Observed vs Carried/Certified), #10961 transient metadata retry, surviving-quorum leader handoff, and incarnation fencing (rustfs#10810, #10828, #10961)"
+            }
+            Self::ScannerPagedCacheSlowHddBackup => {
+                "[S12] Primary-first paged .usage-cache.bin + .bkp checkpoints under shared slow HDD, 5s backup budget + 60s retry cooldown + final-save bypass, and VerifiedBackupPages cold-reload repair/rotation (#10746/#10816)"
+            }
+            Self::ScannerOrphanPayloadMissingXlmeta => {
+                "[S13] Wide multi-prefix non-destructive orphan_erasure_objects tracking, set_drive_count offline/sub-quorum fail-closed guards, 30s rename grace, and cross-disk resumed debt clearing (#10746/#10816)"
             }
             Self::ExpansionDecommissionAllFeatures => {
                 "[C1] Live 3x2/4x4 multi-pool expansion + Pool Decommission under concurrent S3 CRUD, Multipart, CAS, WORM, ILM, Quota, and Bitrot RS-healing"
@@ -1153,6 +1194,26 @@ async fn run_scenario_async(
         }
         ScenarioKind::ScannerContinuousWriteUsageConvergence => {
             ops = run_scanner_continuous_write_usage_convergence_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerPagedCacheSlowHddBackup => {
+            ops = run_scanner_paged_cache_slow_hdd_backup_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ScannerOrphanPayloadMissingXlmeta => {
+            ops = run_scanner_orphan_payload_missing_xlmeta_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
