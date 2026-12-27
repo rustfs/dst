@@ -225,6 +225,8 @@ pub enum ScenarioKind {
     ScannerContinuousWriteObservation,
     /// Transient startup MRF committed-checkpoint or legacy journal read failure recovers via exponential backoff without restart, preserves buffered hints and guarded halt semantics, restores full physical shard parity, and preserves permanent CRC corruption untouched (rustfs/rustfs#10949).
     MrfStartupCheckpointRetry,
+    /// Degraded empty ListParts uses read-quorum absence on xl.meta + data_dir while failing closed on split-brain data_dir ties, ambiguous part/txn artifacts, sub-quorum crashes, and Phase-2 listing errors (rustfs/rustfs#10678).
+    DegradedEmptyListParts,
 }
 
 impl ScenarioKind {
@@ -265,6 +267,16 @@ impl ScenarioKind {
             Self::SwizzleClogChaos,
             "ecstore.buggify_fired",
             AssertionKind::Sometimes,
+        ),
+        (
+            Self::DegradedEmptyListParts,
+            "ecstore.list_parts_quorum_absence_proven",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::DegradedEmptyListParts,
+            "ecstore.list_parts_fail_closed_rejected",
+            AssertionKind::Reachable,
         ),
     ];
 
@@ -323,7 +335,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 19] = [
+    pub const GAPS: [ScenarioKind; 20] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -343,6 +355,7 @@ impl ScenarioKind {
         ScenarioKind::DeleteLegacyAmbiguous,
         ScenarioKind::ScannerContinuousWriteObservation,
         ScenarioKind::MrfStartupCheckpointRetry,
+        ScenarioKind::DegradedEmptyListParts,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -352,7 +365,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 63] = [
+    pub const ALL: [ScenarioKind; 64] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -416,6 +429,7 @@ impl ScenarioKind {
         ScenarioKind::DeleteLegacyAmbiguous,
         ScenarioKind::ScannerContinuousWriteObservation,
         ScenarioKind::MrfStartupCheckpointRetry,
+        ScenarioKind::DegradedEmptyListParts,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -485,6 +499,7 @@ impl ScenarioKind {
             Self::DeleteLegacyAmbiguous => "delete-legacy-ambiguous",
             Self::ScannerContinuousWriteObservation => "scanner-continuous-write-observation",
             Self::MrfStartupCheckpointRetry => "mrf-startup-checkpoint-retry",
+            Self::DegradedEmptyListParts => "degraded-empty-list-parts",
         }
     }
 
@@ -678,6 +693,9 @@ impl ScenarioKind {
             }
             Self::MrfStartupCheckpointRetry => {
                 "[#10949] Transient startup MRF committed-checkpoint or legacy journal read failure recovers via exponential backoff without restart and restores full physical shard parity"
+            }
+            Self::DegradedEmptyListParts => {
+                "[#10678] Degraded empty ListParts enforces xl.meta read quorum and split-brain tie rejection, separated data_dir, all_online_reduced, and fail-closed artifact/error boundaries"
             }
         }
     }
@@ -1335,6 +1353,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::MrfStartupCheckpointRetry => {
             ops = run_mrf_startup_checkpoint_retry_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::DegradedEmptyListParts => {
+            ops = crate::ecstore::run_degraded_empty_list_parts_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),

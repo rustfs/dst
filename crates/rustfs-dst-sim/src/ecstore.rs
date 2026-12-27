@@ -63,6 +63,9 @@ const METHOD_DISK_LIST_BUCKET: &str = "rustfs.disk.ListBucket";
 const METHOD_DISK_HEAL_WRITE: &str = "rustfs.disk.HealWrite";
 const METHOD_DISK_STAGE_PART: &str = "rustfs.disk.StagePart";
 const METHOD_DISK_READ_PART: &str = "rustfs.disk.ReadPart";
+const METHOD_DISK_CREATE_MP: &str = "rustfs.disk.CreateMultipart";
+const METHOD_DISK_READ_MP_META: &str = "rustfs.disk.ReadMultipartMeta";
+const METHOD_DISK_LIST_PARTS: &str = "rustfs.disk.ListParts";
 const METHOD_DISK_CLEANUP_MP: &str = "rustfs.disk.CleanupMultipart";
 const METHOD_DISK_CLEANUP_PART: &str = "rustfs.disk.CleanupPart";
 const METHOD_DISK_SWEEP_TMP: &str = "rustfs.disk.SweepTmp";
@@ -548,6 +551,28 @@ pub struct ListedObject {
     pub payload_sha256: String,
 }
 
+/// Absence verification policy for [`SimCluster::list_parts_with_policy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListPartsAbsencePolicy {
+    /// Client `ListParts`: confirms empty parts when zero non-ignored errors
+    /// occurred and either every drive answered online without reaching
+    /// `read_quorum` (`all_online_reduced`) or `confirmed_absent >= read_quorum`
+    /// with `total_disks - confirmed_absent < read_quorum`.
+    QuorumAbsence,
+    /// Strict inspection (`strict_size`): requires every drive in the erasure
+    /// set to answer online with zero errors, zero minority part observations,
+    /// and (when empty) zero part/txn directory artifacts.
+    RequireAllDisks,
+}
+
+/// Summary of a committed multipart part returned by [`SimCluster::list_parts`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedPartInfo {
+    pub part_number: u32,
+    pub etag: String,
+    pub size: usize,
+}
+
 /// Structured write rollback backup persisted at `<bucket>/<key>/<rollback_dir>/xl.meta.bkp`
 /// during an overwrite so crash/partition recovery can distinguish pure write rollback backups
 /// from unknown legacy residue.
@@ -946,17 +971,78 @@ struct HealWriteReq {
 struct StagePartReq {
     drive_idx: usize,
     upload_id: String,
+    data_dir: String,
     part_number: u32,
     attempt_id: String,
     part_etag: String,
     shard_sha256: String,
     shard_bytes: Vec<u8>,
+    #[serde(default)]
+    original_len: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PartOnDiskMeta {
     part_etag: String,
     shard_sha256: String,
+    #[serde(default)]
+    original_len: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MultipartUploadMeta {
+    bucket: String,
+    key: String,
+    upload_id: String,
+    data_dir: String,
+    data_shards: usize,
+    parity_shards: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CreateMultipartReq {
+    drive_idx: usize,
+    meta: MultipartUploadMeta,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReadMpMetaReq {
+    drive_idx: usize,
+    upload_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum DiskMpMetaStatus {
+    Offline,
+    Absent,
+    Present(MultipartUploadMeta),
+    Error(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ListPartsReq {
+    drive_idx: usize,
+    upload_id: String,
+    data_dir: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DiskListedPart {
+    part_number: u32,
+    attempt_id: String,
+    etag: String,
+    size: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum DiskListPartsStatus {
+    Offline,
+    Absent,
+    Present {
+        has_part_or_txn_artifact: bool,
+        parts: Vec<DiskListedPart>,
+    },
+    Error(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -970,6 +1056,7 @@ struct ReadPartResp {
 struct ReadPartReq {
     drive_idx: usize,
     upload_id: String,
+    data_dir: String,
     part_number: u32,
     attempt_id: String,
 }
@@ -984,12 +1071,35 @@ struct CleanupMultipartReq {
 struct CleanupPartReq {
     drive_idx: usize,
     upload_id: String,
+    data_dir: String,
     part_number: u32,
     attempt_id: String,
 }
 
-fn multipart_part_path(upload_id: &str, part_number: u32, attempt_id: &str) -> String {
-    format!(".rustfs.sys/multipart/{upload_id}/part.{part_number}.{attempt_id}")
+fn multipart_upload_dir(upload_id: &str) -> String {
+    format!(".rustfs.sys/multipart/{upload_id}")
+}
+
+fn multipart_data_dir(upload_id: &str, data_dir: &str) -> String {
+    format!(".rustfs.sys/multipart/{upload_id}/{data_dir}")
+}
+
+fn multipart_part_path(
+    upload_id: &str,
+    data_dir: &str,
+    part_number: u32,
+    attempt_id: &str,
+) -> String {
+    format!(".rustfs.sys/multipart/{upload_id}/{data_dir}/part.{part_number}.{attempt_id}")
+}
+
+/// Return `true` when `<upload_dir>/<data_dir>/` contains any non-empty entry
+/// (such as `part.*`, `.part.<N>.rustfs-txn/`, or `.part-txn-<uuid>/`),
+/// matching `rustfs#10683` `has_part_directory_artifact`.
+fn has_part_directory_artifact(entries: &[String]) -> bool {
+    entries
+        .iter()
+        .any(|entry| !entry.trim_end_matches('/').is_empty())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1945,12 +2055,18 @@ impl NodeRpcServer {
 
     async fn handle_stage_part(&self, req: StagePartReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
-        let dir = format!(".rustfs.sys/multipart/{}", req.upload_id);
-        let path = multipart_part_path(&req.upload_id, req.part_number, &req.attempt_id);
+        let dir = multipart_data_dir(&req.upload_id, &req.data_dir);
+        let path = multipart_part_path(
+            &req.upload_id,
+            &req.data_dir,
+            req.part_number,
+            &req.attempt_id,
+        );
         let meta_path = format!("{path}.meta");
         let meta = PartOnDiskMeta {
             part_etag: req.part_etag,
             shard_sha256: req.shard_sha256,
+            original_len: req.original_len,
         };
         let meta_bytes =
             Bytes::from(serde_json::to_vec(&meta).map_err(|e| NetError::Io(e.to_string()))?);
@@ -1977,7 +2093,12 @@ impl NodeRpcServer {
 
     async fn handle_read_part(&self, req: ReadPartReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
-        let path = multipart_part_path(&req.upload_id, req.part_number, &req.attempt_id);
+        let path = multipart_part_path(
+            &req.upload_id,
+            &req.data_dir,
+            req.part_number,
+            &req.attempt_id,
+        );
         let meta_path = format!("{path}.meta");
         let meta_bytes = disk
             .read_file(&meta_path)
@@ -2003,8 +2124,13 @@ impl NodeRpcServer {
 
     async fn handle_cleanup_part(&self, req: CleanupPartReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
-        let dir = format!(".rustfs.sys/multipart/{}", req.upload_id);
-        let path = multipart_part_path(&req.upload_id, req.part_number, &req.attempt_id);
+        let dir = multipart_data_dir(&req.upload_id, &req.data_dir);
+        let path = multipart_part_path(
+            &req.upload_id,
+            &req.data_dir,
+            req.part_number,
+            &req.attempt_id,
+        );
         let meta_path = format!("{path}.meta");
         let _ = disk.remove_file(&path).await;
         let _ = disk.remove_file(&meta_path).await;
@@ -2014,10 +2140,139 @@ impl NodeRpcServer {
 
     async fn handle_cleanup_mp(&self, req: CleanupMultipartReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
-        let dir = format!(".rustfs.sys/multipart/{}", req.upload_id);
+        let dir = multipart_upload_dir(&req.upload_id);
         let _ = disk.remove_dir_all(&dir).await;
         let _ = disk.fsync_dir(".rustfs.sys/multipart").await;
         Ok(RpcFrame::new(METHOD_DISK_CLEANUP_MP, Vec::new()))
+    }
+
+    async fn handle_create_mp(&self, req: CreateMultipartReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        // Persist only `<upload_dir>/xl.meta`; `<upload_dir>/<data_dir>/` is created
+        // lazily on `StagePart` so 0-part `ListParts` observes `NotFound` on `<data_dir>/`.
+        let dir = multipart_upload_dir(&req.meta.upload_id);
+        let meta_path = format!("{dir}/xl.meta");
+        let tmp_path = format!("{dir}/xl.meta.tmp");
+        let bytes =
+            Bytes::from(serde_json::to_vec(&req.meta).map_err(|e| NetError::Io(e.to_string()))?);
+        disk.create_dir_all(&dir)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        disk.write_file(&tmp_path, bytes)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        disk.fsync_file(&tmp_path)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        disk.rename(&tmp_path, &meta_path)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        disk.fsync_file(&meta_path)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        fsync_dir_chain(disk, &dir)
+            .await
+            .map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(METHOD_DISK_CREATE_MP, Vec::new()))
+    }
+
+    async fn handle_read_mp_meta(&self, req: ReadMpMetaReq) -> Result<RpcFrame, NetError> {
+        let encode_status = |status: &DiskMpMetaStatus| -> Result<RpcFrame, NetError> {
+            let payload = serde_json::to_vec(status).map_err(|e| NetError::Io(e.to_string()))?;
+            Ok(RpcFrame::new(METHOD_DISK_READ_MP_META, payload))
+        };
+
+        let disk = self.disk(req.drive_idx)?;
+        if disk.is_offline() {
+            return encode_status(&DiskMpMetaStatus::Offline);
+        }
+        let meta_path = format!("{}/xl.meta", multipart_upload_dir(&req.upload_id));
+        match disk.read_file(&meta_path).await {
+            Ok(raw) => match serde_json::from_slice::<MultipartUploadMeta>(&raw) {
+                Ok(meta) => encode_status(&DiskMpMetaStatus::Present(meta)),
+                Err(e) => encode_status(&DiskMpMetaStatus::Error(format!(
+                    "corrupt multipart xl.meta: {e}"
+                ))),
+            },
+            Err(DiskError::NotFound(_)) => encode_status(&DiskMpMetaStatus::Absent),
+            Err(DiskError::Offline) => encode_status(&DiskMpMetaStatus::Offline),
+            Err(e) => encode_status(&DiskMpMetaStatus::Error(e.to_string())),
+        }
+    }
+
+    async fn handle_list_parts(&self, req: ListPartsReq) -> Result<RpcFrame, NetError> {
+        let encode_status = |status: &DiskListPartsStatus| -> Result<RpcFrame, NetError> {
+            let payload = serde_json::to_vec(status).map_err(|e| NetError::Io(e.to_string()))?;
+            Ok(RpcFrame::new(METHOD_DISK_LIST_PARTS, payload))
+        };
+
+        let disk = self.disk(req.drive_idx)?;
+        if disk.is_offline() {
+            return encode_status(&DiskListPartsStatus::Offline);
+        }
+        let dir = multipart_data_dir(&req.upload_id, &req.data_dir);
+        let entries = match disk.list_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(DiskError::NotFound(_)) => return encode_status(&DiskListPartsStatus::Absent),
+            Err(DiskError::Offline) => return encode_status(&DiskListPartsStatus::Offline),
+            Err(e) => return encode_status(&DiskListPartsStatus::Error(e.to_string())),
+        };
+
+        // Production `SetDisks::list_parts` (`multipart.rs`) only lists directory
+        // entries (`reduce_quorum_part_numbers` requires both `part.<N>` and
+        // `part.<N>.meta` entries) and `read_parts` reads `part.<N>.meta`; it
+        // never reads shard payloads or verifies shard SHA-256 bitrot during `ListParts`.
+        let has_part_or_txn_artifact = has_part_directory_artifact(&entries);
+        let present_files: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| !e.ends_with('/'))
+            .map(String::as_str)
+            .collect();
+        let mut parts = Vec::new();
+        for entry in &entries {
+            if entry.ends_with('/') {
+                continue;
+            }
+            if let Some(rest) = entry
+                .strip_prefix("part.")
+                .and_then(|s| s.strip_suffix(".meta"))
+                && let Some((part_str, attempt_id)) = rest.split_once('.')
+                && let Ok(part_number) = part_str.parse::<u32>()
+            {
+                let companion_data = format!("part.{part_number}.{attempt_id}");
+                if !present_files.contains(companion_data.as_str()) {
+                    continue;
+                }
+                let meta_path = format!("{dir}/{entry}");
+                let meta_raw = match disk.read_file(&meta_path).await {
+                    Ok(raw) => raw,
+                    Err(DiskError::NotFound(_)) => continue,
+                    Err(DiskError::Offline) => {
+                        return encode_status(&DiskListPartsStatus::Offline);
+                    }
+                    Err(e) => return encode_status(&DiskListPartsStatus::Error(e.to_string())),
+                };
+                let meta: PartOnDiskMeta = match serde_json::from_slice(&meta_raw) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return encode_status(&DiskListPartsStatus::Error(format!(
+                            "corrupt part meta {entry}: {e}"
+                        )));
+                    }
+                };
+                parts.push(DiskListedPart {
+                    part_number,
+                    attempt_id: attempt_id.to_string(),
+                    etag: meta.part_etag,
+                    size: meta.original_len,
+                });
+            }
+        }
+
+        encode_status(&DiskListPartsStatus::Present {
+            has_part_or_txn_artifact,
+            parts,
+        })
     }
 
     async fn handle_sweep_tmp(&self, req: SweepTmpReq) -> Result<RpcFrame, NetError> {
@@ -2999,6 +3254,21 @@ impl RpcHandler for NodeRpcServer {
                     .map_err(|e| NetError::Io(e.to_string()))?;
                 self.handle_read_part(req).await
             }
+            METHOD_DISK_CREATE_MP => {
+                let req: CreateMultipartReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_create_mp(req).await
+            }
+            METHOD_DISK_READ_MP_META => {
+                let req: ReadMpMetaReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_read_mp_meta(req).await
+            }
+            METHOD_DISK_LIST_PARTS => {
+                let req: ListPartsReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_list_parts(req).await
+            }
             METHOD_DISK_CLEANUP_MP => {
                 let req: CleanupMultipartReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
@@ -3079,6 +3349,7 @@ impl RpcHandler for NodeRpcServer {
 struct MultipartSession {
     bucket: String,
     key: String,
+    data_dir: String,
     require_sha256: bool,
     ssec_key_md5: Option<String>,
     checksum_algo: ChecksumAlgorithm,
@@ -4801,6 +5072,388 @@ impl SimCluster {
         Ok(out)
     }
 
+    /// Create a durable multipart upload session on `write_quorum` drives.
+    pub async fn create_multipart_upload(
+        &mut self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<String, StoreError> {
+        let upload_id = self.rng.gen_uuid_v4().to_string();
+        let data_dir = self.rng.gen_uuid_v4().to_string();
+        let meta = MultipartUploadMeta {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            upload_id: upload_id.clone(),
+            data_dir: data_dir.clone(),
+            data_shards: self.topology.data_shards,
+            parity_shards: self.topology.parity_shards,
+        };
+        let mut acked = 0usize;
+        for (node_id, drive_idx, _) in self.drive_slots() {
+            let req = CreateMultipartReq {
+                drive_idx,
+                meta: meta.clone(),
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize CreateMultipartReq");
+            if self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_CREATE_MP, payload),
+                )
+                .await
+                .is_ok()
+            {
+                acked += 1;
+            }
+        }
+        if acked < self.topology.write_quorum {
+            self.cleanup_multipart_parts(via_node, &upload_id).await;
+            return Err(StoreError::WriteQuorumNotMet {
+                acked,
+                required: self.topology.write_quorum,
+            });
+        }
+        self.multipart_sessions.insert(
+            upload_id.clone(),
+            MultipartSession {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                data_dir,
+                require_sha256: false,
+                ssec_key_md5: None,
+                checksum_algo: ChecksumAlgorithm::None,
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(upload_id)
+    }
+
+    /// List committed parts for an active multipart upload using client
+    /// `QuorumAbsence` semantics.
+    pub async fn list_parts(
+        &self,
+        via_node: &str,
+        upload_id: &str,
+    ) -> Result<Vec<ListedPartInfo>, StoreError> {
+        self.list_parts_with_policy(via_node, upload_id, ListPartsAbsencePolicy::QuorumAbsence)
+            .await
+    }
+
+    /// List committed parts for an active multipart upload under an explicit
+    /// absence verification policy (`QuorumAbsence` vs `RequireAllDisks`).
+    pub async fn list_parts_with_policy(
+        &self,
+        via_node: &str,
+        upload_id: &str,
+        policy: ListPartsAbsencePolicy,
+    ) -> Result<Vec<ListedPartInfo>, StoreError> {
+        let total_disks = self.topology.total_drives;
+        let data_shards = self.topology.data_shards;
+        let parity_shards = self.topology.parity_shards;
+        let read_quorum = data_shards;
+        let meta_read_quorum = if parity_shards == 0 {
+            total_disks
+        } else {
+            total_disks.div_ceil(2)
+        };
+
+        // Phase 1: Verify `<upload_dir>/xl.meta` read quorum from disk responses
+        // (`evaluate_object_quorum` + `all_not_found_metadata`); never short-circuit
+        // via in-memory `multipart_sessions`, and reject tied split-brain `data_dir`
+        // winners at `>= meta_read_quorum`.
+        let mut meta_present = 0usize;
+        let mut meta_absent = 0usize;
+        let mut meta_errors = 0usize;
+        let mut data_dir_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+        for (node_id, drive_idx, _) in self.drive_slots() {
+            let req = ReadMpMetaReq {
+                drive_idx,
+                upload_id: upload_id.to_string(),
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize ReadMpMetaReq");
+            match self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_READ_MP_META, payload),
+                )
+                .await
+            {
+                Ok(frame) => match serde_json::from_slice::<DiskMpMetaStatus>(&frame.payload) {
+                    Ok(DiskMpMetaStatus::Offline) => {}
+                    Ok(DiskMpMetaStatus::Error(_)) | Err(_) => meta_errors += 1,
+                    Ok(DiskMpMetaStatus::Absent) => {
+                        meta_absent += 1;
+                    }
+                    Ok(DiskMpMetaStatus::Present(meta)) => {
+                        meta_present += 1;
+                        *data_dir_counts.entry(meta.data_dir).or_insert(0) += 1;
+                    }
+                },
+                Err(
+                    NetError::NodeDown(_)
+                    | NetError::Partitioned { .. }
+                    | NetError::PacketDropped { .. }
+                    | NetError::Timeout { .. },
+                ) => {}
+                Err(
+                    NetError::Io(_) | NetError::ReplyLost { .. } | NetError::UnregisteredNode(_),
+                ) => {
+                    meta_errors += 1;
+                }
+            }
+        }
+
+        if meta_present == 0 && meta_errors == 0 && meta_absent >= 1 {
+            return Err(StoreError::UploadNotFound(upload_id.to_string()));
+        }
+
+        let max_dir_count = data_dir_counts.values().copied().max().unwrap_or(0);
+        let quorum_data_dir = if meta_present >= meta_read_quorum
+            && meta_present >= meta_errors
+            && max_dir_count >= meta_read_quorum
+        {
+            let mut winners = data_dir_counts
+                .into_iter()
+                .filter(|(_, count)| *count == max_dir_count);
+            match (winners.next(), winners.next()) {
+                (Some((dir, _)), None) => Some(dir),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let Some(data_dir) = quorum_data_dir else {
+            self.probes.reachable(
+                "ecstore.list_parts_fail_closed_rejected",
+                json!({
+                    "phase": "xl_meta",
+                    "upload_id": upload_id,
+                    "present": meta_present,
+                    "absent": meta_absent,
+                    "errors": meta_errors,
+                    "required": meta_read_quorum,
+                }),
+            );
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: max_dir_count,
+                required: meta_read_quorum,
+            });
+        };
+
+        // Phase 2: Inspect `<upload_dir>/<data_dir>/` across all drives in the set,
+        // matching `SetDisks::list_parts` (`multipart.rs:3315-3360`).
+        let mut online_responded = 0usize;
+        let mut offline_disks = 0usize;
+        let mut confirmed_absent = 0usize;
+        let mut non_ignored_errors = 0usize;
+        let mut part_attempts: BTreeMap<(u32, String), (usize, ListedPartInfo)> = BTreeMap::new();
+
+        for (node_id, drive_idx, _) in self.drive_slots() {
+            let req = ListPartsReq {
+                drive_idx,
+                upload_id: upload_id.to_string(),
+                data_dir: data_dir.clone(),
+            };
+            let payload = serde_json::to_vec(&req).expect("serialize ListPartsReq");
+            match self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_LIST_PARTS, payload),
+                )
+                .await
+            {
+                Ok(frame) => match serde_json::from_slice::<DiskListPartsStatus>(&frame.payload) {
+                    Ok(DiskListPartsStatus::Offline) => offline_disks += 1,
+                    Ok(DiskListPartsStatus::Error(_)) | Err(_) => non_ignored_errors += 1,
+                    Ok(DiskListPartsStatus::Absent) => {
+                        online_responded += 1;
+                        confirmed_absent += 1;
+                    }
+                    Ok(DiskListPartsStatus::Present {
+                        has_part_or_txn_artifact,
+                        parts,
+                    }) => {
+                        online_responded += 1;
+                        if !has_part_or_txn_artifact {
+                            confirmed_absent += 1;
+                        }
+                        for part in parts {
+                            let entry = part_attempts
+                                .entry((part.part_number, part.attempt_id.clone()))
+                                .or_insert_with(|| {
+                                    (
+                                        0,
+                                        ListedPartInfo {
+                                            part_number: part.part_number,
+                                            etag: part.etag,
+                                            size: part.size,
+                                        },
+                                    )
+                                });
+                            entry.0 += 1;
+                        }
+                    }
+                },
+                Err(
+                    NetError::NodeDown(_)
+                    | NetError::Partitioned { .. }
+                    | NetError::PacketDropped { .. }
+                    | NetError::Timeout { .. },
+                ) => offline_disks += 1,
+                Err(
+                    NetError::Io(_) | NetError::ReplyLost { .. } | NetError::UnregisteredNode(_),
+                ) => {
+                    non_ignored_errors += 1;
+                }
+            }
+        }
+
+        let mut committed_parts: BTreeMap<u32, ListedPartInfo> = BTreeMap::new();
+        let mut minority_attempts: Vec<(u32, usize)> = Vec::new();
+        for ((part_number, _attempt_id), (count, info)) in &part_attempts {
+            if *count >= read_quorum {
+                committed_parts.insert(*part_number, info.clone());
+            } else {
+                minority_attempts.push((*part_number, *count));
+            }
+        }
+
+        if committed_parts.is_empty() {
+            if non_ignored_errors > 0 {
+                self.probes.reachable(
+                    "ecstore.list_parts_fail_closed_rejected",
+                    json!({
+                        "phase": "list_parts_empty_error",
+                        "upload_id": upload_id,
+                        "errors": non_ignored_errors,
+                    }),
+                );
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: online_responded,
+                    required: total_disks,
+                });
+            }
+            match policy {
+                ListPartsAbsencePolicy::QuorumAbsence => {
+                    // `all_online_reduced`: when every drive in the set answered online
+                    // with zero non-ignored errors and no part reached `read_quorum`,
+                    // torn below-quorum artifacts cannot hide a committed part.
+                    if offline_disks == 0
+                        || (confirmed_absent >= read_quorum
+                            && total_disks.saturating_sub(confirmed_absent) < read_quorum)
+                    {
+                        self.probes.reachable(
+                            "ecstore.list_parts_quorum_absence_proven",
+                            json!({
+                                "upload_id": upload_id,
+                                "confirmed_absent": confirmed_absent,
+                                "offline_disks": offline_disks,
+                            }),
+                        );
+                        return Ok(Vec::new());
+                    }
+                    self.probes.reachable(
+                        "ecstore.list_parts_fail_closed_rejected",
+                        json!({
+                            "phase": "list_parts_ambiguous_empty",
+                            "upload_id": upload_id,
+                            "confirmed_absent": confirmed_absent,
+                            "offline_disks": offline_disks,
+                        }),
+                    );
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: confirmed_absent,
+                        required: read_quorum.max(total_disks - read_quorum + 1),
+                    });
+                }
+                ListPartsAbsencePolicy::RequireAllDisks => {
+                    if offline_disks == 0 && confirmed_absent == total_disks {
+                        return Ok(Vec::new());
+                    }
+                    self.probes.reachable(
+                        "ecstore.list_parts_fail_closed_rejected",
+                        json!({
+                            "phase": "list_parts_strict_empty",
+                            "upload_id": upload_id,
+                            "confirmed_absent": confirmed_absent,
+                            "offline_disks": offline_disks,
+                        }),
+                    );
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: confirmed_absent,
+                        required: total_disks,
+                    });
+                }
+            }
+        }
+
+        match policy {
+            ListPartsAbsencePolicy::RequireAllDisks => {
+                if non_ignored_errors > 0 || offline_disks > 0 || online_responded < total_disks {
+                    self.probes.reachable(
+                        "ecstore.list_parts_fail_closed_rejected",
+                        json!({
+                            "phase": "list_parts_strict_incomplete",
+                            "upload_id": upload_id,
+                            "online_responded": online_responded,
+                            "errors": non_ignored_errors,
+                            "offline_disks": offline_disks,
+                        }),
+                    );
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: online_responded,
+                        required: total_disks,
+                    });
+                }
+                for (part_number, count) in minority_attempts {
+                    if !committed_parts.contains_key(&part_number) {
+                        self.probes.reachable(
+                            "ecstore.list_parts_fail_closed_rejected",
+                            json!({
+                                "phase": "list_parts_strict_minority",
+                                "upload_id": upload_id,
+                                "part_number": part_number,
+                                "count": count,
+                            }),
+                        );
+                        return Err(StoreError::ReadQuorumNotMet {
+                            healthy: count,
+                            required: read_quorum,
+                        });
+                    }
+                }
+            }
+            ListPartsAbsencePolicy::QuorumAbsence => {
+                if online_responded < read_quorum || online_responded < non_ignored_errors {
+                    self.probes.reachable(
+                        "ecstore.list_parts_fail_closed_rejected",
+                        json!({
+                            "phase": "list_parts_quorum_err",
+                            "upload_id": upload_id,
+                            "online_responded": online_responded,
+                            "errors": non_ignored_errors,
+                        }),
+                    );
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: online_responded,
+                        required: read_quorum,
+                    });
+                }
+            }
+        }
+
+        Ok(committed_parts.into_values().collect())
+    }
+
     /// Create a new multipart upload session.
     pub fn create_multipart(&mut self, bucket: &str, key: &str) -> String {
         self.create_multipart_with_sha256(bucket, key, false)
@@ -4813,11 +5466,13 @@ impl SimCluster {
         require_sha256: bool,
     ) -> String {
         let upload_id = self.rng.gen_uuid_v4().to_string();
+        let data_dir = self.rng.gen_uuid_v4().to_string();
         self.multipart_sessions.insert(
             upload_id.clone(),
             MultipartSession {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
+                data_dir,
                 require_sha256,
                 ssec_key_md5: None,
                 checksum_algo: ChecksumAlgorithm::None,
@@ -4851,6 +5506,7 @@ impl SimCluster {
             .multipart_sessions
             .get(upload_id)
             .ok_or_else(|| StoreError::UploadNotFound(upload_id.to_string()))?;
+        let data_dir = session.data_dir.clone();
         let etag = sha256_hex(data);
         if session.require_sha256 {
             let Some(PartChecksum::Sha256(expected)) = checksum else {
@@ -4876,11 +5532,13 @@ impl SimCluster {
             let req = StagePartReq {
                 drive_idx,
                 upload_id: upload_id.to_string(),
+                data_dir: data_dir.clone(),
                 part_number,
                 attempt_id: part.attempt_id.clone(),
                 part_etag: part.etag.clone(),
                 shard_sha256: shard.sha256_hex.clone(),
                 shard_bytes: shard.bytes.clone(),
+                original_len: part.plain_len,
             };
             let payload = serde_json::to_vec(&req).expect("serialize StagePartReq");
             if self
@@ -4898,8 +5556,14 @@ impl SimCluster {
         }
 
         if acked < self.topology.write_quorum {
-            self.cleanup_multipart_part(via_node, upload_id, part_number, &part.attempt_id)
-                .await;
+            self.cleanup_multipart_part(
+                via_node,
+                upload_id,
+                &data_dir,
+                part_number,
+                &part.attempt_id,
+            )
+            .await;
             return Err(StoreError::WriteQuorumNotMet {
                 acked,
                 required: self.topology.write_quorum,
@@ -4913,8 +5577,14 @@ impl SimCluster {
             .parts
             .insert(part_number, part);
         if let Some(previous) = previous {
-            self.cleanup_multipart_part(via_node, upload_id, part_number, &previous.attempt_id)
-                .await;
+            self.cleanup_multipart_part(
+                via_node,
+                upload_id,
+                &data_dir,
+                part_number,
+                &previous.attempt_id,
+            )
+            .await;
         }
         Ok(())
     }
@@ -4923,6 +5593,7 @@ impl SimCluster {
         &self,
         via_node: &str,
         upload_id: &str,
+        data_dir: &str,
         part_number: u32,
         attempt_id: &str,
     ) {
@@ -4930,6 +5601,7 @@ impl SimCluster {
             let req = CleanupPartReq {
                 drive_idx,
                 upload_id: upload_id.to_string(),
+                data_dir: data_dir.to_string(),
                 part_number,
                 attempt_id: attempt_id.to_string(),
             };
@@ -4986,6 +5658,7 @@ impl SimCluster {
                 let req = ReadPartReq {
                     drive_idx,
                     upload_id: upload_id.to_string(),
+                    data_dir: sess.data_dir.clone(),
                     part_number,
                     attempt_id: part.attempt_id.clone(),
                 };
@@ -8449,11 +9122,13 @@ impl SimCluster {
             None => None,
         };
         let upload_id = self.rng.gen_uuid_v4().to_string();
+        let data_dir = self.rng.gen_uuid_v4().to_string();
         self.multipart_sessions.insert(
             upload_id.clone(),
             MultipartSession {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
+                data_dir,
                 require_sha256: checksum_algo == ChecksumAlgorithm::Sha256,
                 ssec_key_md5,
                 checksum_algo,
@@ -8537,11 +9212,13 @@ impl SimCluster {
             let req = StagePartReq {
                 drive_idx,
                 upload_id: upload_id.to_string(),
+                data_dir: sess.data_dir.clone(),
                 part_number,
                 attempt_id: part.attempt_id.clone(),
                 part_etag: part.etag.clone(),
                 shard_sha256: shard.sha256_hex.clone(),
                 shard_bytes: shard.bytes.clone(),
+                original_len: part.plain_len,
             };
             let payload = serde_json::to_vec(&req).expect("serialize StagePartReq");
             if self
@@ -8558,8 +9235,14 @@ impl SimCluster {
             }
         }
         if acked < self.topology.write_quorum {
-            self.cleanup_multipart_part(via_node, upload_id, part_number, &part.attempt_id)
-                .await;
+            self.cleanup_multipart_part(
+                via_node,
+                upload_id,
+                &sess.data_dir,
+                part_number,
+                &part.attempt_id,
+            )
+            .await;
             return Err(StoreError::WriteQuorumNotMet {
                 acked,
                 required: self.topology.write_quorum,
@@ -8572,8 +9255,14 @@ impl SimCluster {
             .parts
             .insert(part_number, part);
         if let Some(previous) = previous {
-            self.cleanup_multipart_part(via_node, upload_id, part_number, &previous.attempt_id)
-                .await;
+            self.cleanup_multipart_part(
+                via_node,
+                upload_id,
+                &sess.data_dir,
+                part_number,
+                &previous.attempt_id,
+            )
+            .await;
         }
         Ok(())
     }
@@ -8621,6 +9310,7 @@ impl SimCluster {
                 let req = ReadPartReq {
                     drive_idx,
                     upload_id: upload_id.to_string(),
+                    data_dir: sess.data_dir.clone(),
                     part_number,
                     attempt_id: part.attempt_id.clone(),
                 };
@@ -9281,6 +9971,1396 @@ impl SimCompressionCluster {
 
     pub fn metrics(&self) -> CompressionClusterMetrics {
         self.metrics.lock().expect("metrics poisoned").clone()
+    }
+}
+
+pub(crate) async fn run_degraded_empty_list_parts_scenario(
+    topology: TopologySpec,
+    seed: u64,
+    probes: ProbeRegistry,
+    oracle: &mut crate::oracle::ConsistencyOracle,
+    trace: &mut Vec<String>,
+) -> u64 {
+    let outcome = execute_issue_10678_matrix(topology, seed, Some(probes.clone())).await;
+    probes.always(
+        "degraded_empty_list_parts.xl_meta_quorum_enforced",
+        outcome.xl_meta_quorum_ok,
+        json!({"topology": topology.name}),
+    );
+    probes.always(
+        "degraded_empty_list_parts.degraded_empty_and_part_lifecycle",
+        outcome.degraded_lifecycle_ok,
+        json!({"topology": topology.name}),
+    );
+    probes.always(
+        "degraded_empty_list_parts.all_online_reduced_vs_strict",
+        outcome.all_online_reduced_ok,
+        json!({"topology": topology.name}),
+    );
+    probes.always(
+        "degraded_empty_list_parts.ambiguous_artifacts_and_trailing_slash_fail_closed",
+        outcome.ambiguous_artifacts_ok,
+        json!({"topology": topology.name}),
+    );
+    probes.always(
+        "degraded_empty_list_parts.minority_attempts_and_error_reduction_fail_closed",
+        outcome.minority_and_error_reduction_ok,
+        json!({"topology": topology.name}),
+    );
+    probes.always(
+        "degraded_empty_list_parts.subquorum_crash_fails_closed",
+        outcome.subquorum_crash_ok,
+        json!({"topology": topology.name}),
+    );
+    probes.always(
+        "degraded_empty_list_parts.partition_crash_reboot_and_negative_controls",
+        outcome.partition_crash_and_neg_ctrl_ok,
+        json!({"topology": topology.name}),
+    );
+    for violation in outcome.violations {
+        oracle.record_violation("degraded_empty_list_parts", topology.name, violation);
+    }
+    trace.push(format!(
+        "degraded_empty_list_parts:topology={}:drives={}:xl_meta={}:lifecycle={}:all_online={}:ambig={}:minority_err={}:subquorum={}:part_crash_neg={}",
+        topology.name,
+        topology.total_drives,
+        outcome.xl_meta_quorum_ok,
+        outcome.degraded_lifecycle_ok,
+        outcome.all_online_reduced_ok,
+        outcome.ambiguous_artifacts_ok,
+        outcome.minority_and_error_reduction_ok,
+        outcome.subquorum_crash_ok,
+        outcome.partition_crash_and_neg_ctrl_ok,
+    ));
+    outcome.ops
+}
+
+struct Issue10678Outcome {
+    ops: u64,
+    xl_meta_quorum_ok: bool,
+    degraded_lifecycle_ok: bool,
+    all_online_reduced_ok: bool,
+    ambiguous_artifacts_ok: bool,
+    minority_and_error_reduction_ok: bool,
+    subquorum_crash_ok: bool,
+    partition_crash_and_neg_ctrl_ok: bool,
+    violations: Vec<String>,
+}
+
+async fn read_upload_meta_from_disk(cluster: &SimCluster, upload_id: &str) -> MultipartUploadMeta {
+    let meta_path = format!("{}/xl.meta", multipart_upload_dir(upload_id));
+    for (node_id, drive_idx, _) in cluster.drive_slots() {
+        if let Ok(raw) = cluster.nodes[&node_id].disks[drive_idx]
+            .read_file(&meta_path)
+            .await
+            && let Ok(meta) = serde_json::from_slice::<MultipartUploadMeta>(&raw)
+        {
+            return meta;
+        }
+    }
+    panic!("missing xl.meta for upload {upload_id}");
+}
+
+async fn read_upload_data_dir_from_disk(cluster: &SimCluster, upload_id: &str) -> String {
+    read_upload_meta_from_disk(cluster, upload_id)
+        .await
+        .data_dir
+}
+
+fn count_list_parts_rpcs(cluster: &SimCluster) -> usize {
+    cluster
+        .network
+        .trace_snapshot()
+        .into_iter()
+        .filter(|ev| ev.method == METHOD_DISK_LIST_PARTS)
+        .count()
+}
+
+fn is_503_read_quorum(res: &Result<Vec<ListedPartInfo>, StoreError>) -> bool {
+    matches!(res, Err(StoreError::ReadQuorumNotMet { .. }))
+        && res.as_ref().unwrap_err().http_status() == 503
+}
+
+/// Unpatched mutant 1: `BTreeMap::into_iter().max_by_key` tie-breaker silently picks
+/// the lexicographically largest `data_dir` on an `8 vs 8` split-brain `xl.meta` tie.
+fn mutant_lexicographic_split_brain_data_dir(
+    counts: &BTreeMap<String, usize>,
+    meta_read_quorum: usize,
+) -> Option<String> {
+    counts
+        .iter()
+        .max_by_key(|(_, count)| **count)
+        .filter(|(_, count)| **count >= meta_read_quorum)
+        .map(|(dir, _)| dir.clone())
+}
+
+/// Unpatched mutant 2: directory artifact check that ignores hidden `.part*`
+/// transaction directories returned with trailing `/` by `list_dir`.
+fn mutant_ignores_hidden_txn_directory_artifact(entries: &[String]) -> bool {
+    entries.iter().any(|entry| entry.starts_with("part."))
+}
+
+async fn verify_4x4_split_brain_and_not_found_quorum(
+    seed: u64,
+    shared_probes: Option<ProbeRegistry>,
+) -> (bool, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut check = |cond: bool, msg: String| {
+        if !cond {
+            violations.push(msg);
+        }
+    };
+
+    let t4x4 = crate::topology::TopologyKind::FourByFour.spec();
+    let mut cl = SimCluster::new_with_config(
+        t4x4,
+        seed ^ 0x4408_4408,
+        ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.0,
+        },
+    );
+    if let Some(ref p) = shared_probes {
+        cl.probes = p.clone();
+    }
+
+    // (a) `8 vs 8` split-brain `data_dir` tie on `4x4` (`meta_read_quorum = 8`):
+    //     Unpatched `max_by_key` mutant accepts the tie; production-aligned Phase 1
+    //     MUST fail closed with 503 (`ReadQuorumNotMet`). Healing 1 drive to `9 vs 7`
+    //     restores a unique winner and returns `Ok([])`.
+    let split_uid = cl
+        .create_multipart_upload("n1", "harbor", "blobs/split-brain-8v8")
+        .await
+        .expect("4x4 split-brain create_multipart_upload");
+    let base_meta = read_upload_meta_from_disk(&cl, &split_uid).await;
+    let meta_path = format!("{}/xl.meta", multipart_upload_dir(&split_uid));
+    let dir_a = "00000000-0000-4000-8000-00000000000a".to_string();
+    let dir_b = "ffffffff-ffff-4fff-8fff-fffffffffffb".to_string();
+    let slots = cl.drive_slots();
+    for (idx, (node_id, drive_idx, _)) in slots.iter().enumerate() {
+        let mut m = base_meta.clone();
+        m.data_dir = if idx < 8 {
+            dir_a.clone()
+        } else {
+            dir_b.clone()
+        };
+        let bytes = Bytes::from(serde_json::to_vec(&m).unwrap());
+        cl.nodes[node_id].disks[*drive_idx]
+            .write_file(&meta_path, bytes)
+            .await
+            .unwrap();
+        cl.nodes[node_id].disks[*drive_idx]
+            .fsync_file(&meta_path)
+            .await
+            .unwrap();
+    }
+    let split_counts = BTreeMap::from([(dir_a.clone(), 8usize), (dir_b.clone(), 8usize)]);
+    let mutant_accepts_tie = mutant_lexicographic_split_brain_data_dir(&split_counts, 8).is_some();
+    let split_res = cl.list_parts("n1", &split_uid).await;
+    check(
+        mutant_accepts_tie && is_503_read_quorum(&split_res),
+        format!(
+            "4x4 8-vs-8 split-brain data_dir must fail closed with 503 (mutant={mutant_accepts_tie}): {split_res:?}"
+        ),
+    );
+
+    // Break the tie to `9 vs 7` -> unique winner at `>= 8` succeeds.
+    {
+        let (n8, d8, _) = &slots[8];
+        let mut m = base_meta.clone();
+        m.data_dir = dir_a;
+        cl.nodes[n8].disks[*d8]
+            .write_file(&meta_path, Bytes::from(serde_json::to_vec(&m).unwrap()))
+            .await
+            .unwrap();
+        cl.nodes[n8].disks[*d8]
+            .fsync_file(&meta_path)
+            .await
+            .unwrap();
+    }
+    let healed_split_res = cl.list_parts("n1", &split_uid).await;
+    check(
+        healed_split_res == Ok(Vec::new()),
+        format!("4x4 9-vs-7 unique data_dir winner >= 8 must succeed: {healed_split_res:?}"),
+    );
+
+    // (b) `all_not_found_metadata` & `evaluate_object_quorum` boundaries on `4x4`:
+    //     1) `12` absent + `4` present (`meta_absent >= write_quorum` while `meta_present > 0`) -> 503 (NOT 404!).
+    //     2) `8` absent + `8` offline (`meta_present == 0 && meta_errors == 0 && meta_absent >= 1`) -> 404 `UploadNotFound`!
+    //     3) `15` absent + `1` corrupt `xl.meta` (`meta_errors == 1`) -> 503 (NOT 404!).
+    let boundary_uid = cl
+        .create_multipart_upload("n1", "harbor", "blobs/not-found-boundaries")
+        .await
+        .expect("4x4 boundary create_multipart_upload");
+    let boundary_meta_path = format!("{}/xl.meta", multipart_upload_dir(&boundary_uid));
+    for (node_id, drive_idx, _) in slots.iter().take(12) {
+        cl.nodes[node_id].disks[*drive_idx]
+            .remove_file(&boundary_meta_path)
+            .await
+            .unwrap();
+    }
+    let minority_present_res = cl.list_parts("n1", &boundary_uid).await;
+    check(
+        is_503_read_quorum(&minority_present_res),
+        format!(
+            "12 absent + 4 present xl.meta on 4x4 must fail closed with 503 (not UploadNotFound): {minority_present_res:?}"
+        ),
+    );
+
+    for (node_id, drive_idx, _) in slots.iter().skip(12) {
+        cl.nodes[node_id].disks[*drive_idx]
+            .remove_file(&boundary_meta_path)
+            .await
+            .unwrap();
+    }
+    for (node_id, drive_idx, _) in slots.iter().skip(8) {
+        cl.set_drive_offline(node_id, *drive_idx, true);
+    }
+    let eight_absent_eight_offline = cl.list_parts("n1", &boundary_uid).await;
+    check(
+        matches!(
+            eight_absent_eight_offline,
+            Err(StoreError::UploadNotFound(_))
+        ),
+        format!(
+            "8 absent + 8 offline xl.meta (all_not_found_metadata) must return UploadNotFound: {eight_absent_eight_offline:?}"
+        ),
+    );
+    for (node_id, drive_idx, _) in slots.iter().skip(8) {
+        cl.set_drive_offline(node_id, *drive_idx, false);
+    }
+
+    let (c_node, c_drive, _) = &slots[0];
+    cl.nodes[c_node].disks[*c_drive]
+        .write_file(&boundary_meta_path, Bytes::from_static(b"{corrupt-xl-meta"))
+        .await
+        .unwrap();
+    let absent_plus_one_err = cl.list_parts("n1", &boundary_uid).await;
+    check(
+        is_503_read_quorum(&absent_plus_one_err),
+        format!(
+            "15 absent + 1 corrupt xl.meta must fail closed with 503 (not UploadNotFound): {absent_plus_one_err:?}"
+        ),
+    );
+
+    (violations.is_empty(), violations)
+}
+
+async fn verify_network_partition_and_crash_reboot(
+    topology: TopologySpec,
+    seed: u64,
+    shared_probes: Option<ProbeRegistry>,
+) -> (bool, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut check = |cond: bool, msg: String| {
+        if !cond {
+            violations.push(msg);
+        }
+    };
+
+    // Use the active topology when multi-node (`nodes >= 3`), otherwise a `4x4`
+    // multi-node cluster so `SimNetwork::partition` is always genuinely exercised.
+    let part_topo = if topology.nodes >= 3 {
+        topology
+    } else {
+        crate::topology::TopologyKind::FourByFour.spec()
+    };
+    let mut cl = SimCluster::new_with_config(
+        part_topo,
+        seed ^ 0x9A27_C8A5,
+        ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.0,
+        },
+    );
+    if let Some(ref p) = shared_probes {
+        cl.probes = p.clone();
+    }
+    let node_ids = part_topo.node_ids();
+    let isolated = node_ids.last().unwrap().clone();
+    let majority: Vec<&str> = node_ids[..node_ids.len() - 1]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    // 1. `SimNetwork::isolate_node`: partition 1 live node from the majority quorum.
+    //    - `pre_part_uid` (created before partition): `isolated` holds `xl.meta` locally
+    //      below `meta_read_quorum`, so `isolated` fails closed with 503 while `majority`
+    //      proves empty `ListParts` (`Ok([])`) and `RequireAllDisks` fails closed with 503.
+    //    - `post_part_uid` (created during partition): `isolated` has only local `Absent`
+    //      plus partitioned peers (`all_not_found_metadata` -> `UploadNotFound`), while
+    //      `majority` proves empty `ListParts` (`Ok([])`).
+    let pre_part_uid = cl
+        .create_multipart_upload(majority[0], "harbor", "blobs/net-pre-partition")
+        .await
+        .expect("create_multipart_upload before partition");
+    cl.network.isolate_node(&isolated);
+    let post_part_uid = cl
+        .create_multipart_upload(majority[0], "harbor", "blobs/net-post-partition")
+        .await
+        .expect("create_multipart_upload across majority partition");
+    let maj_pre_empty = cl.list_parts(majority[0], &pre_part_uid).await;
+    let maj_post_empty = cl.list_parts(majority[0], &post_part_uid).await;
+    let maj_strict = cl
+        .list_parts_with_policy(
+            majority[0],
+            &post_part_uid,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let iso_pre_res = cl.list_parts(&isolated, &pre_part_uid).await;
+    let iso_post_res = cl.list_parts(&isolated, &post_part_uid).await;
+    check(
+        maj_pre_empty == Ok(Vec::new())
+            && maj_post_empty == Ok(Vec::new())
+            && is_503_read_quorum(&maj_strict)
+            && is_503_read_quorum(&iso_pre_res)
+            && matches!(iso_post_res, Err(StoreError::UploadNotFound(_))),
+        format!(
+            "SimNetwork partition ListParts mismatch: maj_pre={maj_pre_empty:?}, maj_post={maj_post_empty:?}, maj_strict={maj_strict:?}, iso_pre={iso_pre_res:?}, iso_post={iso_post_res:?}"
+        ),
+    );
+    cl.network.heal_all();
+
+    // 2. `SimDiskIo::crash_and_reboot` (ALICE volatile page-cache drop):
+    //    Plant an un-fsynced volatile `.part-txn-volatile/` directory entry on `majority[0]`
+    //    drive 0, verify `RequireAllDisks` sees it before crash, then crash-and-reboot all drives:
+    //    durable `xl.meta` survives while un-fsynced volatile directory entries disappear,
+    //    and a durable fsynced `upload_part` survives a second `crash_and_reboot`.
+    let crash_uid = cl
+        .create_multipart_upload(majority[0], "harbor", "blobs/crash-reboot")
+        .await
+        .expect("create_multipart_upload before crash_and_reboot");
+    let crash_data_dir = read_upload_data_dir_from_disk(&cl, &crash_uid).await;
+    let crash_dir_path = multipart_data_dir(&crash_uid, &crash_data_dir);
+    let volatile_txn = format!("{crash_dir_path}/.part-txn-volatile");
+    cl.nodes[majority[0]].disks[0]
+        .create_dir_all(&volatile_txn)
+        .await
+        .unwrap();
+    let pre_crash_strict = cl
+        .list_parts_with_policy(
+            majority[0],
+            &crash_uid,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    for env in cl.nodes.values() {
+        for disk in &env.disks {
+            disk.crash_and_reboot();
+        }
+    }
+    let post_crash_strict = cl
+        .list_parts_with_policy(
+            majority[0],
+            &crash_uid,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let durable_payload = b"durable-part-survives-power-loss";
+    cl.upload_part(majority[0], &crash_uid, 1, durable_payload)
+        .await
+        .expect("upload_part after first crash_and_reboot");
+    for env in cl.nodes.values() {
+        for disk in &env.disks {
+            disk.crash_and_reboot();
+        }
+    }
+    let post_part_crash = cl.list_parts(majority[1], &crash_uid).await;
+    check(
+        is_503_read_quorum(&pre_crash_strict)
+            && post_crash_strict == Ok(Vec::new())
+            && post_part_crash
+                == Ok(vec![ListedPartInfo {
+                    part_number: 1,
+                    etag: sha256_hex(durable_payload),
+                    size: durable_payload.len(),
+                }]),
+        format!(
+            "SimDiskIo crash_and_reboot mismatch: pre_strict={pre_crash_strict:?}, post_strict={post_crash_strict:?}, post_part={post_part_crash:?}"
+        ),
+    );
+
+    (violations.is_empty(), violations)
+}
+
+async fn execute_issue_10678_matrix(
+    topology: TopologySpec,
+    seed: u64,
+    shared_probes: Option<ProbeRegistry>,
+) -> Issue10678Outcome {
+    let mut violations = Vec::new();
+    let mut ops = 0u64;
+    let (split_and_nf_ok, split_violations) =
+        verify_4x4_split_brain_and_not_found_quorum(seed, shared_probes.clone()).await;
+    violations.extend(split_violations);
+    let (net_and_crash_ok, net_crash_violations) =
+        verify_network_partition_and_crash_reboot(topology, seed, shared_probes.clone()).await;
+    violations.extend(net_crash_violations);
+
+    let mut check = |cond: bool, msg: String| {
+        if !cond {
+            violations.push(msg);
+        }
+    };
+
+    // Direct unit parity + negative mutant control for `has_part_directory_artifact` trailing-slash handling.
+    let slash_entries = vec![".part.1.rustfs-txn/".to_string()];
+    let uuid_txn_entries = vec![".part-txn-deadbeef/".to_string()];
+    let artifact_helper_ok = has_part_directory_artifact(&slash_entries)
+        && has_part_directory_artifact(&uuid_txn_entries)
+        && has_part_directory_artifact(&["part.1.attempt".to_string()])
+        && !has_part_directory_artifact(&[])
+        && !has_part_directory_artifact(&["/".to_string(), String::new()]);
+    let artifact_neg_ctrl_ok = !mutant_ignores_hidden_txn_directory_artifact(&slash_entries)
+        && !mutant_ignores_hidden_txn_directory_artifact(&uuid_txn_entries);
+    check(
+        artifact_helper_ok && artifact_neg_ctrl_ok,
+        "has_part_directory_artifact trailing-slash / negative-control check failed".to_string(),
+    );
+    ops += 12;
+
+    let mut cluster = SimCluster::new_with_config(
+        topology,
+        seed,
+        ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.0,
+        },
+    );
+    if let Some(p) = shared_probes {
+        cluster.probes = p;
+    }
+    let bucket = "harbor";
+    let nodes = topology.node_ids();
+    let via_primary = nodes[0].as_str();
+    let via_second = if nodes.len() > 2 {
+        nodes[1].as_str()
+    } else {
+        via_primary
+    };
+
+    // 1. `create_multipart_upload` writes `<upload_dir>/xl.meta` only (no `<data_dir>/`).
+    //    Verify:
+    //    (a) missing `xl.meta` quorum fails closed with 503 even while `multipart_sessions`
+    //        still has the session in memory;
+    //    (b) removing the in-memory session still succeeds strictly from disk `xl.meta` quorum;
+    //    (c) Phase 1 tolerates minority `xl.meta` corruption when `meta_present >= meta_read_quorum`
+    //        and `meta_present >= meta_errors` (`evaluate_object_quorum`).
+    let meta_check_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/meta-quorum")
+        .await
+        .expect("create_multipart_upload for xl.meta check");
+    ops += 1;
+    let meta_check_data_dir = read_upload_data_dir_from_disk(&cluster, &meta_check_id).await;
+    let meta_data_dir_path = multipart_data_dir(&meta_check_id, &meta_check_data_dir);
+    let mut data_dir_absent_everywhere = true;
+    for (node_id, drive_idx, _) in cluster.drive_slots() {
+        if cluster.nodes[&node_id].disks[drive_idx]
+            .list_dir(&meta_data_dir_path)
+            .await
+            .is_ok()
+        {
+            data_dir_absent_everywhere = false;
+        }
+    }
+    check(
+        data_dir_absent_everywhere,
+        "create_multipart_upload must not pre-create <upload_dir>/<data_dir>/".to_string(),
+    );
+
+    let saved_session = cluster
+        .multipart_sessions
+        .remove(&meta_check_id)
+        .expect("session created");
+    let restart_list_res = cluster.list_parts(via_second, &meta_check_id).await;
+    ops += 1;
+    let restart_ok = restart_list_res == Ok(Vec::new());
+    check(
+        restart_ok,
+        format!(
+            "list_parts without in-memory session must rely on disk xl.meta: {restart_list_res:?}"
+        ),
+    );
+    cluster
+        .multipart_sessions
+        .insert(meta_check_id.clone(), saved_session);
+
+    let meta_read_quorum = if topology.parity_shards == 0 {
+        topology.total_drives
+    } else {
+        topology.total_drives.div_ceil(2)
+    };
+    let slots = cluster.drive_slots();
+    let meta_file_path = format!("{}/xl.meta", multipart_upload_dir(&meta_check_id));
+
+    // Verify minority `xl.meta` corruption is tolerated when `meta_present >= meta_read_quorum`
+    // and `meta_present >= meta_errors` (`evaluate_object_quorum`).
+    let mut minority_meta_err_ok = true;
+    if topology.parity_shards > 0 && topology.total_drives > meta_read_quorum {
+        let (c_node, c_drive, _) = &slots[0];
+        let orig_meta = cluster.nodes[c_node].disks[*c_drive]
+            .read_file(&meta_file_path)
+            .await
+            .expect("read original xl.meta");
+        cluster.nodes[c_node].disks[*c_drive]
+            .write_file(&meta_file_path, Bytes::from_static(b"{corrupt-minority-xl"))
+            .await
+            .unwrap();
+        let tolerated_res = cluster.list_parts(via_primary, &meta_check_id).await;
+        ops += 1;
+        minority_meta_err_ok = tolerated_res == Ok(Vec::new());
+        check(
+            minority_meta_err_ok,
+            format!(
+                "Phase 1 must tolerate 1 corrupt xl.meta when meta_present >= meta_read_quorum: {tolerated_res:?}"
+            ),
+        );
+        cluster.nodes[c_node].disks[*c_drive]
+            .write_file(&meta_file_path, orig_meta)
+            .await
+            .unwrap();
+        cluster.nodes[c_node].disks[*c_drive]
+            .fsync_file(&meta_file_path)
+            .await
+            .unwrap();
+    }
+
+    // Delete `xl.meta` on enough drives so `xl.meta` drops below metadata read quorum
+    // (`ceil(N/2)` for parity > 0, `N` for parity == 0) while `multipart_sessions` STILL has it!
+    let meta_delete_target = topology.total_drives - meta_read_quorum + 1;
+    let mut bypass_guard_ok = true;
+    if topology.total_drives > 1 {
+        let mut deleted = 0usize;
+        for (node_id, drive_idx, _) in &slots {
+            if deleted < meta_delete_target && deleted + 1 < topology.total_drives {
+                let _ = cluster.nodes[node_id].disks[*drive_idx]
+                    .remove_file(&meta_file_path)
+                    .await;
+                deleted += 1;
+            }
+        }
+        for (node_id, drive_idx, _) in slots
+            .iter()
+            .skip(deleted)
+            .take(topology.total_drives - deleted - (meta_read_quorum - 1))
+        {
+            cluster.set_drive_offline(node_id, *drive_idx, true);
+        }
+        let bypass_guard_res = cluster.list_parts(via_primary, &meta_check_id).await;
+        ops += 1;
+        bypass_guard_ok = is_503_read_quorum(&bypass_guard_res);
+        check(
+            bypass_guard_ok,
+            format!(
+                "xl.meta below metadata read quorum while session exists in memory must fail closed with 503: {bypass_guard_res:?}"
+            ),
+        );
+        for (node_id, drive_idx, _) in &slots {
+            cluster.set_drive_offline(node_id, *drive_idx, false);
+        }
+    }
+
+    // Also check `EC:0` (`parity == 0`) metadata read quorum `== N` when `multipart_sessions` still has the upload.
+    let ec0_meta_ok = {
+        let ec0_topo = TopologySpec::with_parity("ec0-4x1", 4, 1, 0);
+        let mut ec0_cluster = SimCluster::new_with_config(
+            ec0_topo,
+            seed ^ 0xEC0,
+            ClusterSimConfig {
+                auto_advance_clock: true,
+                disk_perf: None,
+                buggify_prob: 0.0,
+            },
+        );
+        let ec0_uid = ec0_cluster
+            .create_multipart_upload("n1", bucket, "blobs/ec0-meta")
+            .await
+            .expect("ec0 create_multipart_upload");
+        let ec0_meta_path = format!("{}/xl.meta", multipart_upload_dir(&ec0_uid));
+        let _ = ec0_cluster.nodes["n4"].disks[0]
+            .remove_file(&ec0_meta_path)
+            .await;
+        let ec0_res = ec0_cluster.list_parts("n1", &ec0_uid).await;
+        is_503_read_quorum(&ec0_res)
+    };
+    check(
+        ec0_meta_ok,
+        "EC:0 missing 1 xl.meta while session exists in memory must fail closed with 503"
+            .to_string(),
+    );
+    let xl_meta_quorum_ok = data_dir_absent_everywhere
+        && restart_ok
+        && minority_meta_err_ok
+        && bypass_guard_ok
+        && ec0_meta_ok
+        && split_and_nf_ok;
+
+    // Single-drive (`1x1`) fast path after verifying shared `xl.meta`, `4x4` split-brain,
+    // `SimNetwork` partition, `SimDiskIo::crash_and_reboot`, and EC:0 checks.
+    if topology.total_drives == 1 {
+        let uid = cluster
+            .create_multipart_upload(via_primary, bucket, "blobs/1x1")
+            .await
+            .expect("1x1 create_multipart_upload");
+        let empty_res = cluster.list_parts(via_primary, &uid).await;
+        let strict_res = cluster
+            .list_parts_with_policy(via_primary, &uid, ListPartsAbsencePolicy::RequireAllDisks)
+            .await;
+        cluster.set_drive_offline(via_primary, 0, true);
+        let down_res = cluster.list_parts(via_primary, &uid).await;
+        cluster.set_drive_offline(via_primary, 0, false);
+        cluster
+            .upload_part(via_primary, &uid, 1, b"1x1-part")
+            .await
+            .expect("1x1 upload_part");
+        let part_res = cluster.list_parts(via_primary, &uid).await;
+        cluster
+            .complete_multipart(via_primary, &uid)
+            .await
+            .expect("1x1 complete_multipart");
+        let gone_res = cluster.list_parts(via_primary, &uid).await;
+        let lifecycle_ok = empty_res == Ok(Vec::new())
+            && strict_res == Ok(Vec::new())
+            && matches!(part_res, Ok(ref p) if p.len() == 1 && p[0].part_number == 1)
+            && matches!(gone_res, Err(StoreError::UploadNotFound(_)));
+        let sub_ok = is_503_read_quorum(&down_res);
+        check(lifecycle_ok, format!("1x1 lifecycle failed: {empty_res:?}"));
+        check(
+            sub_ok,
+            format!("1x1 offline drive did not fail closed: {down_res:?}"),
+        );
+        return Issue10678Outcome {
+            ops: ops + 6,
+            xl_meta_quorum_ok,
+            degraded_lifecycle_ok: lifecycle_ok,
+            all_online_reduced_ok: true,
+            ambiguous_artifacts_ok: artifact_helper_ok,
+            minority_and_error_reduction_ok: true,
+            subquorum_crash_ok: sub_ok,
+            partition_crash_and_neg_ctrl_ok: artifact_neg_ctrl_ok
+                && split_and_nf_ok
+                && net_and_crash_ok,
+            violations,
+        };
+    }
+
+    // Helper closure-style slot sets for `total_drives >= 3` topologies (`1x4`, `3x1`, `3x2`, `4x1`, `4x2`, `4x4`).
+    let degraded_offline_slots: Vec<(String, usize)> = if nodes.len() > 1 {
+        let last_node = nodes.last().unwrap();
+        (0..topology.drives_per_node)
+            .map(|d| (last_node.clone(), d))
+            .collect()
+    } else {
+        vec![(nodes[0].clone(), topology.drives_per_node - 1)]
+    };
+    let set_degraded_offline = |cl: &SimCluster, offline: bool| {
+        if nodes.len() > 1 {
+            let last_node = nodes.last().unwrap();
+            if offline {
+                cl.crash_node(last_node);
+            } else {
+                cl.restart_node(last_node);
+            }
+        } else {
+            for (n, d) in &degraded_offline_slots {
+                cl.set_drive_offline(n, *d, offline);
+            }
+        }
+    };
+
+    // Create uploads before the degraded outage.
+    let pre_complete_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/pre-complete")
+        .await
+        .expect("pre-crash create_multipart_upload (complete)");
+    let pre_abort_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/pre-abort")
+        .await
+        .expect("pre-crash create_multipart_upload (abort)");
+    let subquorum_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/subquorum")
+        .await
+        .expect("pre-crash create_multipart_upload (subquorum)");
+    let ambig_shard_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/ambig-shard")
+        .await
+        .expect("pre-crash create_multipart_upload (ambig-shard)");
+    let ambig_txn_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/ambig-txn")
+        .await
+        .expect("pre-crash create_multipart_upload (ambig-txn)");
+    let ambig_slash_txn_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/ambig-slash-txn")
+        .await
+        .expect("pre-crash create_multipart_upload (ambig-slash-txn)");
+    let minority_part2_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/minority-part2")
+        .await
+        .expect("pre-crash create_multipart_upload (minority-part2)");
+    let bitrot_non_empty_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/bitrot-non-empty")
+        .await
+        .expect("pre-crash create_multipart_upload (bitrot-non-empty)");
+    let hidden_boundary_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/hidden-boundary")
+        .await
+        .expect("pre-crash create_multipart_upload (hidden-boundary)");
+    ops += 9;
+
+    set_degraded_offline(&cluster, true);
+
+    // 2. Degraded pre/post empty ListParts -> UploadPart -> ListParts -> Complete/Abort,
+    //    including explicit negative-control contrast (`QuorumAbsence` == `Ok([])` vs
+    //    pre-#10683 `RequireAllDisks` == `503 ReadQuorumNotMet` on the exact degraded state).
+    let pre_empty_res = cluster.list_parts(via_primary, &pre_complete_id).await;
+    let strict_pre = cluster
+        .list_parts_with_policy(
+            via_primary,
+            &pre_complete_id,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let degraded_neg_ctrl_ok = pre_empty_res == Ok(Vec::new()) && is_503_read_quorum(&strict_pre);
+    check(
+        pre_empty_res == Ok(Vec::new()),
+        format!("pre-crash empty ListParts failed with 1 faulted node/drive: {pre_empty_res:?}"),
+    );
+    check(
+        is_503_read_quorum(&strict_pre),
+        format!("strict_size must fail closed during degraded outage: {strict_pre:?}"),
+    );
+
+    let post_complete_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/post-complete")
+        .await
+        .expect("post-crash create_multipart_upload (complete)");
+    let post_abort_id = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/post-abort")
+        .await
+        .expect("post-crash create_multipart_upload (abort)");
+    for (label, id) in [
+        ("post-complete", &post_complete_id),
+        ("post-abort", &post_abort_id),
+    ] {
+        let empty = cluster.list_parts(via_primary, id).await;
+        let strict = cluster
+            .list_parts_with_policy(via_primary, id, ListPartsAbsencePolicy::RequireAllDisks)
+            .await;
+        check(
+            empty == Ok(Vec::new()),
+            format!("{label}: empty ListParts failed: {empty:?}"),
+        );
+        check(
+            is_503_read_quorum(&strict),
+            format!("{label}: strict_size must fail closed while degraded: {strict:?}"),
+        );
+    }
+
+    let pre_payload = b"harbor-pre-crash-layer-1";
+    let post_payload = b"harbor-post-crash-layer-1";
+    cluster
+        .upload_part(via_primary, &pre_complete_id, 1, pre_payload)
+        .await
+        .expect("pre-crash upload_part(1)");
+    cluster
+        .upload_part(via_primary, &post_complete_id, 1, post_payload)
+        .await
+        .expect("post-crash upload_part(1)");
+    cluster
+        .upload_part(via_primary, &post_abort_id, 1, b"abort-after-part")
+        .await
+        .expect("post-crash abort upload_part(1)");
+
+    let pre_listed = cluster.list_parts(via_second, &pre_complete_id).await;
+    let post_listed = cluster.list_parts(via_second, &post_complete_id).await;
+    let abort_listed = cluster.list_parts(via_second, &post_abort_id).await;
+    check(
+        pre_listed
+            == Ok(vec![ListedPartInfo {
+                part_number: 1,
+                etag: sha256_hex(pre_payload),
+                size: pre_payload.len(),
+            }]),
+        format!("pre-crash list_parts mismatch: {pre_listed:?}"),
+    );
+    check(
+        post_listed
+            == Ok(vec![ListedPartInfo {
+                part_number: 1,
+                etag: sha256_hex(post_payload),
+                size: post_payload.len(),
+            }]),
+        format!("post-crash list_parts mismatch: {post_listed:?}"),
+    );
+    check(
+        matches!(abort_listed, Ok(ref p) if p.len() == 1 && p[0].part_number == 1),
+        format!("post-abort list_parts mismatch: {abort_listed:?}"),
+    );
+
+    cluster
+        .complete_multipart(via_primary, &pre_complete_id)
+        .await
+        .expect("complete pre-crash upload while degraded");
+    cluster
+        .complete_multipart(via_primary, &post_complete_id)
+        .await
+        .expect("complete post-crash upload while degraded");
+    let got_pre = cluster
+        .get_object(via_second, bucket, "blobs/pre-complete")
+        .await
+        .expect("get pre-complete");
+    let got_post = cluster
+        .get_object(via_second, bucket, "blobs/post-complete")
+        .await
+        .expect("get post-complete");
+    check(
+        got_pre.payload == pre_payload && got_post.payload == post_payload,
+        "completed multipart payload mismatch".to_string(),
+    );
+
+    cluster.abort_multipart(via_primary, &pre_abort_id).await;
+    cluster.abort_multipart(via_primary, &post_abort_id).await;
+    let mut gone_ok = true;
+    for gone_id in [
+        &pre_complete_id,
+        &post_complete_id,
+        &pre_abort_id,
+        &post_abort_id,
+    ] {
+        let gone = matches!(
+            cluster.list_parts(via_primary, gone_id).await,
+            Err(StoreError::UploadNotFound(_))
+        );
+        if !gone {
+            gone_ok = false;
+        }
+        check(
+            gone,
+            format!("completed/aborted upload {gone_id} must return UploadNotFound"),
+        );
+    }
+    ops += 16;
+    let degraded_lifecycle_ok = degraded_neg_ctrl_ok
+        && got_pre.payload == pre_payload
+        && got_post.payload == post_payload
+        && gone_ok;
+
+    // 3. Degraded ambiguity & trailing-slash txn directory artifacts + hidden-committed-part boundary.
+    let online_after_degraded = topology.total_drives - degraded_offline_slots.len();
+    let ambig_artifact_count = if online_after_degraded > topology.read_quorum
+        && topology.total_drives - (online_after_degraded - 1) < topology.read_quorum
+    {
+        topology.read_quorum - degraded_offline_slots.len()
+    } else {
+        1
+    };
+    let ambig_slots: Vec<(String, usize, usize)> = slots
+        .iter()
+        .filter(|(n, d, _)| {
+            !degraded_offline_slots
+                .iter()
+                .any(|(on, od)| on == n && od == d)
+        })
+        .take(ambig_artifact_count)
+        .cloned()
+        .collect();
+
+    let ambig_shard_data_dir = read_upload_data_dir_from_disk(&cluster, &ambig_shard_id).await;
+    let minority_bytes = b"minority-orphan-shard";
+    let shards = encode(minority_bytes, topology.data_shards, topology.parity_shards)
+        .expect("encode minority shard");
+    for (node_id, drive_idx, global_idx) in &ambig_slots {
+        let stage_req = StagePartReq {
+            drive_idx: *drive_idx,
+            upload_id: ambig_shard_id.clone(),
+            data_dir: ambig_shard_data_dir.clone(),
+            part_number: 1,
+            attempt_id: "orphan-attempt".to_string(),
+            part_etag: sha256_hex(minority_bytes),
+            shard_sha256: shards[*global_idx].sha256_hex.clone(),
+            shard_bytes: shards[*global_idx].bytes.clone(),
+            original_len: minority_bytes.len(),
+        };
+        cluster
+            .network
+            .call(
+                via_primary,
+                node_id,
+                RpcFrame::new(
+                    METHOD_DISK_STAGE_PART,
+                    serde_json::to_vec(&stage_req).unwrap(),
+                ),
+            )
+            .await
+            .expect("plant minority shard on online slot");
+    }
+    let ambig_shard_res = cluster.list_parts(via_second, &ambig_shard_id).await;
+    let ambig_shard_ok = is_503_read_quorum(&ambig_shard_res);
+    check(
+        ambig_shard_ok,
+        format!(
+            "{ambig_artifact_count} live shard(s) + degraded outage must fail closed with 503: {ambig_shard_res:?}"
+        ),
+    );
+
+    let ambig_txn_data_dir = read_upload_data_dir_from_disk(&cluster, &ambig_txn_id).await;
+    let txn_dir = multipart_data_dir(&ambig_txn_id, &ambig_txn_data_dir);
+    let txn_path = format!("{txn_dir}/txn.part.1");
+    for (node_id, drive_idx, _) in &ambig_slots {
+        cluster.nodes[node_id].disks[*drive_idx]
+            .create_dir_all(&txn_dir)
+            .await
+            .unwrap();
+        cluster.nodes[node_id].disks[*drive_idx]
+            .write_file(&txn_path, Bytes::from_static(b"pending-txn"))
+            .await
+            .unwrap();
+        cluster.nodes[node_id].disks[*drive_idx]
+            .fsync_file(&txn_path)
+            .await
+            .unwrap();
+        fsync_dir_chain(&cluster.nodes[node_id].disks[*drive_idx], &txn_dir)
+            .await
+            .unwrap();
+    }
+    let ambig_txn_res = cluster.list_parts(via_second, &ambig_txn_id).await;
+    let ambig_txn_ok = is_503_read_quorum(&ambig_txn_res);
+    check(
+        ambig_txn_ok,
+        format!(
+            "{ambig_artifact_count} txn artifact(s) + degraded outage must fail closed with 503: {ambig_txn_res:?}"
+        ),
+    );
+
+    // Trailing-slash `.part.1.rustfs-txn/` and `.part-txn-<uuid>/` directories inside `<data_dir>/`
+    // while degraded offline drives exist MUST each independently fail closed with 503.
+    let slash_data_dir = read_upload_data_dir_from_disk(&cluster, &ambig_slash_txn_id).await;
+    let slash_base = multipart_data_dir(&ambig_slash_txn_id, &slash_data_dir);
+    let part_txn_dir = format!("{slash_base}/.part.1.rustfs-txn");
+    for (node_id, drive_idx, _) in &ambig_slots {
+        cluster.nodes[node_id].disks[*drive_idx]
+            .create_dir_all(&part_txn_dir)
+            .await
+            .unwrap();
+        fsync_dir_chain(&cluster.nodes[node_id].disks[*drive_idx], &slash_base)
+            .await
+            .unwrap();
+    }
+    let slash_txn_res_1 = cluster.list_parts(via_second, &ambig_slash_txn_id).await;
+    // Remove `.part.1.rustfs-txn/` first and verify `<data_dir>/` returns `Ok([])` so
+    // `slash_txn_res_2` is never shadowed by residual `.part.1.rustfs-txn/`.
+    for (node_id, drive_idx, _) in &ambig_slots {
+        cluster.nodes[node_id].disks[*drive_idx]
+            .remove_dir_all(&part_txn_dir)
+            .await
+            .unwrap();
+        fsync_dir_chain(&cluster.nodes[node_id].disks[*drive_idx], &slash_base)
+            .await
+            .unwrap();
+    }
+    let slash_cleared_res = cluster.list_parts(via_second, &ambig_slash_txn_id).await;
+    let part_txn_uuid_dir = format!("{slash_base}/.part-txn-11111111-2222-3333-4444-555555555555");
+    for (node_id, drive_idx, _) in &ambig_slots {
+        cluster.nodes[node_id].disks[*drive_idx]
+            .create_dir_all(&part_txn_uuid_dir)
+            .await
+            .unwrap();
+        fsync_dir_chain(&cluster.nodes[node_id].disks[*drive_idx], &slash_base)
+            .await
+            .unwrap();
+    }
+    let slash_txn_res_2 = cluster.list_parts(via_second, &ambig_slash_txn_id).await;
+    let slash_txn_ok = is_503_read_quorum(&slash_txn_res_1)
+        && slash_cleared_res == Ok(Vec::new())
+        && is_503_read_quorum(&slash_txn_res_2);
+    check(
+        slash_txn_ok,
+        format!(
+            "trailing-slash txn directories + offline disk must independently fail closed with 503: r1={slash_txn_res_1:?}, cleared={slash_cleared_res:?}, r2={slash_txn_res_2:?}"
+        ),
+    );
+
+    // Hidden-committed-part boundary: on `4x4` (N=16, D=12, P=4), `8` online shards + `4` online empty + `4` offline (`8 + 4 = 12 == R`) MUST fail closed with 503!
+    let hidden_data_dir = read_upload_data_dir_from_disk(&cluster, &hidden_boundary_id).await;
+    let hidden_bytes = b"hidden-committed-part-boundary";
+    let hidden_shards = encode(hidden_bytes, topology.data_shards, topology.parity_shards)
+        .expect("encode hidden boundary");
+    let online_hidden_target = topology
+        .read_quorum
+        .saturating_sub(degraded_offline_slots.len())
+        .max(1);
+    let mut planted_hidden = 0usize;
+    for (node_id, drive_idx, global_idx) in &slots {
+        if degraded_offline_slots
+            .iter()
+            .any(|(n, d)| n == node_id && d == drive_idx)
+        {
+            continue;
+        }
+        if planted_hidden >= online_hidden_target {
+            break;
+        }
+        let shard = &hidden_shards[*global_idx];
+        let req = StagePartReq {
+            drive_idx: *drive_idx,
+            upload_id: hidden_boundary_id.clone(),
+            data_dir: hidden_data_dir.clone(),
+            part_number: 1,
+            attempt_id: "hidden-attempt".to_string(),
+            part_etag: sha256_hex(hidden_bytes),
+            shard_sha256: shard.sha256_hex.clone(),
+            shard_bytes: shard.bytes.clone(),
+            original_len: hidden_bytes.len(),
+        };
+        cluster
+            .network
+            .call(
+                via_primary,
+                node_id,
+                RpcFrame::new(METHOD_DISK_STAGE_PART, serde_json::to_vec(&req).unwrap()),
+            )
+            .await
+            .expect("plant hidden boundary shard");
+        planted_hidden += 1;
+    }
+    let hidden_res = cluster.list_parts(via_second, &hidden_boundary_id).await;
+    let hidden_ok = is_503_read_quorum(&hidden_res);
+    check(
+        hidden_ok,
+        format!(
+            "hidden-committed-part boundary ({planted_hidden} online shards + {} offline == R={}) must fail closed with 503: {hidden_res:?}",
+            degraded_offline_slots.len(),
+            topology.read_quorum
+        ),
+    );
+    ops += 6;
+
+    // 4. `minority_attempts` under `QuorumAbsence` vs `RequireAllDisks` while degraded:
+    //    Part 1 is committed (`>= read_quorum`), while Part 2 has a minority of online
+    //    shards (`count + offline >= read_quorum`). Production `SetDisks::list_parts`
+    //    (`multipart.rs:3350-3355`) returns `Ok([Part 1])` under `QuorumAbsence` and
+    //    fails closed with 503 under `RequireAllDisks` (`validate_part_size_observations`).
+    let part1_bytes = b"committed-part-1";
+    cluster
+        .upload_part(via_primary, &minority_part2_id, 1, part1_bytes)
+        .await
+        .expect("upload committed part 1");
+    let expected_part1 = vec![ListedPartInfo {
+        part_number: 1,
+        etag: sha256_hex(part1_bytes),
+        size: part1_bytes.len(),
+    }];
+    let minority_p2_data_dir = read_upload_data_dir_from_disk(&cluster, &minority_part2_id).await;
+    let part2_bytes = b"minority-part-2";
+    let part2_shards = encode(part2_bytes, topology.data_shards, topology.parity_shards)
+        .expect("encode minority part 2");
+    let mut planted_p2 = 0usize;
+    let p2_target = topology
+        .read_quorum
+        .saturating_sub(degraded_offline_slots.len())
+        .max(1);
+    for (node_id, drive_idx, global_idx) in &slots {
+        if degraded_offline_slots
+            .iter()
+            .any(|(n, d)| n == node_id && d == drive_idx)
+        {
+            continue;
+        }
+        if planted_p2 >= p2_target {
+            break;
+        }
+        let shard = &part2_shards[*global_idx];
+        let req = StagePartReq {
+            drive_idx: *drive_idx,
+            upload_id: minority_part2_id.clone(),
+            data_dir: minority_p2_data_dir.clone(),
+            part_number: 2,
+            attempt_id: "p2-minority".to_string(),
+            part_etag: sha256_hex(part2_bytes),
+            shard_sha256: shard.sha256_hex.clone(),
+            shard_bytes: shard.bytes.clone(),
+            original_len: part2_bytes.len(),
+        };
+        cluster
+            .network
+            .call(
+                via_primary,
+                node_id,
+                RpcFrame::new(METHOD_DISK_STAGE_PART, serde_json::to_vec(&req).unwrap()),
+            )
+            .await
+            .expect("plant minority part 2 shard");
+        planted_p2 += 1;
+    }
+    let minority_degraded_quorum = cluster.list_parts(via_second, &minority_part2_id).await;
+    let minority_degraded_strict = cluster
+        .list_parts_with_policy(
+            via_second,
+            &minority_part2_id,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let minority_degraded_ok = minority_degraded_quorum == Ok(expected_part1.clone())
+        && is_503_read_quorum(&minority_degraded_strict);
+    check(
+        minority_degraded_ok,
+        format!(
+            "degraded committed Part 1 + minority Part 2 ({planted_p2} shards + {} offline): QuorumAbsence must return Ok([1]) ({minority_degraded_quorum:?}) and RequireAllDisks must fail 503 ({minority_degraded_strict:?})",
+            degraded_offline_slots.len()
+        ),
+    );
+
+    // 5. Sub-quorum crash MUST fail closed with 503 for both ListParts and CreateMultipartUpload.
+    let subquorum_target_offline = (topology.total_drives - topology.write_quorum + 1)
+        .max(topology.total_drives - topology.read_quorum);
+    let mut extra_offline_slots = Vec::new();
+    for (node_id, drive_idx, _) in &slots {
+        if degraded_offline_slots.len() + extra_offline_slots.len() >= subquorum_target_offline {
+            break;
+        }
+        if !degraded_offline_slots
+            .iter()
+            .any(|(n, d)| n == node_id && d == drive_idx)
+        {
+            cluster.set_drive_offline(node_id, *drive_idx, true);
+            extra_offline_slots.push((node_id.clone(), *drive_idx));
+        }
+    }
+    let sub_list_res = cluster.list_parts(via_primary, &subquorum_id).await;
+    let sub_create_res = cluster
+        .create_multipart_upload(via_primary, bucket, "blobs/subquorum-new")
+        .await;
+    let subquorum_crash_ok = is_503_read_quorum(&sub_list_res)
+        && matches!(sub_create_res, Err(StoreError::WriteQuorumNotMet { .. }))
+        && sub_create_res.as_ref().unwrap_err().http_status() == 503;
+    check(
+        subquorum_crash_ok,
+        format!(
+            "sub-quorum outage must fail ListParts ({sub_list_res:?}) and CreateMultipartUpload ({sub_create_res:?}) with 503"
+        ),
+    );
+
+    // 6. Recover all nodes/drives -> verify:
+    //    (a) `all_online_reduced`: 100% online with torn shard / txn artifact returns `Ok([])`
+    //        under `QuorumAbsence`, while `RequireAllDisks` still fails closed with 503;
+    //    (b) `minority_attempts` with 100% online returns `Ok([Part 1])` under `QuorumAbsence`
+    //        and fails closed with 503 under `RequireAllDisks`;
+    //    (c) Shard payload bitrot does NOT fail `list_parts` (no payload bitrot reads in Phase 2);
+    //    (d) Non-vacuous Phase-2 `part.1.meta` corruption on `parity_shards` drives allows
+    //        `Ok([Part 1])` under `QuorumAbsence` (`reduce_read_quorum_errs`), fails closed
+    //        under `RequireAllDisks`, and fails closed under `QuorumAbsence` once `parity_shards + 1`
+    //        drives have corrupt `part.1.meta` (all proved to execute Phase 2 `METHOD_DISK_LIST_PARTS`);
+    //    (e) Non-vacuous Phase-2 directory listing error on 0-part upload fails closed with 503
+    //        while Phase 1 `xl.meta` succeeds on all drives.
+    for (node_id, drive_idx) in &extra_offline_slots {
+        cluster.set_drive_offline(node_id, *drive_idx, false);
+    }
+    set_degraded_offline(&cluster, false);
+
+    let all_online_shard = cluster.list_parts(via_second, &ambig_shard_id).await;
+    let strict_online_shard = cluster
+        .list_parts_with_policy(
+            via_second,
+            &ambig_shard_id,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let all_online_txn = cluster.list_parts(via_second, &ambig_slash_txn_id).await;
+    let strict_online_txn = cluster
+        .list_parts_with_policy(
+            via_second,
+            &ambig_slash_txn_id,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let all_online_reduced_ok = all_online_shard == Ok(Vec::new())
+        && is_503_read_quorum(&strict_online_shard)
+        && all_online_txn == Ok(Vec::new())
+        && is_503_read_quorum(&strict_online_txn);
+    check(
+        all_online_reduced_ok,
+        format!(
+            "all_online_reduced vs RequireAllDisks mismatch: shard=({all_online_shard:?}, {strict_online_shard:?}), txn=({all_online_txn:?}, {strict_online_txn:?})"
+        ),
+    );
+
+    let minority_recovered_res = cluster.list_parts(via_second, &minority_part2_id).await;
+    let minority_recovered_strict = cluster
+        .list_parts_with_policy(
+            via_second,
+            &minority_part2_id,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let minority_recovered_ok = minority_recovered_res == Ok(expected_part1)
+        && is_503_read_quorum(&minority_recovered_strict);
+    check(
+        minority_recovered_ok,
+        format!(
+            "all-online minority Part 2: QuorumAbsence must return [Part 1] ({minority_recovered_res:?}) and RequireAllDisks must fail 503 ({minority_recovered_strict:?})"
+        ),
+    );
+
+    let bitrot_payload = b"committed-part-with-phase2-meta-errors";
+    cluster
+        .upload_part(via_primary, &bitrot_non_empty_id, 1, bitrot_payload)
+        .await
+        .expect("upload part 1 on all drives");
+    let expected_bitrot_part = vec![ListedPartInfo {
+        part_number: 1,
+        etag: sha256_hex(bitrot_payload),
+        size: bitrot_payload.len(),
+    }];
+    let bitrot_data_dir = read_upload_data_dir_from_disk(&cluster, &bitrot_non_empty_id).await;
+    let bitrot_attempt = cluster.multipart_sessions[&bitrot_non_empty_id].parts[&1]
+        .attempt_id
+        .clone();
+    let corrupt_count = topology.parity_shards.max(1);
+    let corrupt_slots = &slots[slots.len() - corrupt_count..];
+
+    // Shard-payload bitrot on all `corrupt_slots` must NOT fail `ListParts` (even `RequireAllDisks`),
+    // because production `SetDisks::list_parts` never reads shard payloads.
+    for (b_node, b_drive, _) in corrupt_slots {
+        let part_data_path =
+            multipart_part_path(&bitrot_non_empty_id, &bitrot_data_dir, 1, &bitrot_attempt);
+        let mut flipped = cluster.nodes[b_node].disks[*b_drive]
+            .read_file(&part_data_path)
+            .await
+            .expect("read staged shard before bitrot")
+            .to_vec();
+        flipped[0] ^= 0xff;
+        cluster.nodes[b_node].disks[*b_drive]
+            .write_file(&part_data_path, Bytes::from(flipped))
+            .await
+            .expect("write bitrot shard");
+        cluster.nodes[b_node].disks[*b_drive]
+            .fsync_file(&part_data_path)
+            .await
+            .expect("fsync bitrot shard");
+    }
+    let payload_bitrot_strict_res = cluster
+        .list_parts_with_policy(
+            via_primary,
+            &bitrot_non_empty_id,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let payload_bitrot_ignored_ok = payload_bitrot_strict_res == Ok(expected_bitrot_part.clone());
+    check(
+        payload_bitrot_ignored_ok,
+        format!(
+            "shard payload bitrot must not be read during ListParts: {payload_bitrot_strict_res:?}"
+        ),
+    );
+
+    // Targeted Phase-2 `part.1.<attempt>.meta` corruption across `corrupt_count` (`parity_shards`) drives:
+    // Phase 1 `xl.meta` remains intact on 100% of drives, so Phase 2 genuinely executes all `total_drives` RPCs!
+    for (err_node, err_drive, _) in corrupt_slots {
+        let part_meta_path = format!(
+            "{}.meta",
+            multipart_part_path(&bitrot_non_empty_id, &bitrot_data_dir, 1, &bitrot_attempt)
+        );
+        cluster.nodes[err_node].disks[*err_drive]
+            .write_file(&part_meta_path, Bytes::from_static(b"{corrupt-part-1-meta"))
+            .await
+            .expect("corrupt part.1.meta");
+    }
+    let rpcs_before_parity_err = count_list_parts_rpcs(&cluster);
+    let committed_quorum_res = cluster.list_parts(via_primary, &bitrot_non_empty_id).await;
+    let rpcs_after_parity_err = count_list_parts_rpcs(&cluster);
+    let committed_strict_res = cluster
+        .list_parts_with_policy(
+            via_primary,
+            &bitrot_non_empty_id,
+            ListPartsAbsencePolicy::RequireAllDisks,
+        )
+        .await;
+    let parity_phase2_ran = rpcs_after_parity_err - rpcs_before_parity_err == topology.total_drives;
+
+    // Corrupt ONE MORE `part.1.<attempt>.meta` (`parity_shards + 1` errors, `read_quorum - 1` healthy) ->
+    // `QuorumAbsence` now drops below `read_quorum` and MUST fail closed with 503 in Phase 2!
+    let (extra_err_node, extra_err_drive, _) = &slots[slots.len() - corrupt_count - 1];
+    let extra_meta_path = format!(
+        "{}.meta",
+        multipart_part_path(&bitrot_non_empty_id, &bitrot_data_dir, 1, &bitrot_attempt)
+    );
+    cluster.nodes[extra_err_node].disks[*extra_err_drive]
+        .write_file(
+            &extra_meta_path,
+            Bytes::from_static(b"{corrupt-extra-part-meta"),
+        )
+        .await
+        .expect("corrupt extra part.1.meta");
+    let rpcs_before_sub_err = count_list_parts_rpcs(&cluster);
+    let committed_subquorum_err_res = cluster.list_parts(via_primary, &bitrot_non_empty_id).await;
+    let rpcs_after_sub_err = count_list_parts_rpcs(&cluster);
+    let sub_phase2_ran = rpcs_after_sub_err - rpcs_before_sub_err == topology.total_drives;
+
+    let committed_err_ok = payload_bitrot_ignored_ok
+        && parity_phase2_ran
+        && sub_phase2_ran
+        && committed_quorum_res == Ok(expected_bitrot_part)
+        && is_503_read_quorum(&committed_strict_res)
+        && is_503_read_quorum(&committed_subquorum_err_res);
+    check(
+        committed_err_ok,
+        format!(
+            "Phase-2 part.1.meta error reduction mismatch (rpcs_ran={parity_phase2_ran}/{sub_phase2_ran}): quorum_at_parity={committed_quorum_res:?}, strict_at_parity={committed_strict_res:?}, quorum_over_parity={committed_subquorum_err_res:?}"
+        ),
+    );
+
+    // Targeted Phase-2 directory listing error on 0-part upload (`subquorum_id`):
+    // Write a regular file at `<upload_dir>/<data_dir>` on 1 drive while `<upload_dir>/xl.meta`
+    // stays valid on all `total_drives`, proving Phase 1 succeeds and Phase 2 fails closed on
+    // `non_ignored_errors == 1` when `committed_parts.is_empty()`!
+    let sub_data_dir = read_upload_data_dir_from_disk(&cluster, &subquorum_id).await;
+    let sub_data_dir_path = multipart_data_dir(&subquorum_id, &sub_data_dir);
+    cluster.nodes[via_primary].disks[0]
+        .write_file(&sub_data_dir_path, Bytes::from_static(b"not-a-directory"))
+        .await
+        .expect("plant file at <upload_dir>/<data_dir> to trigger Phase-2 list_dir error");
+    let rpcs_before_dir_err = count_list_parts_rpcs(&cluster);
+    let io_err_res = cluster.list_parts(via_second, &subquorum_id).await;
+    let rpcs_after_dir_err = count_list_parts_rpcs(&cluster);
+    let dir_err_phase2_ran = rpcs_after_dir_err - rpcs_before_dir_err == topology.total_drives;
+    cluster.nodes[via_primary].disks[0]
+        .remove_file(&sub_data_dir_path)
+        .await
+        .expect("remove planted non-dir file");
+    let io_recovered_res = cluster.list_parts(via_second, &subquorum_id).await;
+    let io_err_ok =
+        dir_err_phase2_ran && is_503_read_quorum(&io_err_res) && io_recovered_res == Ok(Vec::new());
+    check(
+        io_err_ok,
+        format!(
+            "Phase-2 0-part list_dir error must execute Phase 2 ({dir_err_phase2_ran}) and fail closed with 503 ({io_err_res:?}), then recover ({io_recovered_res:?})"
+        ),
+    );
+    ops += 16;
+
+    Issue10678Outcome {
+        ops,
+        xl_meta_quorum_ok,
+        degraded_lifecycle_ok,
+        all_online_reduced_ok,
+        ambiguous_artifacts_ok: artifact_helper_ok
+            && ambig_shard_ok
+            && ambig_txn_ok
+            && slash_txn_ok
+            && hidden_ok,
+        minority_and_error_reduction_ok: minority_degraded_ok
+            && minority_recovered_ok
+            && committed_err_ok
+            && io_err_ok,
+        subquorum_crash_ok,
+        partition_crash_and_neg_ctrl_ok: artifact_neg_ctrl_ok
+            && degraded_neg_ctrl_ok
+            && split_and_nf_ok
+            && net_and_crash_ok,
+        violations,
     }
 }
 
@@ -13347,5 +15427,45 @@ mod tests {
             d_n4.read_file(&rm_meta_path).await.is_err(),
             "removed object dir must not resurrect after reboot once parent bucket dir was fsynced"
         );
+    }
+
+    async fn run_issue_10678_list_parts_matrix(topology: TopologySpec, seed: u64) {
+        let outcome = execute_issue_10678_matrix(topology, seed, None).await;
+        assert!(
+            outcome.violations.is_empty(),
+            "issue #10678 matrix failed on {} seed={seed}: {:?}",
+            topology.name,
+            outcome.violations
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_10678_degraded_empty_list_parts_respects_quorum_absence() {
+        let t4x1 = TopologySpec::new("4x1", 4, 1);
+        assert_eq!(
+            (
+                t4x1.data_shards,
+                t4x1.parity_shards,
+                t4x1.read_quorum,
+                t4x1.write_quorum
+            ),
+            (2, 2, 2, 3)
+        );
+        let t4x4 = TopologyKind::FourByFour.spec();
+        assert_eq!(
+            (
+                t4x4.data_shards,
+                t4x4.parity_shards,
+                t4x4.read_quorum,
+                t4x4.write_quorum
+            ),
+            (12, 4, 12, 12)
+        );
+
+        for topo in [t4x1, t4x4] {
+            for seed in [10678u64, 2026] {
+                run_issue_10678_list_parts_matrix(topo, seed).await;
+            }
+        }
     }
 }

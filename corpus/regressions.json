@@ -262,6 +262,15 @@
       "seed": 10949,
       "description": "Transient startup MRF 2-slot committed-checkpoint or legacy journal read failure fails closed, recovers via bounded exponential backoff without restart, preserves buffered best-effort hints and guarded halt semantics, heals physical shards to N/N parity, and retains corrupt checkpoints untouched on 4x4",
       "required": true
+    },
+    {
+      "id": "reg-degraded-empty-list-parts-10678-4x4",
+      "backlog_issue": "rustfs/rustfs#10678",
+      "scenario": "degraded-empty-list-parts",
+      "topology": "4x4",
+      "seed": 10678,
+      "description": "Degraded empty ListParts read-quorum absence, 8-vs-8 split-brain data_dir tie rejection, trailing-slash txn fail-closed ambiguity, non-vacuous Phase-2 error reduction, and partition/crash-reboot durability on 4x4",
+      "required": true
     }
   ]
 }

@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 63);
-    assert_eq!(ScenarioKind::GAPS.len(), 19);
+    assert_eq!(ScenarioKind::ALL.len(), 64);
+    assert_eq!(ScenarioKind::GAPS.len(), 20);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
@@ -847,6 +847,57 @@ fn mrf_startup_checkpoint_retry_verifies_issue_10949_probes_deterministically() 
                 "non-determinism in MrfStartupCheckpointRetry ({topo} seed={seed})"
             );
             if seed == 1 {
+                traces.insert(first.trace_sha256.clone());
+            }
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+    assert_eq!(
+        traces.len(),
+        3,
+        "each topology must drive a distinct cluster execution trace"
+    );
+}
+
+#[test]
+fn degraded_empty_list_parts_verifies_issue_10678_probes_deterministically() {
+    let required = [
+        "degraded_empty_list_parts.xl_meta_quorum_enforced",
+        "degraded_empty_list_parts.degraded_empty_and_part_lifecycle",
+        "degraded_empty_list_parts.all_online_reduced_vs_strict",
+        "degraded_empty_list_parts.ambiguous_artifacts_and_trailing_slash_fail_closed",
+        "degraded_empty_list_parts.minority_attempts_and_error_reduction_fail_closed",
+        "degraded_empty_list_parts.subquorum_crash_fails_closed",
+        "degraded_empty_list_parts.partition_crash_reboot_and_negative_controls",
+        "ecstore.list_parts_quorum_absence_proven",
+        "ecstore.list_parts_fail_closed_rejected",
+    ];
+    let mut traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::FourByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+    ] {
+        for seed in [10678u64, 2026] {
+            let first = run_scenario(ScenarioKind::DegradedEmptyListParts, topo, seed);
+            let second = run_scenario(ScenarioKind::DegradedEmptyListParts, topo, seed);
+            assert!(
+                first.passed,
+                "DegradedEmptyListParts failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in DegradedEmptyListParts ({topo} seed={seed})"
+            );
+            if seed == 2026 {
                 traces.insert(first.trace_sha256.clone());
             }
             for probe_id in required {
