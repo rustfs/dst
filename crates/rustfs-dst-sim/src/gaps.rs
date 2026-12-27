@@ -20,12 +20,14 @@
 //! invariant.
 
 mod delete_legacy_ambiguous;
+pub mod fleet_capability;
 mod list_objects_v1_marker;
 mod mrf_startup_checkpoint_retry;
 mod peer_dns;
 mod scanner_continuous_write;
 mod sse_key_routing;
 pub(crate) use delete_legacy_ambiguous::run_delete_legacy_ambiguous_scenario;
+pub(crate) use fleet_capability::run_fleet_capability_scenario;
 pub(crate) use list_objects_v1_marker::run_list_objects_v1_marker_scenario;
 pub(crate) use mrf_startup_checkpoint_retry::run_mrf_startup_checkpoint_retry_scenario;
 pub(crate) use peer_dns::run_peer_dns_bootstrap_scenario;

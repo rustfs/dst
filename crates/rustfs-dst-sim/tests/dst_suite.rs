@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 68);
-    assert_eq!(ScenarioKind::GAPS.len(), 21);
+    assert_eq!(ScenarioKind::ALL.len(), 69);
+    assert_eq!(ScenarioKind::GAPS.len(), 22);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 14);
@@ -1086,5 +1086,55 @@ fn list_objects_v1_marker_verifies_issue_10053_and_10256_probes_deterministicall
         traces.len(),
         6,
         "each of 1x1, 1x4, 3x1, 3x2, 4x2, and 4x4 must produce a distinct execution trace"
+    );
+}
+
+#[test]
+fn fleet_capability_protocol_pr9973_and_10050_probes_are_deterministic() {
+    use rustfs_dst_sim::gaps::fleet_capability::{
+        FLEET_CAPABILITY_ALWAYS_PROBES, FLEET_CAPABILITY_REACHABLE_PROBES,
+    };
+
+    let mut traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        for seed in [1u64, 2026, 9973] {
+            let first = run_scenario(ScenarioKind::FleetCapabilityProtocol, topo, seed);
+            let second = run_scenario(ScenarioKind::FleetCapabilityProtocol, topo, seed);
+            assert!(
+                first.passed,
+                "FleetCapabilityProtocol failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in FleetCapabilityProtocol ({topo} seed={seed})"
+            );
+            if seed == 2026 {
+                traces.insert(first.trace_sha256.clone());
+            }
+            for &probe_id in FLEET_CAPABILITY_ALWAYS_PROBES
+                .iter()
+                .chain(FLEET_CAPABILITY_REACHABLE_PROBES.iter())
+            {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+    assert_eq!(
+        traces.len(),
+        6,
+        "each of 1x1, 1x4, 3x1, 3x2, 4x2, and 4x4 must drive a distinct cluster execution trace"
     );
 }

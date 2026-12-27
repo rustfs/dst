@@ -325,6 +325,15 @@
       "seed": 10053,
       "description": "ListObjects V1 delimiter scan-cursor resumption (<fallback>[rustfs_cache:v2,scan:1,payload:...]), pending_prefix directory boundary preservation, #10256 literal/cross-scope marker routing, and degraded SimCluster listing on 4x4",
       "required": true
+    },
+    {
+      "id": "reg-fleet-capability-protocol-9973-4x4",
+      "backlog_issue": "rustfs/rustfs#9973",
+      "scenario": "fleet-capability-protocol",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Fleet capability ledger v1 (#9973/#10050) fail-closed provenance/watermark/reader-floor validation, TriStateOverride precedence, fence-hardened seqlock runtime, authenticated #3201 boot-epoch & lowercase-hex observe-only RPC proof exchange, stale-epoch/cutover fencing, mutating RenameData isolation, SimNetwork faults, and negative controls on 4x4",
+      "required": true
     }
   ]
 }

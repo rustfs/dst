@@ -33,11 +33,11 @@ use crate::enterprise_data::{
 };
 use crate::gaps::{
     run_conditional_etag_scenario, run_delete_legacy_ambiguous_scenario,
-    run_ec0_fail_closed_scenario, run_ec1_heal_scenario, run_format_bootstrap_scenario,
-    run_list_objects_v1_marker_scenario, run_lock_congestion_scenario,
-    run_mrf_startup_checkpoint_retry_scenario, run_peer_dns_bootstrap_scenario,
-    run_scanner_continuous_write_observation_scenario, run_sse_key_routing_scenario,
-    run_suspended_versioning_scenario,
+    run_ec0_fail_closed_scenario, run_ec1_heal_scenario, run_fleet_capability_scenario,
+    run_format_bootstrap_scenario, run_list_objects_v1_marker_scenario,
+    run_lock_congestion_scenario, run_mrf_startup_checkpoint_retry_scenario,
+    run_peer_dns_bootstrap_scenario, run_scanner_continuous_write_observation_scenario,
+    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -242,6 +242,8 @@ pub enum ScenarioKind {
     DegradedEmptyListParts,
     /// ListObjects V1 delimiter pagination with delete-marker-heavy common prefixes, `<fallback>[rustfs_cache:v2,scan:1,payload:...]` resumption, `pending_prefix` directory boundaries, and `#10256` literal/cross-scope marker routing (rustfs/rustfs#10053, #10256).
     ListObjectsV1Marker,
+    /// Fleet Capability Protocol schema v1 ledger, provenance & watermark validation, TriStateOverride precedence, fence-hardened seqlock runtime, and observe-only RPC proof exchange (rustfs/rustfs#9973, #10050, backlog#3444).
+    FleetCapabilityProtocol,
 }
 
 impl ScenarioKind {
@@ -313,6 +315,16 @@ impl ScenarioKind {
             "scanner_10746.subquorum_xlmeta_preserved_without_part1_deletion",
             AssertionKind::Reachable,
         ),
+        (
+            Self::FleetCapabilityProtocol,
+            "fleet_cap.simnet_fault_recovery_and_rename_data_committed",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::FleetCapabilityProtocol,
+            "fleet_cap.stale_boot_epoch_and_pre_cutover_fenced",
+            AssertionKind::Reachable,
+        ),
     ];
 
     pub const CORE: [ScenarioKind; 9] = [
@@ -373,7 +385,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 21] = [
+    pub const GAPS: [ScenarioKind; 22] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -395,6 +407,7 @@ impl ScenarioKind {
         ScenarioKind::MrfStartupCheckpointRetry,
         ScenarioKind::DegradedEmptyListParts,
         ScenarioKind::ListObjectsV1Marker,
+        ScenarioKind::FleetCapabilityProtocol,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -404,7 +417,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 68] = [
+    pub const ALL: [ScenarioKind; 69] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -473,6 +486,7 @@ impl ScenarioKind {
         ScenarioKind::MrfStartupCheckpointRetry,
         ScenarioKind::DegradedEmptyListParts,
         ScenarioKind::ListObjectsV1Marker,
+        ScenarioKind::FleetCapabilityProtocol,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -549,6 +563,7 @@ impl ScenarioKind {
             Self::MrfStartupCheckpointRetry => "mrf-startup-checkpoint-retry",
             Self::DegradedEmptyListParts => "degraded-empty-list-parts",
             Self::ListObjectsV1Marker => "list-objects-v1-marker",
+            Self::FleetCapabilityProtocol => "fleet-capability-protocol",
         }
     }
 
@@ -757,6 +772,9 @@ impl ScenarioKind {
             }
             Self::ListObjectsV1Marker => {
                 "[G31] ListObjects V1 delimiter pagination advances <fallback>[rustfs_cache:v2,scan:1,payload:...] NextMarker over delete-marker-heavy prefixes without re-wrapping, preserves pending_prefix directory boundaries, and routes literal/cross-scope markers cleanly (intent: rustfs#10053, #10256)"
+            }
+            Self::FleetCapabilityProtocol => {
+                "[G34] Fleet capability ledger v1 (#9973/#10050) fail-closed provenance/watermark decoding, crash-atomic SimDiskIo persistence, TriStateOverride precedence, fence-hardened seqlock reloads, and authenticated #3201 boot-epoch observe-only RPC proof exchange"
             }
         }
     }
@@ -1464,6 +1482,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::ListObjectsV1Marker => {
             ops = run_list_objects_v1_marker_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::FleetCapabilityProtocol => {
+            ops = run_fleet_capability_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
