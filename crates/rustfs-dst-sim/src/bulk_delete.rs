@@ -18,24 +18,30 @@
 //! per-row preconditions and degraded WORM `AccessDenied` preservation, shared
 //! per-set bulk-delete I/O budgets (`16` source reads / `32` journal
 //! publications), S3C-1307 deadline + Suspended older-null replacement +
-//! post-restart inventory reconciliation, and per-disk `DiskBlockingQueue`
+//! post-restart inventory reconciliation, per-disk `DiskBlockingQueue`
 //! `LeasedMutation` worker isolation + `NamespaceMutationLease` cancellation
-//! retention (`rustfs/rustfs#9707`, `#9893`, `#9892`, `#10775`, `#10809`).
+//! retention, and Round-4 healthy multi-pool marker windowing, proportional
+//! distributed window caps (`32`..`96` keys), parallel suspended-bucket
+//! null-version lock checks propagating `ReadQuorumNotMet`, and quorum-tolerant
+//! bounded-budget batched prepared-delete RPCs with legacy fallback
+//! (`rustfs/rustfs#9707`, `#9893`, `#9892`, `#9991`, `#10775`, `#10809`).
 
 use crate::ecstore::fsync_dir_chain;
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
 use crate::topology::{TopologyKind, TopologySpec};
+use async_trait::async_trait;
 use bytes::Bytes;
 use rustfs_dst_faults::probe::{AssertionKind, ProbeRegistry};
 use rustfs_dst_runtime::clock::{Clock, SimClock};
-use rustfs_dst_runtime::disk::{DiskError, DiskIo, SimDiskIo};
+use rustfs_dst_runtime::disk::{CrashSemantics, DiskError, DiskIo, SimDiskIo};
+use rustfs_dst_runtime::network::{NetError, Network, RpcFrame, RpcHandler, SimNetwork};
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
@@ -43,18 +49,41 @@ use uuid::Uuid;
 
 /// Minimum physical keys per local/distributed bulk-delete lock window (`#9707`).
 pub const BULK_DELETE_MIN_WINDOW_KEYS: usize = 8;
-/// Maximum concurrent lock windows dispatched for a single bulk-delete request (`#9707`).
+/// Maximum physical keys per distributed bulk-delete lock window on a single pool (`#9991`).
+pub const BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS: usize = 32;
+/// Maximum proportional distributed window cap across 3+ pools (`#9991`).
+pub const BULK_DELETE_DISTRIBUTED_MULTI_POOL_MAX_WINDOW_KEYS: usize = 96;
+/// Maximum concurrent lock windows dispatched for a local bulk-delete request (`#9707`).
 pub const BULK_DELETE_MAX_WINDOWS: usize = 4;
+/// Maximum concurrent lock windows dispatched for a distributed bulk-delete request (`#9991`).
+pub const BULK_DELETE_DISTRIBUTED_WINDOW_CONCURRENCY: usize = 2;
 /// Per-(pool, set) source metadata read concurrency limit shared across windows (`#9893`).
 pub const BULK_DELETE_SOURCE_READS: usize = 16;
 /// Per-(pool, set) journal publication concurrency limit shared across windows (`#9893`).
 pub const BULK_DELETE_JOURNAL_PUBLICATIONS: usize = 32;
+/// Bounded entry count per batched prepared-delete RPC frame (`#9991`).
+pub const BULK_DELETE_PREPARED_BATCH_CHUNK: usize = 16;
 /// Per-disk unleased foreground blocking worker limit (`crates/ecstore/src/disk/os.rs`).
 pub const FOREGROUND_WORKERS_PER_DISK: usize = 1;
 /// Per-disk concurrent leased namespace worker limit (`crates/ecstore/src/disk/os.rs`, `#10809`).
 pub const MAX_NAMESPACE_WORKERS_PER_DISK: usize = 4;
 /// Directory-object on-disk encoding suffix (`rustfs_utils::path::GLOBAL_DIR_SUFFIX`).
 pub const GLOBAL_DIR_SUFFIX: &str = "__XLDIR__";
+
+pub const METHOD_TRY_PUBLISH_PREPARED_BATCH: &str = "rustfs.node.TryPublishPreparedBatch";
+pub const METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_BATCH: &str =
+    "rustfs.node.TryFinishAndFinalizePreparedBatch";
+pub const METHOD_TRY_PUBLISH_PREPARED_LEGACY: &str = "rustfs.node.TryPublishPrepared";
+pub const METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_LEGACY: &str =
+    "rustfs.node.TryFinishAndFinalizePrepared";
+
+/// Compute proportional distributed lock-window upper cap: `32` keys on 1 pool,
+/// scaling linearly by pool count (`64` on 2 pools, capped at `96` on 3+ pools).
+pub fn distributed_max_window_keys(pool_count: usize) -> usize {
+    BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS
+        .saturating_mul(pool_count.clamp(1, 3))
+        .min(BULK_DELETE_DISTRIBUTED_MULTI_POOL_MAX_WINDOW_KEYS)
+}
 
 /// Encode a trailing-slash directory object (`dir/`) to `dir__XLDIR__`.
 pub fn encode_dir_object(object: &str) -> String {
@@ -243,6 +272,8 @@ pub struct SimDeleteAccounting {
 pub struct BulkDeleteOptions {
     pub no_lock: bool,
     pub single_pool: bool,
+    pub pool_count: usize,
+    pub has_active_decommission_or_rebalance: bool,
     pub distributed: bool,
     pub fold_case: bool,
     pub backslash_is_separator: bool,
@@ -256,13 +287,22 @@ pub struct BulkDeleteOptions {
     pub set_index: usize,
 }
 
-/// Plan lock windows for a `DeleteObjects` batch (`#9707`).
-pub fn delete_lock_windows(
+impl BulkDeleteOptions {
+    pub fn effective_pool_count(&self) -> usize {
+        self.pool_count.max(1)
+    }
+}
+
+/// Plan lock windows for a `DeleteObjects` batch with proportional distributed
+/// upper window cap across `pool_count` pools (`#9707`, `#9991`).
+pub fn delete_lock_windows_for_pools(
     objects: Vec<SimObjectToDelete>,
     distributed: bool,
+    pool_count: usize,
     fold_case: bool,
     backslash_is_separator: bool,
 ) -> Vec<Vec<(usize, SimObjectToDelete)>> {
+    let max_window_keys = distributed_max_window_keys(pool_count).max(BULK_DELETE_MIN_WINDOW_KEYS);
     let mut identities: BTreeMap<String, usize> = BTreeMap::new();
     let mut key_slots: Vec<usize> = Vec::new();
     let mut ordinals: Vec<usize> = Vec::with_capacity(objects.len());
@@ -290,11 +330,14 @@ pub fn delete_lock_windows(
         let repeated_lanes = (repeated * BULK_DELETE_MAX_WINDOWS)
             .div_ceil(key_count)
             .min(BULK_DELETE_MAX_WINDOWS - 1);
-        let repeated_width = repeated.div_ceil(repeated_lanes);
+        let repeated_width = repeated.div_ceil(repeated_lanes).clamp(1, max_window_keys);
         let repeated_windows = repeated.div_ceil(repeated_width);
+        let single_lanes = BULK_DELETE_MAX_WINDOWS
+            .saturating_sub(repeated_windows)
+            .max(1);
         let single_width = (key_count - repeated)
-            .div_ceil(BULK_DELETE_MAX_WINDOWS - repeated_windows)
-            .max(BULK_DELETE_MIN_WINDOW_KEYS);
+            .div_ceil(single_lanes)
+            .clamp(BULK_DELETE_MIN_WINDOW_KEYS, max_window_keys);
         let (mut next_repeated, mut next_single) = (0usize, 0usize);
         for slots in key_slots {
             let window = if slots > 1 {
@@ -312,7 +355,7 @@ pub fn delete_lock_windows(
         let width = if distributed {
             key_count
                 .div_ceil(BULK_DELETE_MAX_WINDOWS)
-                .max(BULK_DELETE_MIN_WINDOW_KEYS)
+                .clamp(BULK_DELETE_MIN_WINDOW_KEYS, max_window_keys)
         } else {
             BULK_DELETE_MIN_WINDOW_KEYS
         };
@@ -326,6 +369,16 @@ pub fn delete_lock_windows(
         windows[assignments[ordinal]].push((index, object));
     }
     windows
+}
+
+/// Plan lock windows for a `DeleteObjects` batch (`#9707`, single-pool distributed cap `32`).
+pub fn delete_lock_windows(
+    objects: Vec<SimObjectToDelete>,
+    distributed: bool,
+    fold_case: bool,
+    backslash_is_separator: bool,
+) -> Vec<Vec<(usize, SimObjectToDelete)>> {
+    delete_lock_windows_for_pools(objects, distributed, 1, fold_case, backslash_is_separator)
 }
 
 /// Shared per-`(pool, set)` bulk-delete I/O permit table (`#9893`).
@@ -503,13 +556,13 @@ impl ObjectVersionHistory {
         self.versions.iter().max_by_key(|v| v.seq)
     }
 
-    fn has_older_null_delete_marker(&self) -> bool {
+    fn has_older_null_version(&self) -> bool {
         let Some(latest) = self.latest() else {
             return false;
         };
-        self.versions.iter().any(|v| {
-            v.version_id.is_none_or(|id| id.is_nil()) && v.is_delete_marker && v.seq < latest.seq
-        })
+        self.versions
+            .iter()
+            .any(|v| v.version_id.is_none_or(|id| id.is_nil()) && v.seq <= latest.seq)
     }
 
     fn find_version(&self, version_id: Option<Uuid>) -> Option<&StoredVersion> {
@@ -768,7 +821,7 @@ struct SlowUnlinkHook {
     armed: Mutex<bool>,
 }
 
-/// Simulated distributed erasure store modeling PR `#9707`, `#9893`, `#9892-B4`, and `#10809`.
+/// Simulated distributed erasure store modeling PR `#9707`, `#9893`, `#9892-B4`, `#9991`, and `#10809`.
 struct SimBulkDeleteStore {
     topology: TopologySpec,
     clock: SimClock,
@@ -784,6 +837,16 @@ struct SimBulkDeleteStore {
     /// Per-spelling metadata cache invalidation counts per `(bucket, wire_spelling)`.
     cache_invalidations: Mutex<BTreeMap<(String, String), usize>>,
     slow_unlinks: Mutex<Vec<Arc<SlowUnlinkHook>>>,
+    /// Concurrency telemetry for parallel suspended-bucket null-version lock checks (`#9991`).
+    active_null_lock_checks: AtomicUsize,
+    peak_null_lock_checks: AtomicUsize,
+    total_null_lock_checks: AtomicUsize,
+    /// Window execution telemetry (`#9991`).
+    active_windows: AtomicUsize,
+    peak_active_windows: AtomicUsize,
+    last_planned_window_count: AtomicUsize,
+    /// Fault hook forcing `ReadQuorumNotMet` during Step 4b null-version lock checks.
+    fail_null_lock_read_quorum: AtomicBool,
     /// Deterministic per-op virtual I/O latencies in milliseconds.
     read_latency_ms: u64,
     journal_latency_ms: u64,
@@ -878,6 +941,13 @@ impl SimBulkDeleteStore {
             peak_held_locks: AtomicUsize::new(0),
             cache_invalidations: Mutex::new(BTreeMap::new()),
             slow_unlinks: Mutex::new(Vec::new()),
+            active_null_lock_checks: AtomicUsize::new(0),
+            peak_null_lock_checks: AtomicUsize::new(0),
+            total_null_lock_checks: AtomicUsize::new(0),
+            active_windows: AtomicUsize::new(0),
+            peak_active_windows: AtomicUsize::new(0),
+            last_planned_window_count: AtomicUsize::new(0),
+            fail_null_lock_read_quorum: AtomicBool::new(false),
             read_latency_ms,
             journal_latency_ms,
         })
@@ -1242,9 +1312,53 @@ impl SimBulkDeleteStore {
         }
     }
 
-    /// Execute `DeleteObjects` with bounded lock windows (`#9707`), shared
-    /// per-set I/O budget (`#9893`), per-row preconditions and degraded WORM
-    /// preservation (`#9892-B4`), and per-spelling cache invalidation dedup.
+    fn enable_alice_crash_semantics(&self) {
+        for disk in &self.disks {
+            disk.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+        }
+    }
+
+    fn record_null_lock_enter(&self) {
+        self.total_null_lock_checks.fetch_add(1, Ordering::Relaxed);
+        let active = self.active_null_lock_checks.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_null_lock_checks
+            .fetch_max(active, Ordering::SeqCst);
+    }
+
+    fn record_null_lock_exit(&self) {
+        self.active_null_lock_checks.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn peak_null_lock_checks(&self) -> usize {
+        self.peak_null_lock_checks.load(Ordering::SeqCst)
+    }
+
+    fn total_null_lock_checks(&self) -> usize {
+        self.total_null_lock_checks.load(Ordering::SeqCst)
+    }
+
+    fn last_planned_window_count(&self) -> usize {
+        self.last_planned_window_count.load(Ordering::SeqCst)
+    }
+
+    fn peak_active_windows(&self) -> usize {
+        self.peak_active_windows.load(Ordering::SeqCst)
+    }
+
+    fn reset_window_telemetry(&self) {
+        self.active_windows.store(0, Ordering::SeqCst);
+        self.peak_active_windows.store(0, Ordering::SeqCst);
+        self.last_planned_window_count.store(0, Ordering::SeqCst);
+    }
+
+    fn set_fail_null_lock_read_quorum(&self, fail: bool) {
+        self.fail_null_lock_read_quorum
+            .store(fail, Ordering::SeqCst);
+    }
+
+    /// Execute `DeleteObjects` with bounded lock windows (`#9707`, `#9991`),
+    /// shared per-set I/O budget (`#9893`), per-row preconditions and degraded
+    /// WORM preservation (`#9892-B4`), and per-spelling cache invalidation dedup.
     async fn delete_objects(
         self: &Arc<Self>,
         bucket: &str,
@@ -1271,21 +1385,30 @@ impl SimBulkDeleteStore {
                 )
         };
 
+        // `#9991` Round-4: Windowing remains active whenever `objects.len() > BULK_DELETE_MIN_WINDOW_KEYS`
+        // (`8`), and healthy multi-pool marker windowing is gated only when
+        // `!opts.single_pool && opts.has_active_decommission_or_rebalance`.
         if objects.len() <= BULK_DELETE_MIN_WINDOW_KEYS
             || opts.no_lock
             || objects.iter().any(|o| o.delete_condition.is_some())
-            || (!opts.single_pool && objects.iter().any(creates_latest_marker))
+            || (!opts.single_pool
+                && opts.has_active_decommission_or_rebalance
+                && objects.iter().any(creates_latest_marker))
         {
+            self.last_planned_window_count.store(1, Ordering::SeqCst);
             return self.delete_window_inner(bucket, objects, opts, 0).await;
         }
 
         let len = objects.len();
-        let windows = delete_lock_windows(
+        let windows = delete_lock_windows_for_pools(
             objects,
             opts.distributed,
+            opts.effective_pool_count(),
             opts.fold_case,
             opts.backslash_is_separator,
         );
+        self.last_planned_window_count
+            .store(windows.len(), Ordering::SeqCst);
         if windows.len() > 1 && opts.bulk_delete_io_budget.is_none() {
             opts.bulk_delete_io_budget = Some(Arc::default());
         }
@@ -1294,9 +1417,15 @@ impl SimBulkDeleteStore {
         let mut errors = vec![None; len];
         let mut accounting = vec![None; len];
 
-        // Dispatch up to `BULK_DELETE_MAX_WINDOWS` lazily; an inactive window
-        // holds zero physical locks until an active window finishes.
-        let active_limit = Arc::new(Semaphore::new(BULK_DELETE_MAX_WINDOWS));
+        // `#9991`: Distributed bulk delete bounds concurrent active windows to `2`
+        // (`BULK_DELETE_DISTRIBUTED_WINDOW_CONCURRENCY`), while local uses `4`
+        // (`BULK_DELETE_MAX_WINDOWS`). Inactive windows hold zero physical locks.
+        let window_concurrency = if opts.distributed {
+            BULK_DELETE_DISTRIBUTED_WINDOW_CONCURRENCY
+        } else {
+            BULK_DELETE_MAX_WINDOWS
+        };
+        let active_limit = Arc::new(Semaphore::new(window_concurrency));
         let mut join_handles = Vec::with_capacity(windows.len());
 
         for (win_idx, window) in windows.into_iter().enumerate() {
@@ -1310,11 +1439,14 @@ impl SimBulkDeleteStore {
             let win_opts = opts.clone();
             join_handles.push(AbortOnDrop(tokio::spawn(async move {
                 let _permit = permit;
+                let cur = store.active_windows.fetch_add(1, Ordering::SeqCst) + 1;
+                store.peak_active_windows.fetch_max(cur, Ordering::SeqCst);
                 let (indices, entries): (Vec<usize>, Vec<SimObjectToDelete>) =
                     window.into_iter().unzip();
                 let res = store
                     .delete_window_inner(&bucket_owned, entries, win_opts, win_idx)
                     .await;
+                store.active_windows.fetch_sub(1, Ordering::SeqCst);
                 (indices, res)
             })));
         }
@@ -1507,6 +1639,76 @@ impl SimBulkDeleteStore {
             }
         }
 
+        // 4b. Parallel suspended-bucket null-version lock checks (`#9991` Round-4):
+        //     Matching `check_null_version_object_lock_delete_inner` + `prefetch_batch_delete_source_read`:
+        //     trigger the `"null"` version lock lookup ONLY when `mode == Suspended`,
+        //     `object.version_id.is_none()`, AND the latest version is non-null (`!v.is_nil()`).
+        //     Any quorum error (`ReadQuorumNotMet`) MUST be propagated into `del_errs[idx]`.
+        let mut suspended_null_checks: BTreeMap<usize, Result<bool, BulkDeleteError>> =
+            BTreeMap::new();
+        if mode == BucketVersioningMode::Suspended {
+            let null_check_indices: Vec<usize> = read_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    objects[idx].version_id.is_none()
+                        && matches!(
+                            source_histories.get(&idx),
+                            Some(Ok(Some(hist)))
+                                if hist
+                                    .latest()
+                                    .and_then(|v| v.version_id)
+                                    .is_some_and(|v| !v.is_nil())
+                        )
+                })
+                .collect();
+            for chunk in null_check_indices.chunks(BULK_DELETE_SOURCE_READS) {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for &idx in chunk {
+                    let store = Arc::clone(self);
+                    let bucket_owned = bucket.to_string();
+                    let phys_key = lock_names[idx].clone();
+                    let set_io_ref = set_io.clone();
+                    handles.push(AbortOnDrop(tokio::spawn(async move {
+                        let _permit = match &set_io_ref {
+                            Some(io) => {
+                                let p = io.source_reads.acquire().await.expect("source_reads sem");
+                                io.record_read_enter();
+                                Some(p)
+                            }
+                            None => None,
+                        };
+                        store.record_null_lock_enter();
+                        tokio::task::yield_now().await;
+                        let check_res = if store.fail_null_lock_read_quorum.load(Ordering::SeqCst) {
+                            Err(BulkDeleteError::ReadQuorumNotMet)
+                        } else {
+                            store
+                                .read_quorum_history(&bucket_owned, &phys_key)
+                                .await
+                                .map(|opt| {
+                                    opt.and_then(|h| h.find_version(None).cloned())
+                                        .is_some_and(|v| !v.is_delete_marker && v.worm_locked)
+                                })
+                        };
+                        store.record_null_lock_exit();
+                        if let Some(io) = &set_io_ref {
+                            io.record_read_exit();
+                        }
+                        (idx, check_res)
+                    })));
+                }
+                for h in handles {
+                    let (idx, check_res) = h.await.expect("suspended null lock check join");
+                    suspended_null_checks.insert(idx, check_res);
+                }
+                if self.read_latency_ms > 0 {
+                    self.clock
+                        .advance(Duration::from_millis(self.read_latency_ms));
+                }
+            }
+        }
+
         // 5. Admission: WORM lock check, expected_identity guard, and grouping by physical key.
         #[derive(Clone, Debug)]
         struct PlannedMutation {
@@ -1545,12 +1747,39 @@ impl SimBulkDeleteStore {
                 }
             }
 
-            // Check WORM lock (COMPLIANCE/LegalHold) on explicit version deletes or unversioned deletes.
+            // Check WORM lock (COMPLIANCE/LegalHold) on explicit version deletes, unversioned
+            // deletes, or Suspended versionless deletes replacing an existing `"null"` version.
             let is_dm = object.version_id.is_none()
                 && matches!(
                     mode,
                     BucketVersioningMode::Enabled | BucketVersioningMode::Suspended
                 );
+            if mode == BucketVersioningMode::Suspended && is_dm {
+                // Direct latest `"null"` version lock check from Step 4 (zero extra read).
+                if hist_opt
+                    .and_then(ObjectVersionHistory::latest)
+                    .is_some_and(|cur| {
+                        cur.version_id.is_none_or(|id| id.is_nil())
+                            && !cur.is_delete_marker
+                            && cur.worm_locked
+                    })
+                {
+                    del_errs[idx] = Some(BulkDeleteError::AccessDenied);
+                    continue;
+                }
+                // Step 4b prefetched `"null"` version lock check when latest was non-null (`!is_nil`).
+                match suspended_null_checks.get(&idx) {
+                    Some(Err(err)) => {
+                        del_errs[idx] = Some(*err);
+                        continue;
+                    }
+                    Some(Ok(true)) => {
+                        del_errs[idx] = Some(BulkDeleteError::AccessDenied);
+                        continue;
+                    }
+                    Some(Ok(false)) | None => {}
+                }
+            }
             if !is_dm && let Some(hist) = hist_opt {
                 let target_locked = match object.version_id {
                     Some(vid) => hist.find_version(Some(vid)).is_some_and(|v| v.worm_locked),
@@ -1566,7 +1795,7 @@ impl SimBulkDeleteStore {
                 && object.version_id.is_none()
                 && is_dm
                 && !opts.data_movement
-                && hist_opt.is_some_and(ObjectVersionHistory::has_older_null_delete_marker);
+                && hist_opt.is_some_and(ObjectVersionHistory::has_older_null_version);
 
             vers_map
                 .entry(lock_names[idx].clone())
@@ -1883,7 +2112,661 @@ impl SimBulkDeleteStore {
     }
 }
 
-/// Comprehensive PR `#9707` + `#9893` + `#9892-B4` deterministic regression scenario.
+/// RPC error codes returned by prepared-delete batch endpoints (`remote_disk.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum PreparedBatchRpcErrorCode {
+    UnsupportedDisk,
+    MethodNotAllowed,
+    Unimplemented,
+    InvalidArgument,
+    InternalIo,
+}
+
+impl PreparedBatchRpcErrorCode {
+    fn is_prepared_delete_batch_fallback_error(self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedDisk
+                | Self::MethodNotAllowed
+                | Self::Unimplemented
+                | Self::InvalidArgument
+        )
+    }
+}
+
+/// Batched prepared-delete RPC wire types (`rustfs/rustfs#9991` Round-4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedPublishEntry {
+    entry_id: usize,
+    physical_key: String,
+    new_history: ObjectVersionHistory,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedPublishBatchRequest {
+    bucket: String,
+    tx_id: Uuid,
+    entries: Vec<PreparedPublishEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedPublishLegacyRequest {
+    bucket: String,
+    tx_id: Uuid,
+    entry: PreparedPublishEntry,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedEntryStatus {
+    entry_id: usize,
+    acked_drives: usize,
+    drive_errors: Vec<BulkDeleteError>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedBatchResponse {
+    rpc_error: Option<PreparedBatchRpcErrorCode>,
+    results: Vec<PreparedEntryStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedFinalizeEntry {
+    entry_id: usize,
+    physical_key: String,
+    commit: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedFinalizeBatchRequest {
+    bucket: String,
+    tx_id: Uuid,
+    entries: Vec<PreparedFinalizeEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PreparedFinalizeLegacyRequest {
+    bucket: String,
+    tx_id: Uuid,
+    entry: PreparedFinalizeEntry,
+}
+
+fn prepared_tx_dir(bucket: &str, physical_key: &str, tx_id: Uuid) -> String {
+    format!("{bucket}/{physical_key}/{tx_id}")
+}
+
+async fn write_durable_stage_file(
+    disk: &SimDiskIo,
+    path: &str,
+    data: &[u8],
+) -> Result<(), DiskError> {
+    let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    if !parent.is_empty() {
+        disk.create_dir_all(parent).await?;
+    }
+    let tmp = format!("{path}.tmp");
+    disk.write_file(&tmp, Bytes::copy_from_slice(data)).await?;
+    disk.fsync_file(&tmp).await?;
+    disk.rename(&tmp, path).await?;
+    disk.fsync_file(path).await?;
+    if !parent.is_empty() {
+        fsync_dir_chain(disk, parent).await?;
+    }
+    Ok(())
+}
+
+/// Stage on-disk delete-recovery state (`delete-prepared`, `delete-target`, and
+/// `xl.meta.bkp` when live `xl.meta` exists) across all reachable drives prior to
+/// `TryPublishPreparedBatch`.
+async fn stage_prepared_delete_on_disks(
+    disks: &[SimDiskIo],
+    bucket: &str,
+    tx_id: Uuid,
+    entries: &[PreparedPublishEntry],
+) {
+    for entry in entries {
+        let tx_dir = prepared_tx_dir(bucket, &entry.physical_key, tx_id);
+        let prepared_bytes =
+            serde_json::to_vec(&entry.new_history).expect("serialize prepared journal");
+        for disk in disks {
+            if disk.is_offline() {
+                continue;
+            }
+            let live_path = format!("{bucket}/{}/xl.meta", entry.physical_key);
+            if let Ok(live_raw) = disk.read_file(&live_path).await {
+                let _ = write_durable_stage_file(disk, &format!("{tx_dir}/xl.meta.bkp"), &live_raw)
+                    .await;
+            }
+            let _ = write_durable_stage_file(
+                disk,
+                &format!("{tx_dir}/delete-prepared"),
+                &prepared_bytes,
+            )
+            .await;
+            let _ = write_durable_stage_file(
+                disk,
+                &format!("{tx_dir}/delete-target"),
+                entry.physical_key.as_bytes(),
+            )
+            .await;
+        }
+    }
+}
+
+/// Check whether `new_history` removes or mutates any WORM-locked version present
+/// in on-disk `existing_history`.
+fn removes_on_disk_worm_locked_version(
+    existing_history: &ObjectVersionHistory,
+    new_history: &ObjectVersionHistory,
+) -> bool {
+    existing_history
+        .versions
+        .iter()
+        .filter(|v| !v.is_delete_marker && v.worm_locked)
+        .any(|locked| {
+            !new_history.versions.iter().any(|cand| {
+                cand.seq == locked.seq
+                    && cand.version_id == locked.version_id
+                    && cand.worm_locked
+                    && !cand.is_delete_marker
+            })
+        })
+}
+
+async fn apply_prepared_publish_entry(
+    disks: &[SimDiskIo],
+    bucket: &str,
+    tx_id: Uuid,
+    entry: &PreparedPublishEntry,
+) -> PreparedEntryStatus {
+    let tx_dir = prepared_tx_dir(bucket, &entry.physical_key, tx_id);
+    let prepared_path = format!("{tx_dir}/delete-prepared");
+    let target_path = format!("{tx_dir}/delete-target");
+    let bkp_path = format!("{tx_dir}/xl.meta.bkp");
+    let committed_path = format!("{tx_dir}/delete-quorum-committed");
+    let mut acked_drives = 0usize;
+    let mut drive_errors = Vec::new();
+
+    for disk in disks {
+        // Evaluate every drive independently: a single faulted drive on a multi-drive
+        // peer MUST NOT abort sibling drives on the same peer (`delete_recovery.rs:7131`).
+        let Ok(prep_raw) = disk.read_file(&prepared_path).await else {
+            drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+            continue;
+        };
+        if disk.read_file(&target_path).await.is_err() {
+            drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+            continue;
+        }
+        let Ok(staged_history) = serde_json::from_slice::<ObjectVersionHistory>(&prep_raw) else {
+            drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+            continue;
+        };
+
+        // Inspect actual on-disk state (`xl.meta` and `xl.meta.bkp`) for WORM retention.
+        let on_disk_existing = match read_history_from_disk(disk, bucket, &entry.physical_key).await
+        {
+            Some(h) => Some(h),
+            None => disk
+                .read_file(&bkp_path)
+                .await
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<ObjectVersionHistory>(&raw).ok()),
+        };
+        if let Some(existing) = &on_disk_existing
+            && removes_on_disk_worm_locked_version(existing, &staged_history)
+        {
+            drive_errors.push(BulkDeleteError::AccessDenied);
+            continue;
+        }
+
+        if write_durable_stage_file(disk, &committed_path, b"committed")
+            .await
+            .is_err()
+        {
+            drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+            continue;
+        }
+        acked_drives += 1;
+    }
+
+    PreparedEntryStatus {
+        entry_id: entry.entry_id,
+        acked_drives,
+        drive_errors,
+    }
+}
+
+async fn apply_prepared_finalize_entry(
+    disks: &[SimDiskIo],
+    bucket: &str,
+    tx_id: Uuid,
+    entry: &PreparedFinalizeEntry,
+) -> PreparedEntryStatus {
+    let tx_dir = prepared_tx_dir(bucket, &entry.physical_key, tx_id);
+    let prepared_path = format!("{tx_dir}/delete-prepared");
+    let target_path = format!("{tx_dir}/delete-target");
+    let bkp_path = format!("{tx_dir}/xl.meta.bkp");
+    let committed_path = format!("{tx_dir}/delete-quorum-committed");
+    let mut acked_drives = 0usize;
+    let mut drive_errors = Vec::new();
+
+    for disk in disks {
+        if entry.commit {
+            let Ok(prep_raw) = disk.read_file(&prepared_path).await else {
+                drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+                continue;
+            };
+            if disk.read_file(&committed_path).await.is_err() {
+                drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+                continue;
+            }
+            let Ok(history) = serde_json::from_slice::<ObjectVersionHistory>(&prep_raw) else {
+                drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+                continue;
+            };
+            if write_history_durable(disk, bucket, &entry.physical_key, &history)
+                .await
+                .is_err()
+            {
+                drive_errors.push(BulkDeleteError::ErasureWriteQuorum);
+                continue;
+            }
+        }
+        let _ = disk.remove_file(&prepared_path).await;
+        let _ = disk.remove_file(&target_path).await;
+        let _ = disk.remove_file(&bkp_path).await;
+        let _ = disk.remove_file(&committed_path).await;
+        let _ = fsync_dir_chain(disk, &tx_dir).await;
+        acked_drives += 1;
+    }
+
+    PreparedEntryStatus {
+        entry_id: entry.entry_id,
+        acked_drives,
+        drive_errors,
+    }
+}
+
+struct PreparedDeletePeer {
+    disks: Vec<SimDiskIo>,
+    batch_fallback_code: Option<PreparedBatchRpcErrorCode>,
+    corrupt_reply: bool,
+    method_counts: Arc<Mutex<BTreeMap<String, usize>>>,
+}
+
+#[async_trait]
+impl RpcHandler for PreparedDeletePeer {
+    async fn handle(&self, _from: &str, request: RpcFrame) -> Result<RpcFrame, NetError> {
+        {
+            let mut counts = self.method_counts.lock().expect("method counts");
+            *counts.entry(request.method.clone()).or_insert(0) += 1;
+        }
+        if self.corrupt_reply {
+            return Ok(RpcFrame::new(
+                request.method,
+                b"\xff{corrupt-not-json".to_vec(),
+            ));
+        }
+        let resp = match request.method.as_str() {
+            METHOD_TRY_PUBLISH_PREPARED_BATCH => {
+                if let Some(code) = self.batch_fallback_code {
+                    PreparedBatchResponse {
+                        rpc_error: Some(code),
+                        results: Vec::new(),
+                    }
+                } else {
+                    let req: PreparedPublishBatchRequest = serde_json::from_slice(&request.payload)
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                    let mut results = Vec::with_capacity(req.entries.len());
+                    for entry in &req.entries {
+                        results.push(
+                            apply_prepared_publish_entry(
+                                &self.disks,
+                                &req.bucket,
+                                req.tx_id,
+                                entry,
+                            )
+                            .await,
+                        );
+                    }
+                    PreparedBatchResponse {
+                        rpc_error: None,
+                        results,
+                    }
+                }
+            }
+            METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_BATCH => {
+                if let Some(code) = self.batch_fallback_code {
+                    PreparedBatchResponse {
+                        rpc_error: Some(code),
+                        results: Vec::new(),
+                    }
+                } else {
+                    let req: PreparedFinalizeBatchRequest =
+                        serde_json::from_slice(&request.payload)
+                            .map_err(|e| NetError::Io(e.to_string()))?;
+                    let mut results = Vec::with_capacity(req.entries.len());
+                    for entry in &req.entries {
+                        results.push(
+                            apply_prepared_finalize_entry(
+                                &self.disks,
+                                &req.bucket,
+                                req.tx_id,
+                                entry,
+                            )
+                            .await,
+                        );
+                    }
+                    PreparedBatchResponse {
+                        rpc_error: None,
+                        results,
+                    }
+                }
+            }
+            METHOD_TRY_PUBLISH_PREPARED_LEGACY => {
+                let req: PreparedPublishLegacyRequest = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                let status =
+                    apply_prepared_publish_entry(&self.disks, &req.bucket, req.tx_id, &req.entry)
+                        .await;
+                PreparedBatchResponse {
+                    rpc_error: None,
+                    results: vec![status],
+                }
+            }
+            METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_LEGACY => {
+                let req: PreparedFinalizeLegacyRequest =
+                    serde_json::from_slice(&request.payload)
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                let status =
+                    apply_prepared_finalize_entry(&self.disks, &req.bucket, req.tx_id, &req.entry)
+                        .await;
+                PreparedBatchResponse {
+                    rpc_error: None,
+                    results: vec![status],
+                }
+            }
+            _ => PreparedBatchResponse {
+                rpc_error: Some(PreparedBatchRpcErrorCode::MethodNotAllowed),
+                results: Vec::new(),
+            },
+        };
+        let encoded = serde_json::to_vec(&resp).map_err(|e| NetError::Io(e.to_string()))?;
+        Ok(RpcFrame::new(request.method, encoded))
+    }
+}
+
+struct PreparedBatchDispatchTarget<'a> {
+    peers: &'a [String],
+    write_quorum: usize,
+    io_budget: &'a Arc<BulkDeleteIoBudget>,
+    pool_index: usize,
+    set_index: usize,
+    allow_legacy_fallback: bool,
+}
+
+async fn dispatch_prepared_delete_batch(
+    net: &SimNetwork,
+    target: &PreparedBatchDispatchTarget<'_>,
+    bucket: &str,
+    tx_id: Uuid,
+    entries: &[PreparedPublishEntry],
+) -> Vec<Option<BulkDeleteError>> {
+    let set_io = target
+        .io_budget
+        .for_set(target.pool_index, target.set_index);
+    let mut publish_acks: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut access_denied_votes: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut peer_legacy: BTreeMap<String, bool> =
+        target.peers.iter().map(|p| (p.clone(), false)).collect();
+    let allow_legacy_fallback = target.allow_legacy_fallback;
+
+    // 1. Bounded-budget batched `TryPublishPreparedBatch` with automatic legacy fallback.
+    for chunk in entries.chunks(BULK_DELETE_PREPARED_BATCH_CHUNK) {
+        let mut handles = Vec::with_capacity(target.peers.len());
+        for peer in target.peers {
+            let net = net.clone();
+            let peer = peer.clone();
+            let bucket = bucket.to_string();
+            let chunk_vec = chunk.to_vec();
+            let set_io = Arc::clone(&set_io);
+            let use_legacy = peer_legacy.get(&peer).copied().unwrap_or(false);
+            handles.push(tokio::spawn(async move {
+                let _permit = set_io
+                    .journal_publications
+                    .acquire()
+                    .await
+                    .expect("journal_publications permit");
+                set_io.record_journal_enter();
+                let mut fell_back = use_legacy;
+                let statuses = if !use_legacy {
+                    let req = PreparedPublishBatchRequest {
+                        bucket: bucket.clone(),
+                        tx_id,
+                        entries: chunk_vec.clone(),
+                    };
+                    match serde_json::to_vec(&req) {
+                        Ok(payload) => match net
+                            .call(
+                                "coordinator",
+                                &peer,
+                                RpcFrame::new(METHOD_TRY_PUBLISH_PREPARED_BATCH, payload),
+                            )
+                            .await
+                        {
+                            Ok(frame) => match serde_json::from_slice::<PreparedBatchResponse>(
+                                &frame.payload,
+                            ) {
+                                Ok(resp) => match resp.rpc_error {
+                                    Some(code)
+                                        if allow_legacy_fallback
+                                            && code.is_prepared_delete_batch_fallback_error() =>
+                                    {
+                                        fell_back = true;
+                                        Vec::new()
+                                    }
+                                    Some(_) => Vec::new(),
+                                    None => resp.results,
+                                },
+                                Err(_) => Vec::new(),
+                            },
+                            Err(_) => Vec::new(),
+                        },
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                let final_statuses = if fell_back {
+                    let mut legacy_out = Vec::with_capacity(chunk_vec.len());
+                    for entry in chunk_vec {
+                        let req = PreparedPublishLegacyRequest {
+                            bucket: bucket.clone(),
+                            tx_id,
+                            entry,
+                        };
+                        if let Ok(payload) = serde_json::to_vec(&req)
+                            && let Ok(frame) = net
+                                .call(
+                                    "coordinator",
+                                    &peer,
+                                    RpcFrame::new(METHOD_TRY_PUBLISH_PREPARED_LEGACY, payload),
+                                )
+                                .await
+                            && let Ok(resp) =
+                                serde_json::from_slice::<PreparedBatchResponse>(&frame.payload)
+                            && resp.rpc_error.is_none()
+                        {
+                            legacy_out.extend(resp.results);
+                        }
+                    }
+                    legacy_out
+                } else {
+                    statuses
+                };
+
+                set_io.record_journal_exit();
+                (peer, fell_back, final_statuses)
+            }));
+        }
+        for h in handles {
+            let (peer, fell_back, statuses) = h.await.expect("publish batch join");
+            if fell_back {
+                peer_legacy.insert(peer, true);
+            }
+            for st in statuses {
+                *publish_acks.entry(st.entry_id).or_insert(0) += st.acked_drives;
+                let denied = st
+                    .drive_errors
+                    .iter()
+                    .filter(|&&e| e == BulkDeleteError::AccessDenied)
+                    .count();
+                if denied > 0 {
+                    *access_denied_votes.entry(st.entry_id).or_insert(0) += denied;
+                }
+            }
+        }
+    }
+
+    // 2. Bounded-budget batched `TryFinishAndFinalizePreparedBatch` with legacy fallback.
+    //    Commit decision per entry depends SOLELY on `published_drives >= write_quorum`
+    //    (`has_receipt_quorum`), tolerating minority drive/peer errors!
+    let finalize_entries: Vec<PreparedFinalizeEntry> = entries
+        .iter()
+        .map(|e| {
+            let acks = publish_acks.get(&e.entry_id).copied().unwrap_or(0);
+            PreparedFinalizeEntry {
+                entry_id: e.entry_id,
+                physical_key: e.physical_key.clone(),
+                commit: acks >= target.write_quorum,
+            }
+        })
+        .collect();
+
+    let mut finalize_acks: BTreeMap<usize, usize> = BTreeMap::new();
+    for chunk in finalize_entries.chunks(BULK_DELETE_PREPARED_BATCH_CHUNK) {
+        let mut handles = Vec::with_capacity(target.peers.len());
+        for peer in target.peers {
+            let net = net.clone();
+            let peer = peer.clone();
+            let bucket = bucket.to_string();
+            let chunk_vec = chunk.to_vec();
+            let set_io = Arc::clone(&set_io);
+            let use_legacy = peer_legacy.get(&peer).copied().unwrap_or(false);
+            handles.push(tokio::spawn(async move {
+                let _permit = set_io
+                    .journal_publications
+                    .acquire()
+                    .await
+                    .expect("journal_publications permit");
+                set_io.record_journal_enter();
+                let mut fell_back = use_legacy;
+                let statuses = if !use_legacy {
+                    let req = PreparedFinalizeBatchRequest {
+                        bucket: bucket.clone(),
+                        tx_id,
+                        entries: chunk_vec.clone(),
+                    };
+                    match serde_json::to_vec(&req) {
+                        Ok(payload) => match net
+                            .call(
+                                "coordinator",
+                                &peer,
+                                RpcFrame::new(
+                                    METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_BATCH,
+                                    payload,
+                                ),
+                            )
+                            .await
+                        {
+                            Ok(frame) => match serde_json::from_slice::<PreparedBatchResponse>(
+                                &frame.payload,
+                            ) {
+                                Ok(resp) => match resp.rpc_error {
+                                    Some(code)
+                                        if allow_legacy_fallback
+                                            && code.is_prepared_delete_batch_fallback_error() =>
+                                    {
+                                        fell_back = true;
+                                        Vec::new()
+                                    }
+                                    Some(_) => Vec::new(),
+                                    None => resp.results,
+                                },
+                                Err(_) => Vec::new(),
+                            },
+                            Err(_) => Vec::new(),
+                        },
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                let final_statuses = if fell_back {
+                    let mut legacy_out = Vec::with_capacity(chunk_vec.len());
+                    for entry in chunk_vec {
+                        let req = PreparedFinalizeLegacyRequest {
+                            bucket: bucket.clone(),
+                            tx_id,
+                            entry,
+                        };
+                        if let Ok(payload) = serde_json::to_vec(&req)
+                            && let Ok(frame) = net
+                                .call(
+                                    "coordinator",
+                                    &peer,
+                                    RpcFrame::new(
+                                        METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_LEGACY,
+                                        payload,
+                                    ),
+                                )
+                                .await
+                            && let Ok(resp) =
+                                serde_json::from_slice::<PreparedBatchResponse>(&frame.payload)
+                            && resp.rpc_error.is_none()
+                        {
+                            legacy_out.extend(resp.results);
+                        }
+                    }
+                    legacy_out
+                } else {
+                    statuses
+                };
+
+                set_io.record_journal_exit();
+                (peer, fell_back, final_statuses)
+            }));
+        }
+        for h in handles {
+            let (peer, fell_back, statuses) = h.await.expect("finalize batch join");
+            if fell_back {
+                peer_legacy.insert(peer, true);
+            }
+            for st in statuses {
+                *finalize_acks.entry(st.entry_id).or_insert(0) += st.acked_drives;
+            }
+        }
+    }
+
+    entries
+        .iter()
+        .map(|e| {
+            let pub_acks = publish_acks.get(&e.entry_id).copied().unwrap_or(0);
+            let fin_acks = finalize_acks.get(&e.entry_id).copied().unwrap_or(0);
+            if pub_acks >= target.write_quorum && fin_acks >= target.write_quorum {
+                None
+            } else if access_denied_votes.get(&e.entry_id).copied().unwrap_or(0) > 0 {
+                Some(BulkDeleteError::AccessDenied)
+            } else {
+                Some(BulkDeleteError::ErasureWriteQuorum)
+            }
+        })
+        .collect()
+}
+
+/// Comprehensive PR `#9707` + `#9893` + `#9892-B4` + `#9991` + `#10775/#10809` regression scenario.
 pub async fn run_bulk_delete_windowed_io_scenario(
     topology: TopologySpec,
     seed: u64,
@@ -1911,6 +2794,18 @@ pub async fn run_bulk_delete_windowed_io_scenario(
         "bulk_delete.disjoint_leased_delete_progresses_during_stalled_unlink",
         AssertionKind::Always,
     );
+    probes.register_must_hit(
+        "bulk_delete.multipool_marker_windowing_enabled",
+        AssertionKind::Reachable,
+    );
+    probes.register_must_hit(
+        "bulk_delete.suspended_null_lock_blocked_worm",
+        AssertionKind::Reachable,
+    );
+    probes.register_must_hit(
+        "bulk_delete.prepared_batch_legacy_fallback_succeeded",
+        AssertionKind::Reachable,
+    );
 
     let root_rng = SimRng::from_seed(seed).fork("bulk-delete-windowed-io");
     let clock = SimClock::new();
@@ -1925,7 +2820,21 @@ pub async fn run_bulk_delete_windowed_io_scenario(
     // =========================================================================
     {
         let rng = root_rng.fork("phase1-lazy-windows");
-        // 1a. 1000-key distributed -> 4 windows x 250; 1000-key local -> 125 windows x 8.
+        // 1a. 128-key single-pool distributed -> 4 windows x 32;
+        //     1,000-key single-pool distributed -> 32 windows of <= 32 keys (`#9991`);
+        //     1,000-key local -> 125 windows x 8.
+        let batch_128: Vec<SimObjectToDelete> = (0..128)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("key-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let dist_128 = delete_lock_windows(batch_128, true, false, false);
+        let dist_128_ok = dist_128.len() == BULK_DELETE_MAX_WINDOWS
+            && dist_128
+                .iter()
+                .all(|w| w.len() == BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS);
+
         let thousand: Vec<SimObjectToDelete> = (0..1000)
             .map(|i| SimObjectToDelete {
                 object_name: format!("key-{i}"),
@@ -1933,8 +2842,11 @@ pub async fn run_bulk_delete_windowed_io_scenario(
             })
             .collect();
         let dist_windows = delete_lock_windows(thousand.clone(), true, false, false);
-        let dist_wave_ok = dist_windows.len() == BULK_DELETE_MAX_WINDOWS
-            && dist_windows.iter().all(|w| w.len() == 250);
+        let dist_wave_ok = dist_128_ok
+            && dist_windows.len() == 1000_usize.div_ceil(BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS)
+            && dist_windows
+                .iter()
+                .all(|w| !w.is_empty() && w.len() <= BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS);
 
         let local_windows = delete_lock_windows(thousand, false, false, false);
         let local_wave_ok = local_windows.len() == 1000_usize.div_ceil(BULK_DELETE_MIN_WINDOW_KEYS)
@@ -1942,7 +2854,8 @@ pub async fn run_bulk_delete_windowed_io_scenario(
                 .iter()
                 .all(|w| w.len() <= BULK_DELETE_MIN_WINDOW_KEYS);
 
-        // 1b. Mixed distributed repeated hot-key lane isolation (985 distinct + 15 repeats of key-800).
+        // 1b. Mixed distributed repeated hot-key lane isolation (985 distinct + 15 repeats of key-800):
+        //     repeated key-800 gets window 0 (16 entries), and remaining 984 keys are capped at <= 32!
         let mut hot_batch: Vec<SimObjectToDelete> = (0..985)
             .map(|i| SimObjectToDelete {
                 object_name: format!("key-{i}"),
@@ -1953,13 +2866,15 @@ pub async fn run_bulk_delete_windowed_io_scenario(
             hot_batch.push(hot_batch[800].clone());
         }
         let hot_windows = delete_lock_windows(hot_batch, true, false, false);
-        let hot_lane_ok = hot_windows.len() == BULK_DELETE_MAX_WINDOWS
-            && hot_windows
+        let hot_lane_ok = hot_windows.len()
+            == 1 + 984_usize.div_ceil(BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS)
+            && hot_windows[0].len() == 16
+            && hot_windows[0]
                 .iter()
-                .find(|w| w.iter().any(|(idx, _)| *idx == 800))
-                .is_some_and(|w| {
-                    w.len() == 16 && w.iter().all(|(_, o)| o.object_name == "key-800")
-                });
+                .all(|(_, o)| o.object_name == "key-800")
+            && hot_windows[1..]
+                .iter()
+                .all(|w| !w.is_empty() && w.len() <= BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS);
 
         // 1c. Live early-release test: window 0 (completed-0..7) finishes and releases
         //     its locks while window 1 (`stalled-key`) is paused mid-unlink.
@@ -3535,6 +4450,947 @@ pub async fn run_bulk_delete_windowed_io_scenario(
         ops += 24;
     }
 
+    // =========================================================================
+    // Phase 8 (`#9991` Round-4): Healthy multi-pool marker windowing gated by
+    //          `!has_active_decommission_or_rebalance`, proportional distributed
+    //          window upper caps (`32` -> `64` -> `96` keys), distributed window
+    //          concurrency `2` vs local `4`, and parallel non-null-latest
+    //          suspended-bucket null-version lock checks propagating `ReadQuorumNotMet`.
+    // =========================================================================
+    {
+        let rng = root_rng.fork("phase8-multipool-windowing-and-parallel-null-lock");
+
+        // 8a. Proportional distributed upper window caps (`32` on 1 pool, `64` on 2 pools, `96` on 3+ pools).
+        let sizing_ok = distributed_max_window_keys(1) == 32
+            && distributed_max_window_keys(2) == 64
+            && distributed_max_window_keys(3) == 96
+            && distributed_max_window_keys(5) == 96;
+
+        // 12 keys (> 8, <= 32) on 1 pool MUST remain windowed (`8 + 4` = 2 windows), NOT collapsed to 1!
+        let batch_12: Vec<SimObjectToDelete> = (0..12)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("small/k-{i:02}"),
+                ..Default::default()
+            })
+            .collect();
+        let w_12 = delete_lock_windows_for_pools(batch_12, true, 1, false, false);
+        let small_batch_stays_windowed =
+            w_12.len() == 2 && w_12[0].len() == 8 && w_12[1].len() == 4;
+
+        // 192 keys on 1 pool -> 6 windows of 32 keys (capped at 32!);
+        // 384 keys across 1/2/3/4 pools -> 12x32, 6x64, 4x96, 4x96;
+        // 1,000 keys on 1/2/3 pools -> 32 windows (<=32), 16 windows (<=64), 11 windows (<=96).
+        let batch_192: Vec<SimObjectToDelete> = (0..192)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("scale192/k-{i:03}"),
+                ..Default::default()
+            })
+            .collect();
+        let w192_1pool = delete_lock_windows_for_pools(batch_192.clone(), true, 1, false, false);
+        let w192_2pool = delete_lock_windows_for_pools(batch_192.clone(), true, 2, false, false);
+        let w192_3pool = delete_lock_windows_for_pools(batch_192, true, 3, false, false);
+
+        let batch_384: Vec<SimObjectToDelete> = (0..384)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("scale384/k-{i:03}"),
+                ..Default::default()
+            })
+            .collect();
+        let w384_1pool = delete_lock_windows_for_pools(batch_384.clone(), true, 1, false, false);
+        let w384_2pool = delete_lock_windows_for_pools(batch_384.clone(), true, 2, false, false);
+        let w384_3pool = delete_lock_windows_for_pools(batch_384.clone(), true, 3, false, false);
+        let w384_4pool = delete_lock_windows_for_pools(batch_384, true, 4, false, false);
+
+        let batch_1000: Vec<SimObjectToDelete> = (0..1000)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("scale1000/k-{i:04}"),
+                ..Default::default()
+            })
+            .collect();
+        let w1000_1pool = delete_lock_windows_for_pools(batch_1000.clone(), true, 1, false, false);
+        let w1000_2pool = delete_lock_windows_for_pools(batch_1000.clone(), true, 2, false, false);
+        let w1000_3pool = delete_lock_windows_for_pools(batch_1000, true, 3, false, false);
+
+        // Negative control 8-NC1: treating `32` as a `.max(32)` floor instead of `.clamp(8, 32)` cap
+        // overflows the 32-key cap (`48 > 32` on 192 keys, `250 > 32` on 1,000 keys).
+        let buggy_floor_width_192 = 192_usize.div_ceil(BULK_DELETE_MAX_WINDOWS).max(32);
+        let buggy_floor_width_1000 = 1000_usize.div_ceil(BULK_DELETE_MAX_WINDOWS).max(32);
+        let neg_floor_overflows_cap = buggy_floor_width_192 == 48
+            && buggy_floor_width_192 > BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS
+            && buggy_floor_width_1000 == 250
+            && buggy_floor_width_1000 > BULK_DELETE_DISTRIBUTED_MAX_WINDOW_KEYS;
+
+        let proportional_windows_ok = small_batch_stays_windowed
+            && neg_floor_overflows_cap
+            && w192_1pool.len() == 6
+            && w192_1pool.iter().all(|w| w.len() == 32)
+            && w192_2pool.len() == 4
+            && w192_2pool.iter().all(|w| w.len() == 48)
+            && w192_3pool.len() == 4
+            && w192_3pool.iter().all(|w| w.len() == 48)
+            && w384_1pool.len() == 12
+            && w384_1pool.iter().all(|w| w.len() == 32)
+            && w384_2pool.len() == 6
+            && w384_2pool.iter().all(|w| w.len() == 64)
+            && w384_3pool.len() == 4
+            && w384_3pool.iter().all(|w| w.len() == 96)
+            && w384_4pool.len() == 4
+            && w384_4pool.iter().all(|w| w.len() == 96)
+            && w1000_1pool.len() == 32
+            && w1000_1pool.iter().all(|w| !w.is_empty() && w.len() <= 32)
+            && w1000_2pool.len() == 16
+            && w1000_2pool.iter().all(|w| !w.is_empty() && w.len() <= 64)
+            && w1000_3pool.len() == 11
+            && w1000_3pool.iter().all(|w| !w.is_empty() && w.len() <= 96);
+
+        // 8b. Healthy multi-pool marker windowing (`single_pool: false, pool_count: 2`,
+        //     `has_active_decommission_or_rebalance: false`) enables multiple windows with
+        //     distributed concurrency capped at `2` (vs local concurrency `4`), whereas
+        //     active decommission/rebalance gates multi-pool marker windowing to `1` window.
+        let store =
+            SimBulkDeleteStore::new(topology, clock.clone(), rng.fork("multipool-store"), 0, 0);
+        store.enable_alice_crash_semantics();
+        let mp_bucket = "multipool-marker-windowing";
+        store.create_bucket(mp_bucket, BucketVersioningMode::Enabled);
+        let mut mp_healthy_batch = Vec::with_capacity(192);
+        for i in 0..192 {
+            let k = format!("mp-healthy-{i:03}");
+            store
+                .put_object(mp_bucket, &k, b"mp-body", false, false)
+                .await
+                .expect("seed healthy multipool");
+            mp_healthy_batch.push(SimObjectToDelete {
+                object_name: k,
+                ..Default::default()
+            });
+        }
+        store.reset_window_telemetry();
+        let (_, mp_healthy_errs, _) = store
+            .delete_objects(
+                mp_bucket,
+                mp_healthy_batch,
+                BulkDeleteOptions {
+                    single_pool: false,
+                    pool_count: 2,
+                    has_active_decommission_or_rebalance: false,
+                    distributed: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let healthy_multipool_windowed = mp_healthy_errs.iter().all(Option::is_none)
+            && store.last_planned_window_count() == 4
+            && store.peak_active_windows() > 0
+            && store.peak_active_windows() <= BULK_DELETE_DISTRIBUTED_WINDOW_CONCURRENCY;
+
+        let mut local_conc_batch = Vec::with_capacity(32);
+        for i in 0..32 {
+            let k = format!("mp-local-{i:02}");
+            store
+                .put_object(mp_bucket, &k, b"local-body", false, false)
+                .await
+                .expect("seed local");
+            local_conc_batch.push(SimObjectToDelete {
+                object_name: k,
+                ..Default::default()
+            });
+        }
+        store.reset_window_telemetry();
+        let (_, local_conc_errs, _) = store
+            .delete_objects(
+                mp_bucket,
+                local_conc_batch,
+                BulkDeleteOptions {
+                    single_pool: true,
+                    distributed: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let local_concurrency_ok = local_conc_errs.iter().all(Option::is_none)
+            && store.last_planned_window_count() == 4
+            && store.peak_active_windows() == BULK_DELETE_MAX_WINDOWS;
+
+        let mut mp_decomm_batch = Vec::with_capacity(128);
+        for i in 0..128 {
+            let k = format!("mp-decomm-{i:03}");
+            store
+                .put_object(mp_bucket, &k, b"mp-decomm", false, false)
+                .await
+                .expect("seed decomm multipool");
+            mp_decomm_batch.push(SimObjectToDelete {
+                object_name: k,
+                ..Default::default()
+            });
+        }
+        store.reset_window_telemetry();
+        let (_, mp_decomm_errs, _) = store
+            .delete_objects(
+                mp_bucket,
+                mp_decomm_batch,
+                BulkDeleteOptions {
+                    single_pool: false,
+                    pool_count: 2,
+                    has_active_decommission_or_rebalance: true,
+                    distributed: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let active_decomm_gated_to_single_window =
+            mp_decomm_errs.iter().all(Option::is_none) && store.last_planned_window_count() == 1;
+        store.crash_and_reboot_all();
+        let mp_post_crash_ok =
+            store.list_all_versions_from_disk(0, mp_bucket).await.len() == 192 + 32 + 128;
+
+        // 8c. Parallel suspended-bucket null-version lock checks ONLY on non-null-latest keys
+        //     (`!is_nil`), + WORM compliance protection + `ReadQuorumNotMet` propagation!
+        let susp_store = SimBulkDeleteStore::new(
+            topology,
+            clock.clone(),
+            rng.fork("susp-parallel-store"),
+            10,
+            0,
+        );
+        susp_store.enable_alice_crash_semantics();
+        let susp_bucket = "susp-parallel-null-lock";
+        susp_store.create_bucket(susp_bucket, BucketVersioningMode::Suspended);
+        let locked_key = "susp-obj-000";
+        let unlocked_with_v1 = "susp-obj-001";
+        let locked_null_v = susp_store
+            .put_object(susp_bucket, locked_key, b"locked-null-body", true, false)
+            .await
+            .expect("seed locked null");
+        assert!(locked_null_v.version_id.is_none());
+        let unlocked_null_v = susp_store
+            .put_object(
+                susp_bucket,
+                unlocked_with_v1,
+                b"unlocked-null-body",
+                false,
+                false,
+            )
+            .await
+            .expect("seed unlocked null");
+        assert!(unlocked_null_v.version_id.is_none());
+
+        // Put non-null `v1` versions on keys `0..32` in Enabled mode so all 32 have `!is_nil` latest!
+        susp_store.set_bucket_versioning(susp_bucket, BucketVersioningMode::Enabled);
+        let top_v1_locked = susp_store
+            .put_object(
+                susp_bucket,
+                locked_key,
+                b"newer-v1-over-locked",
+                false,
+                false,
+            )
+            .await
+            .expect("seed newer v1 over locked null");
+        let top_v1_unlocked = susp_store
+            .put_object(
+                susp_bucket,
+                unlocked_with_v1,
+                b"newer-v1-over-unlocked",
+                false,
+                false,
+            )
+            .await
+            .expect("seed newer v1 over unlocked null");
+        for i in 2..64 {
+            let k = format!("susp-obj-{i:03}");
+            susp_store
+                .put_object(susp_bucket, &k, b"non-null-v1-body", false, false)
+                .await
+                .expect("seed non-null v1");
+        }
+        // Switch back to Suspended and add 4 keys (`64..68`) whose latest IS ALREADY `"null"`
+        // (`64` is WORM-locked top `"null"`, `65..68` unlocked top `"null"`). These 4 MUST NOT
+        // trigger Step 4b second-pass reads!
+        susp_store.set_bucket_versioning(susp_bucket, BucketVersioningMode::Suspended);
+        for i in 64..68 {
+            let k = format!("susp-obj-{i:03}");
+            susp_store
+                .put_object(susp_bucket, &k, b"top-null-body", i == 64, false)
+                .await
+                .expect("seed top null");
+        }
+
+        let susp_batch: Vec<SimObjectToDelete> = (0..68)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("susp-obj-{i:03}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let budget = Arc::new(BulkDeleteIoBudget::default());
+        let t0 = clock.now_instant().as_millis();
+        let (susp_del, susp_errs, _) = susp_store
+            .delete_objects(
+                susp_bucket,
+                susp_batch,
+                BulkDeleteOptions {
+                    single_pool: false,
+                    pool_count: 2,
+                    has_active_decommission_or_rebalance: false,
+                    distributed: true,
+                    bulk_delete_io_budget: Some(Arc::clone(&budget)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let susp_elapsed_ms = clock.now_instant().as_millis().saturating_sub(t0);
+        // 68 keys across 4 windows of 17 keys (`68.div_ceil(4).clamp(8, 64) == 17`):
+        // Step 4b ran ONLY for the 64 non-null-latest keys (`total_null_lock_checks == 64`, NOT 68),
+        // saturating the 16-read permit cap (`peak_null_lock_checks == 16`) inside window waves
+        // and finishing well below sequential `680 + 640 = 1,320ms`.
+        let parallel_checks_ok = susp_store.peak_null_lock_checks() == BULK_DELETE_SOURCE_READS
+            && susp_store.total_null_lock_checks() == 64
+            && susp_elapsed_ms <= 820;
+
+        let locked_null_blocked = susp_errs[0] == Some(BulkDeleteError::AccessDenied)
+            && susp_errs[64] == Some(BulkDeleteError::AccessDenied)
+            && susp_errs
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != 0 && i != 64)
+                .all(|(_, e)| e.is_none())
+            && susp_del[1].delete_marker
+            && susp_del[1].delete_marker_version_id == Some(Uuid::nil());
+
+        // Inject Step 4b `ReadQuorumNotMet` fault on `locked_key` and verify it is propagated
+        // into `del_errs[0]` instead of swallowed by `.ok().flatten()`!
+        susp_store.set_fail_null_lock_read_quorum(true);
+        let (_, quorum_drop_errs, _) = susp_store
+            .delete_objects(
+                susp_bucket,
+                vec![SimObjectToDelete {
+                    object_name: locked_key.to_string(),
+                    ..Default::default()
+                }],
+                BulkDeleteOptions {
+                    single_pool: true,
+                    distributed: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        susp_store.set_fail_null_lock_read_quorum(false);
+        let read_quorum_propagated =
+            quorum_drop_errs == vec![Some(BulkDeleteError::ReadQuorumNotMet)];
+        // Negative control 8-NC2: `.ok().flatten()` on `Err(ReadQuorumNotMet)` silently evaluates to `false` (unlocked!).
+        let swallowed_err_would_unlock =
+            Err::<Option<ObjectVersionHistory>, BulkDeleteError>(BulkDeleteError::ReadQuorumNotMet)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.find_version(None).is_some_and(|v| v.worm_locked));
+        let neg_swallowed_quorum_caught = !swallowed_err_would_unlock && read_quorum_propagated;
+
+        susp_store.crash_and_reboot_all();
+
+        let locked_hist = susp_store
+            .read_quorum_history(susp_bucket, locked_key)
+            .await
+            .expect("read locked")
+            .expect("exists");
+        let locked_preserved = locked_hist.versions.len() == 2
+            && locked_hist
+                .find_version(None)
+                .is_some_and(|v| v.worm_locked && !v.is_delete_marker)
+            && locked_hist.latest().and_then(|v| v.version_id) == top_v1_locked.version_id;
+
+        let unlocked_hist = susp_store
+            .read_quorum_history(susp_bucket, unlocked_with_v1)
+            .await
+            .expect("read unlocked")
+            .expect("exists");
+        let unlocked_replaced_with_null_dm = unlocked_hist.versions.len() == 2
+            && unlocked_hist
+                .versions
+                .iter()
+                .any(|v| v.version_id == top_v1_unlocked.version_id)
+            && unlocked_hist
+                .latest()
+                .is_some_and(|v| v.is_delete_marker && v.version_id.is_none_or(|id| id.is_nil()));
+
+        let ok = sizing_ok
+            && proportional_windows_ok
+            && healthy_multipool_windowed
+            && local_concurrency_ok
+            && active_decomm_gated_to_single_window
+            && mp_post_crash_ok
+            && parallel_checks_ok
+            && locked_null_blocked
+            && neg_swallowed_quorum_caught
+            && locked_preserved
+            && unlocked_replaced_with_null_dm;
+
+        probes.always(
+            "bulk_delete.healthy_multipool_windowing_and_proportional_sizing",
+            sizing_ok
+                && proportional_windows_ok
+                && healthy_multipool_windowed
+                && local_concurrency_ok
+                && active_decomm_gated_to_single_window
+                && mp_post_crash_ok,
+            json!({
+                "sizing_ok": sizing_ok,
+                "proportional_windows_ok": proportional_windows_ok,
+                "healthy_multipool_windowed": healthy_multipool_windowed,
+                "local_concurrency_ok": local_concurrency_ok,
+                "active_decomm_gated_to_single_window": active_decomm_gated_to_single_window,
+                "mp_post_crash_ok": mp_post_crash_ok,
+            }),
+        );
+        probes.always(
+            "bulk_delete.parallel_suspended_null_lock_checks",
+            parallel_checks_ok
+                && locked_null_blocked
+                && neg_swallowed_quorum_caught
+                && locked_preserved
+                && unlocked_replaced_with_null_dm,
+            json!({
+                "peak_null_lock_checks": susp_store.peak_null_lock_checks(),
+                "total_null_lock_checks": susp_store.total_null_lock_checks(),
+                "susp_elapsed_ms": susp_elapsed_ms,
+                "locked_null_blocked": locked_null_blocked,
+                "read_quorum_propagated": read_quorum_propagated,
+                "locked_preserved": locked_preserved,
+                "unlocked_replaced_with_null_dm": unlocked_replaced_with_null_dm,
+            }),
+        );
+        if ok {
+            probes.reachable(
+                "bulk_delete.multipool_marker_windowing_enabled",
+                json!({"w192_1pool": 6, "w384_2pool": 6, "w384_3pool": 4}),
+            );
+            probes.reachable(
+                "bulk_delete.suspended_null_lock_blocked_worm",
+                json!({
+                    "peak_null_lock_checks": susp_store.peak_null_lock_checks(),
+                    "total_null_lock_checks": susp_store.total_null_lock_checks(),
+                }),
+            );
+        } else {
+            oracle.record_violation(
+                "bulk_delete_multipool_and_parallel_null_lock",
+                mp_bucket,
+                "multi-pool windowing, proportional window caps, or parallel suspended null lock checks failed",
+            );
+        }
+        trace.push(format!(
+            "bd_p8:ok={ok}:peak_null={}:total_null={}:elapsed_ms={susp_elapsed_ms}",
+            susp_store.peak_null_lock_checks(),
+            susp_store.total_null_lock_checks()
+        ));
+        ops += 388;
+    }
+
+    // =========================================================================
+    // Phase 9 (`#9991` Round-4): Bounded-budget batched prepared-delete RPCs
+    //          (`TryPublishPreparedBatch` / `TryFinishAndFinalizePreparedBatch`)
+    //          with on-disk delete-recovery/WORM inspection, quorum fault
+    //          tolerance (`SimNetwork` partitions, corrupt replies, 1-drive fault),
+    //          and automatic legacy fallback on mixed-version peers.
+    // =========================================================================
+    {
+        let rng = root_rng.fork("phase9-batched-prepared-delete-rpcs");
+        let rpc_topo = TopologyKind::ThreeByTwo.spec(); // 3 nodes x 2 drives = 6 drives, W = 4
+        let net = SimNetwork::new(clock.clone(), rng.fork("net"));
+
+        let make_entries_and_seed =
+            |count: usize, tag: &str| -> Vec<(ObjectVersionHistory, PreparedPublishEntry)> {
+                (0..count)
+                    .map(|i| {
+                        let phys = format!("prep-{tag}-{i:03}");
+                        let pre_hist = ObjectVersionHistory {
+                            logical_name: phys.clone(),
+                            next_seq: 1,
+                            versions: vec![StoredVersion {
+                                version_id: None,
+                                seq: 1,
+                                mod_time_secs: 100 + i as i64,
+                                data_dir: Some(rng.gen_uuid_v4()),
+                                is_delete_marker: false,
+                                worm_locked: false,
+                                etag: sha256_hex(phys.as_bytes()),
+                                payload: phys.as_bytes().to_vec(),
+                            }],
+                        };
+                        let new_hist = ObjectVersionHistory {
+                            logical_name: phys.clone(),
+                            next_seq: 2,
+                            versions: vec![StoredVersion {
+                                version_id: None,
+                                seq: 2,
+                                mod_time_secs: 200 + i as i64,
+                                data_dir: None,
+                                is_delete_marker: true,
+                                worm_locked: false,
+                                etag: String::new(),
+                                payload: Vec::new(),
+                            }],
+                        };
+                        (
+                            pre_hist,
+                            PreparedPublishEntry {
+                                entry_id: i,
+                                physical_key: phys,
+                                new_history: new_hist,
+                            },
+                        )
+                    })
+                    .collect()
+            };
+
+        // 9a. All-modern 3x2 cluster with 48 entries across 3 bounded chunks of 16.
+        let mut modern_peers = Vec::new();
+        let mut modern_counts = Vec::new();
+        let mut modern_disks = Vec::new();
+        for node_idx in 0..rpc_topo.nodes {
+            let peer_id = format!("bd-modern-n{node_idx}");
+            let disks: Vec<SimDiskIo> = (0..rpc_topo.drives_per_node)
+                .map(|d| {
+                    let disk = SimDiskIo::new(
+                        format!("{peer_id}-d{d}"),
+                        rng.fork(&format!("mod-{node_idx}-{d}")),
+                    );
+                    disk.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+                    disk
+                })
+                .collect();
+            let counts = Arc::new(Mutex::new(BTreeMap::new()));
+            net.register(
+                peer_id.clone(),
+                Arc::new(PreparedDeletePeer {
+                    disks: disks.clone(),
+                    batch_fallback_code: None,
+                    corrupt_reply: false,
+                    method_counts: Arc::clone(&counts),
+                }),
+            );
+            modern_peers.push(peer_id);
+            modern_counts.push(counts);
+            modern_disks.extend(disks);
+        }
+
+        let modern_pairs = make_entries_and_seed(48, "mod");
+        for (pre, entry) in &modern_pairs {
+            for disk in &modern_disks {
+                write_history_durable(disk, "prep-modern-bucket", &entry.physical_key, pre)
+                    .await
+                    .expect("seed pre-delete xl.meta");
+            }
+        }
+        let modern_entries: Vec<PreparedPublishEntry> =
+            modern_pairs.into_iter().map(|(_, e)| e).collect();
+        let modern_tx = rng.gen_uuid_v4();
+        stage_prepared_delete_on_disks(
+            &modern_disks,
+            "prep-modern-bucket",
+            modern_tx,
+            &modern_entries,
+        )
+        .await;
+
+        let modern_budget = Arc::new(BulkDeleteIoBudget::default());
+        let modern_errs = dispatch_prepared_delete_batch(
+            &net,
+            &PreparedBatchDispatchTarget {
+                peers: &modern_peers,
+                write_quorum: rpc_topo.write_quorum,
+                io_budget: &modern_budget,
+                pool_index: 0,
+                set_index: 0,
+                allow_legacy_fallback: true,
+            },
+            "prep-modern-bucket",
+            modern_tx,
+            &modern_entries,
+        )
+        .await;
+
+        let modern_set_io = modern_budget.for_set(0, 0);
+        let modern_batch_rpcs_ok = modern_errs.iter().all(Option::is_none)
+            && modern_set_io.peak_journals() > 0
+            && modern_set_io.peak_journals() <= BULK_DELETE_JOURNAL_PUBLICATIONS
+            && modern_counts.iter().all(|c| {
+                let m = c.lock().expect("counts");
+                m.get(METHOD_TRY_PUBLISH_PREPARED_BATCH)
+                    .copied()
+                    .unwrap_or(0)
+                    == 3
+                    && m.get(METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_BATCH)
+                        .copied()
+                        .unwrap_or(0)
+                        == 3
+                    && m.get(METHOD_TRY_PUBLISH_PREPARED_LEGACY)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
+                    && m.get(METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_LEGACY)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
+            });
+        for disk in &modern_disks {
+            disk.crash_and_reboot();
+        }
+        let mut modern_durable_ok = true;
+        for disk in &modern_disks {
+            for e in &modern_entries {
+                if !read_history_from_disk(disk, "prep-modern-bucket", &e.physical_key)
+                    .await
+                    .and_then(|h| h.latest().cloned())
+                    .is_some_and(|v| v.is_delete_marker && v.seq == 2)
+                {
+                    modern_durable_ok = false;
+                }
+            }
+        }
+
+        // 9b. Mixed-version 3x2 cluster (`n0, n1` modern; `n2` legacy returning `Unimplemented`),
+        //     PLUS 1 drive faulted offline on `n1` (`n1-d0` offline, `n1-d1` online -> 3 modern
+        //     drives < W=4, so `n2` legacy fallback's 2 drives are REQUIRED to reach `5 >= W=4`!),
+        //     AND entry 5 WORM-locked ON DISK (verified from on-disk `xl.meta`, NOT caller bool!).
+        let mut mixed_peers = Vec::new();
+        let mut mixed_counts = Vec::new();
+        let mut mixed_disks = Vec::new();
+        for node_idx in 0..rpc_topo.nodes {
+            let peer_id = format!("bd-mixed-n{node_idx}");
+            let disks: Vec<SimDiskIo> = (0..rpc_topo.drives_per_node)
+                .map(|d| {
+                    let disk = SimDiskIo::new(
+                        format!("{peer_id}-d{d}"),
+                        rng.fork(&format!("mix-{node_idx}-{d}")),
+                    );
+                    disk.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+                    disk
+                })
+                .collect();
+            let counts = Arc::new(Mutex::new(BTreeMap::new()));
+            net.register(
+                peer_id.clone(),
+                Arc::new(PreparedDeletePeer {
+                    disks: disks.clone(),
+                    batch_fallback_code: (node_idx == 2)
+                        .then_some(PreparedBatchRpcErrorCode::Unimplemented),
+                    corrupt_reply: false,
+                    method_counts: Arc::clone(&counts),
+                }),
+            );
+            mixed_peers.push(peer_id);
+            mixed_counts.push(counts);
+            mixed_disks.extend(disks);
+        }
+
+        let mut mixed_pairs = make_entries_and_seed(32, "mix");
+        // Mark entry 5 WORM-locked ONLY in on-disk `pre_hist` (`xl.meta`)!
+        mixed_pairs[5].0.versions[0].worm_locked = true;
+        for (pre, entry) in &mixed_pairs {
+            for disk in &mixed_disks {
+                write_history_durable(disk, "prep-mixed-bucket", &entry.physical_key, pre)
+                    .await
+                    .expect("seed mixed pre-delete");
+            }
+        }
+        let mixed_entries: Vec<PreparedPublishEntry> =
+            mixed_pairs.into_iter().map(|(_, e)| e).collect();
+
+        // Fault 1 drive on `n1` (`mixed_disks[2]`, leaving `n0`: 2 + `n1`: 1 = 3 modern drives < W=4).
+        mixed_disks[2].set_offline(true);
+
+        // Negative control 9-NC1: without legacy fallback on `n2`, modern-only acks = 3 < W=4 -> fails!
+        let neg_tx = rng.gen_uuid_v4();
+        stage_prepared_delete_on_disks(&mixed_disks, "prep-mixed-bucket", neg_tx, &mixed_entries)
+            .await;
+        let neg_budget = Arc::new(BulkDeleteIoBudget::default());
+        let neg_no_fallback_errs = dispatch_prepared_delete_batch(
+            &net,
+            &PreparedBatchDispatchTarget {
+                peers: &mixed_peers,
+                write_quorum: rpc_topo.write_quorum,
+                io_budget: &neg_budget,
+                pool_index: 0,
+                set_index: 1,
+                allow_legacy_fallback: false,
+            },
+            "prep-mixed-bucket",
+            neg_tx,
+            &mixed_entries,
+        )
+        .await;
+        let neg_fallback_required_ok = neg_no_fallback_errs[0]
+            == Some(BulkDeleteError::ErasureWriteQuorum)
+            && neg_no_fallback_errs[5] == Some(BulkDeleteError::AccessDenied);
+
+        for c in &mixed_counts {
+            c.lock().expect("reset counts").clear();
+        }
+
+        // Now run with legacy fallback enabled: `n0` (2) + `n1-d1` (1) + `n2` legacy (2) = 5 >= W=4!
+        let mixed_tx = rng.gen_uuid_v4();
+        stage_prepared_delete_on_disks(&mixed_disks, "prep-mixed-bucket", mixed_tx, &mixed_entries)
+            .await;
+        let mixed_budget = Arc::new(BulkDeleteIoBudget::default());
+        let mixed_errs = dispatch_prepared_delete_batch(
+            &net,
+            &PreparedBatchDispatchTarget {
+                peers: &mixed_peers,
+                write_quorum: rpc_topo.write_quorum,
+                io_budget: &mixed_budget,
+                pool_index: 0,
+                set_index: 1,
+                allow_legacy_fallback: true,
+            },
+            "prep-mixed-bucket",
+            mixed_tx,
+            &mixed_entries,
+        )
+        .await;
+
+        let mixed_errs_ok = mixed_errs.iter().enumerate().all(|(i, err)| {
+            if i == 5 {
+                *err == Some(BulkDeleteError::AccessDenied)
+            } else {
+                err.is_none()
+            }
+        });
+
+        let n0_batch_only = {
+            let m = mixed_counts[0].lock().expect("n0 counts");
+            m.get(METHOD_TRY_PUBLISH_PREPARED_BATCH)
+                .copied()
+                .unwrap_or(0)
+                == 2
+                && m.get(METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_BATCH)
+                    .copied()
+                    .unwrap_or(0)
+                    == 2
+                && m.get(METHOD_TRY_PUBLISH_PREPARED_LEGACY)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+        };
+        let n2_legacy_fallback_ok = {
+            let m = mixed_counts[2].lock().expect("n2 counts");
+            // Only the first chunk probes `TryPublishPreparedBatch`; after `Unimplemented`,
+            // chunk 2 and finalize go straight to legacy RPCs!
+            m.get(METHOD_TRY_PUBLISH_PREPARED_BATCH)
+                .copied()
+                .unwrap_or(0)
+                == 1
+                && m.get(METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_BATCH)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+                && m.get(METHOD_TRY_PUBLISH_PREPARED_LEGACY)
+                    .copied()
+                    .unwrap_or(0)
+                    == 32
+                && m.get(METHOD_TRY_FINISH_AND_FINALIZE_PREPARED_LEGACY)
+                    .copied()
+                    .unwrap_or(0)
+                    == 32
+        };
+
+        for disk in &mixed_disks {
+            disk.crash_and_reboot();
+        }
+        let mut mixed_durable_ok = true;
+        for (d_idx, disk) in mixed_disks.iter().enumerate() {
+            if d_idx == 2 {
+                // Offline drive `n1-d0` retained pre-delete history (`seq == 1`).
+                continue;
+            }
+            for (i, e) in mixed_entries.iter().enumerate() {
+                let latest = read_history_from_disk(disk, "prep-mixed-bucket", &e.physical_key)
+                    .await
+                    .and_then(|h| h.latest().cloned());
+                if i == 5 {
+                    if !latest.is_some_and(|v| v.seq == 1 && v.worm_locked && !v.is_delete_marker) {
+                        mixed_durable_ok = false;
+                    }
+                } else if !latest.is_some_and(|v| v.seq == 2 && v.is_delete_marker) {
+                    mixed_durable_ok = false;
+                }
+            }
+        }
+
+        // 9c. `SimNetwork` partition & corrupt-frame resilience on `3x2` (`W = 4`):
+        //     - Isolate 1 peer (`n2` partitioned) OR corrupt non-JSON replies from `n2`:
+        //       `n0 + n1` = 4 >= W=4 drives still commit with ZERO panic and ZERO bogus legacy fallback!
+        //     - Partition 2 peers (`n1 + n2` isolated -> 2 < W=4 drives): fails closed with
+        //       `ErasureWriteQuorum` and preserves pre-delete `xl.meta` across `crash_and_reboot()`.
+        let mut fault_peers = Vec::new();
+        let mut fault_disks = Vec::new();
+        let mut fault_counts = Vec::new();
+        for node_idx in 0..rpc_topo.nodes {
+            let peer_id = format!("bd-fault-n{node_idx}");
+            let disks: Vec<SimDiskIo> = (0..rpc_topo.drives_per_node)
+                .map(|d| {
+                    let disk = SimDiskIo::new(
+                        format!("{peer_id}-d{d}"),
+                        rng.fork(&format!("flt-{node_idx}-{d}")),
+                    );
+                    disk.set_crash_semantics(CrashSemantics::DirtySubsetAndSectorTear);
+                    disk
+                })
+                .collect();
+            let counts = Arc::new(Mutex::new(BTreeMap::new()));
+            net.register(
+                peer_id.clone(),
+                Arc::new(PreparedDeletePeer {
+                    disks: disks.clone(),
+                    batch_fallback_code: None,
+                    corrupt_reply: node_idx == 2,
+                    method_counts: Arc::clone(&counts),
+                }),
+            );
+            fault_peers.push(peer_id);
+            fault_counts.push(counts);
+            fault_disks.extend(disks);
+        }
+
+        let corrupt_pairs = make_entries_and_seed(8, "corrupt");
+        for (pre, entry) in &corrupt_pairs {
+            for disk in &fault_disks {
+                write_history_durable(disk, "prep-fault-bucket", &entry.physical_key, pre)
+                    .await
+                    .expect("seed corrupt test");
+            }
+        }
+        let corrupt_entries: Vec<PreparedPublishEntry> =
+            corrupt_pairs.into_iter().map(|(_, e)| e).collect();
+        let corrupt_tx = rng.gen_uuid_v4();
+        stage_prepared_delete_on_disks(
+            &fault_disks,
+            "prep-fault-bucket",
+            corrupt_tx,
+            &corrupt_entries,
+        )
+        .await;
+        let corrupt_budget = Arc::new(BulkDeleteIoBudget::default());
+        let corrupt_errs = dispatch_prepared_delete_batch(
+            &net,
+            &PreparedBatchDispatchTarget {
+                peers: &fault_peers,
+                write_quorum: rpc_topo.write_quorum,
+                io_budget: &corrupt_budget,
+                pool_index: 0,
+                set_index: 2,
+                allow_legacy_fallback: true,
+            },
+            "prep-fault-bucket",
+            corrupt_tx,
+            &corrupt_entries,
+        )
+        .await;
+        let corrupt_peer_no_fallback = fault_counts[2]
+            .lock()
+            .expect("n2 corrupt counts")
+            .get(METHOD_TRY_PUBLISH_PREPARED_LEGACY)
+            .copied()
+            .unwrap_or(0)
+            == 0;
+        let corrupt_quorum_ok =
+            corrupt_errs.iter().all(Option::is_none) && corrupt_peer_no_fallback;
+
+        // Isolate BOTH `n1` and `n2` via `SimNetwork` (`2 < W=4` surviving drives on `n0`).
+        net.partition_groups(
+            &["coordinator".to_string()],
+            &[fault_peers[1].clone(), fault_peers[2].clone()],
+        );
+        let part_pairs = make_entries_and_seed(8, "subquorum");
+        for (pre, entry) in &part_pairs {
+            for disk in &fault_disks {
+                write_history_durable(disk, "prep-fault-bucket", &entry.physical_key, pre)
+                    .await
+                    .expect("seed subquorum test");
+            }
+        }
+        let part_entries: Vec<PreparedPublishEntry> =
+            part_pairs.into_iter().map(|(_, e)| e).collect();
+        let part_tx = rng.gen_uuid_v4();
+        stage_prepared_delete_on_disks(&fault_disks, "prep-fault-bucket", part_tx, &part_entries)
+            .await;
+        let part_errs = dispatch_prepared_delete_batch(
+            &net,
+            &PreparedBatchDispatchTarget {
+                peers: &fault_peers,
+                write_quorum: rpc_topo.write_quorum,
+                io_budget: &corrupt_budget,
+                pool_index: 0,
+                set_index: 2,
+                allow_legacy_fallback: true,
+            },
+            "prep-fault-bucket",
+            part_tx,
+            &part_entries,
+        )
+        .await;
+        net.heal_all();
+        for disk in &fault_disks {
+            disk.crash_and_reboot();
+        }
+        let mut subquorum_intact = part_errs
+            .iter()
+            .all(|e| *e == Some(BulkDeleteError::ErasureWriteQuorum));
+        for disk in &fault_disks {
+            for e in &part_entries {
+                if !read_history_from_disk(disk, "prep-fault-bucket", &e.physical_key)
+                    .await
+                    .and_then(|h| h.latest().cloned())
+                    .is_some_and(|v| v.seq == 1 && !v.is_delete_marker)
+                {
+                    subquorum_intact = false;
+                }
+            }
+        }
+
+        let ok = modern_batch_rpcs_ok
+            && modern_durable_ok
+            && neg_fallback_required_ok
+            && mixed_errs_ok
+            && n0_batch_only
+            && n2_legacy_fallback_ok
+            && mixed_durable_ok
+            && corrupt_quorum_ok
+            && subquorum_intact;
+
+        probes.always(
+            "bulk_delete.batched_prepared_delete_rpcs_with_legacy_fallback",
+            ok,
+            json!({
+                "modern_batch_rpcs_ok": modern_batch_rpcs_ok,
+                "modern_durable_ok": modern_durable_ok,
+                "neg_fallback_required_ok": neg_fallback_required_ok,
+                "mixed_errs_ok": mixed_errs_ok,
+                "n0_batch_only": n0_batch_only,
+                "n2_legacy_fallback_ok": n2_legacy_fallback_ok,
+                "mixed_durable_ok": mixed_durable_ok,
+                "corrupt_quorum_ok": corrupt_quorum_ok,
+                "subquorum_intact": subquorum_intact,
+            }),
+        );
+        if ok {
+            probes.reachable(
+                "bulk_delete.prepared_batch_legacy_fallback_succeeded",
+                json!({"modern_entries": 48, "mixed_entries": 32}),
+            );
+        } else {
+            oracle.record_violation(
+                "bulk_delete_batched_prepared_rpcs",
+                "prep-mixed-bucket",
+                "batched prepared-delete RPCs, quorum fault tolerance, or legacy fallback violated durability/isolation",
+            );
+        }
+        trace.push(format!(
+            "bd_p9:ok={ok}:net_ev={}",
+            net.trace_snapshot().len()
+        ));
+        ops += 96;
+    }
+
     ops
 }
 
@@ -3925,6 +5781,139 @@ mod tests {
                 !delete_paths_are_independent(bad.into_iter(), true),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn distributed_window_cap_scales_proportionally_without_inverting_into_floor() {
+        assert_eq!(distributed_max_window_keys(1), 32);
+        assert_eq!(distributed_max_window_keys(2), 64);
+        assert_eq!(distributed_max_window_keys(3), 96);
+        assert_eq!(distributed_max_window_keys(6), 96);
+
+        // 192 keys on 1 pool MUST cap at 32 keys/window -> 6 windows of 32 (NOT 4 windows of 48).
+        let batch_192: Vec<SimObjectToDelete> = (0..192)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("obj-{i:03}"),
+                ..Default::default()
+            })
+            .collect();
+        let w1 = delete_lock_windows_for_pools(batch_192.clone(), true, 1, false, false);
+        assert_eq!(w1.len(), 6);
+        assert!(w1.iter().all(|w| w.len() == 32));
+        let w2 = delete_lock_windows_for_pools(batch_192.clone(), true, 2, false, false);
+        assert_eq!(w2.len(), 4);
+        assert!(w2.iter().all(|w| w.len() == 48));
+        let w3 = delete_lock_windows_for_pools(batch_192, true, 3, false, false);
+        assert_eq!(w3.len(), 4);
+        assert!(w3.iter().all(|w| w.len() == 48));
+
+        // 1,000 keys on 1 pool -> 32 windows of <= 32 keys; on 2 pools -> 16 (<=64); on 3 pools -> 11 (<=96).
+        let batch_1000: Vec<SimObjectToDelete> = (0..1000)
+            .map(|i| SimObjectToDelete {
+                object_name: format!("k-{i:04}"),
+                ..Default::default()
+            })
+            .collect();
+        let k1 = delete_lock_windows_for_pools(batch_1000.clone(), true, 1, false, false);
+        assert_eq!(k1.len(), 32);
+        assert!(k1.iter().all(|w| !w.is_empty() && w.len() <= 32));
+        let k2 = delete_lock_windows_for_pools(batch_1000.clone(), true, 2, false, false);
+        assert_eq!(k2.len(), 16);
+        assert!(k2.iter().all(|w| !w.is_empty() && w.len() <= 64));
+        let k3 = delete_lock_windows_for_pools(batch_1000, true, 3, false, false);
+        assert_eq!(k3.len(), 11);
+        assert!(k3.iter().all(|w| !w.is_empty() && w.len() <= 96));
+    }
+
+    #[tokio::test]
+    async fn suspended_null_lock_propagates_read_quorum_error_and_skips_null_latest() {
+        let clock = SimClock::new();
+        let rng = SimRng::from_seed(9991);
+        let store = SimBulkDeleteStore::new(TopologyKind::OneByFour.spec(), clock, rng, 0, 0);
+        let bucket = "susp-unit";
+        store.create_bucket(bucket, BucketVersioningMode::Suspended);
+        store
+            .put_object(bucket, "locked-under-v1", b"locked-null", true, false)
+            .await
+            .expect("put locked null");
+        store
+            .put_object(bucket, "top-null-only", b"top-null", false, false)
+            .await
+            .expect("put top null");
+        store.set_bucket_versioning(bucket, BucketVersioningMode::Enabled);
+        store
+            .put_object(bucket, "locked-under-v1", b"v1", false, false)
+            .await
+            .expect("put v1");
+        store.set_bucket_versioning(bucket, BucketVersioningMode::Suspended);
+
+        // Force Step 4b `ReadQuorumNotMet`: `locked-under-v1` must return `ReadQuorumNotMet`
+        // (never swallowed into unlocked!), while `top-null-only` needs 0 Step 4b checks!
+        store.set_fail_null_lock_read_quorum(true);
+        let (_, errs, _) = store
+            .delete_objects(
+                bucket,
+                vec![
+                    SimObjectToDelete {
+                        object_name: "locked-under-v1".to_string(),
+                        ..Default::default()
+                    },
+                    SimObjectToDelete {
+                        object_name: "top-null-only".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                BulkDeleteOptions {
+                    single_pool: true,
+                    distributed: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(errs[0], Some(BulkDeleteError::ReadQuorumNotMet));
+        assert_eq!(errs[1], None);
+        assert_eq!(store.total_null_lock_checks(), 1);
+    }
+
+    #[test]
+    fn round4_bulk_delete_probes_pass_deterministically_across_topologies() {
+        use crate::scenarios::{ScenarioKind, run_scenario};
+
+        let required = [
+            "bulk_delete.healthy_multipool_windowing_and_proportional_sizing",
+            "bulk_delete.parallel_suspended_null_lock_checks",
+            "bulk_delete.batched_prepared_delete_rpcs_with_legacy_fallback",
+            "bulk_delete.multipool_marker_windowing_enabled",
+            "bulk_delete.suspended_null_lock_blocked_worm",
+            "bulk_delete.prepared_batch_legacy_fallback_succeeded",
+            "bulk_delete.disjoint_leased_delete_progresses_during_stalled_unlink",
+        ];
+        for topo in [
+            TopologyKind::OneByFour,
+            TopologyKind::ThreeByTwo,
+            TopologyKind::FourByFour,
+        ] {
+            for seed in [2026u64] {
+                let first =
+                    run_scenario(ScenarioKind::BulkDeleteWindowedIoAndCoalescing, topo, seed);
+                let second =
+                    run_scenario(ScenarioKind::BulkDeleteWindowedIoAndCoalescing, topo, seed);
+                assert!(
+                    first.passed,
+                    "BulkDeleteWindowedIoAndCoalescing failed on {topo} seed={seed}: {:?}",
+                    first.violations
+                );
+                assert_eq!(first, second);
+                for probe_id in required {
+                    let stats = first
+                        .probes
+                        .get(probe_id)
+                        .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                    assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                    assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+                }
+            }
         }
     }
 }
