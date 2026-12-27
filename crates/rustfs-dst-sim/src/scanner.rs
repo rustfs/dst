@@ -1596,48 +1596,6 @@ pub async fn run_scanner_mrf_heal_starvation_scenario(
     ops
 }
 
-#[cfg(test)]
-mod held_mrf_tests {
-    use super::*;
-    use crate::topology::TopologyKind;
-
-    #[tokio::test]
-    async fn held_absence_with_one_drive_runs_the_full_scheduler_lifecycle() {
-        let topology = TopologyKind::OneByOne.spec();
-        let probes = ProbeRegistry::new();
-        let mut oracle = ConsistencyOracle::new(probes.clone());
-        let mut trace = Vec::new();
-        run_scanner_mrf_heal_starvation_scenario(
-            topology,
-            42,
-            probes.clone(),
-            &mut oracle,
-            &mut trace,
-        )
-        .await;
-        assert!(oracle.violations().is_empty());
-        assert!(probes.violations().is_empty());
-        assert!(
-            trace
-                .iter()
-                .any(|row| row.ends_with(":Deliver(true):passed=true"))
-        );
-    }
-
-    #[tokio::test]
-    async fn held_absence_with_zero_drives_reports_an_invalid_topology() {
-        let topology = TopologySpec::new("empty", 0, 0);
-        let probes = ProbeRegistry::new();
-        let mut oracle = ConsistencyOracle::new(probes.clone());
-        let mut trace = Vec::new();
-        let ops =
-            run_scanner_mrf_heal_starvation_scenario(topology, 42, probes, &mut oracle, &mut trace)
-                .await;
-        assert_eq!(ops, 0);
-        assert_eq!(oracle.violations().len(), 1);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 4. Scanner Deep Bitrot, `xl.meta` Corruption & 1-Byte Tail Truncation Heal
 //    (#5821, #5837, #8005, #8007, #5863, #8015, #8377, #8764, backlog#2905)
@@ -3059,4 +3017,46 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
         );
     }
     ops
+}
+
+#[cfg(test)]
+mod held_mrf_tests {
+    use super::*;
+    use crate::topology::TopologyKind;
+
+    #[tokio::test]
+    async fn held_absence_with_one_drive_runs_the_full_scheduler_lifecycle() {
+        let topology = TopologyKind::OneByOne.spec();
+        let probes = ProbeRegistry::new();
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        let mut trace = Vec::new();
+        run_scanner_mrf_heal_starvation_scenario(
+            topology,
+            42,
+            probes.clone(),
+            &mut oracle,
+            &mut trace,
+        )
+        .await;
+        assert!(oracle.violations().is_empty());
+        assert!(probes.violations().is_empty());
+        assert!(
+            trace
+                .iter()
+                .any(|row| row.ends_with(":Deliver(true):passed=true"))
+        );
+    }
+
+    #[tokio::test]
+    async fn held_absence_with_zero_drives_reports_an_invalid_topology() {
+        let topology = TopologySpec::new("empty", 0, 0);
+        let probes = ProbeRegistry::new();
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        let mut trace = Vec::new();
+        let ops =
+            run_scanner_mrf_heal_starvation_scenario(topology, 42, probes, &mut oracle, &mut trace)
+                .await;
+        assert_eq!(ops, 0);
+        assert_eq!(oracle.violations().len(), 1);
+    }
 }

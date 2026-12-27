@@ -229,7 +229,7 @@ mod tests {
     }
 
     fn block_on_noop<F: Future>(fut: F) -> F::Output {
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         loop {
