@@ -274,6 +274,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::BucketReplication,
         ]),
         "backlog-regressions" => Ok(ScenarioKind::BACKLOG_REGRESSIONS.to_vec()),
+        "s3-express" | "express" => Ok(ScenarioKind::S3_EXPRESS.to_vec()),
         "reliability-gate" => Ok(vec![
             ScenarioKind::CancelSafety,
             ScenarioKind::RefinementOracle,
@@ -1372,5 +1373,16 @@ mod tests {
         let enterprise = parse_scenarios("enterprise").expect("enterprise group");
         assert!(enterprise.contains(&ScenarioKind::EncryptedObjectCommit));
         assert!(enterprise.contains(&ScenarioKind::EncryptedLifecycleTransition));
+    }
+
+    #[test]
+    fn parses_s3_express_scenario_group_and_individual_slugs() {
+        let group = parse_scenarios("s3-express").expect("parse s3-express group");
+        assert_eq!(group, ScenarioKind::S3_EXPRESS.to_vec());
+        assert_eq!(group.len(), 7);
+        for sc in ScenarioKind::S3_EXPRESS {
+            let parsed = parse_scenarios(sc.slug()).expect("parse express slug");
+            assert_eq!(parsed, vec![sc]);
+        }
     }
 }

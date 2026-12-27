@@ -49,6 +49,30 @@ pub enum CrashPoint {
     HealWriteBeforeMetaFsync,
     /// Replication backlog: after queueing failed replica intent in memory, before MRF journal fsync.
     ReplBacklogBeforeFsync,
+    /// S3 Express append: during/after streaming segment shard write, before integrity proof sync.
+    ExpressAppendSegmentWrite,
+    /// S3 Express append: after segment write, before integrity proof & manifest fsync.
+    ExpressAppendProofSync,
+    /// S3 Express append: at zonal metadata/index commit boundary before durable ack.
+    ExpressAppendMetaCommit,
+    /// S3 Express append: after durable zonal commit succeeds, reply dropped before reaching client.
+    ExpressAppendResponseDrop,
+    /// S3 Express rename: during/after sorted dual-key lock acquisition, before prepare record.
+    ExpressRenameDualLock,
+    /// S3 Express rename: after staging prepare record, before atomic zonal index + idempotency commit.
+    ExpressRenamePrepare,
+    /// S3 Express rename: immediately after atomic zonal index + idempotency commit lands.
+    ExpressRenameIndexCommit,
+    /// S3 Express rename: after commit, before stale read-cache invalidation completes.
+    ExpressRenameCacheInvalidate,
+    /// S3 Express rename: after commit and cache invalidation, before replaced-target GC cleanup.
+    ExpressRenameGcCleanup,
+    /// S3 Express auth: while publishing monotonic revocation epoch / key rotation to quorum.
+    ExpressAuthEpochPublish,
+    /// S3 Express zone fence: during partial AZ pool registration / binding persistence.
+    ExpressZoneBindPartial,
+    /// S3 Express upgrade capability: before/after persisting irreversible `min_read_version`.
+    ExpressCapabilityMinReadPersist,
 }
 
 impl CrashPoint {
@@ -70,6 +94,89 @@ impl CrashPoint {
         CrashPoint::HealWriteBeforeMetaFsync,
         CrashPoint::ReplBacklogBeforeFsync,
     ];
+
+    /// Return all 12 S3 Express One Zone crash points in canonical order.
+    pub const S3_EXPRESS_ALL: [CrashPoint; 12] = [
+        CrashPoint::ExpressAppendSegmentWrite,
+        CrashPoint::ExpressAppendProofSync,
+        CrashPoint::ExpressAppendMetaCommit,
+        CrashPoint::ExpressAppendResponseDrop,
+        CrashPoint::ExpressRenameDualLock,
+        CrashPoint::ExpressRenamePrepare,
+        CrashPoint::ExpressRenameIndexCommit,
+        CrashPoint::ExpressRenameCacheInvalidate,
+        CrashPoint::ExpressRenameGcCleanup,
+        CrashPoint::ExpressAuthEpochPublish,
+        CrashPoint::ExpressZoneBindPartial,
+        CrashPoint::ExpressCapabilityMinReadPersist,
+    ];
+
+    /// Return the 4 S3 Express append crash points (`DST-01`).
+    pub const S3_EXPRESS_APPEND_ALL: [CrashPoint; 4] = [
+        CrashPoint::ExpressAppendSegmentWrite,
+        CrashPoint::ExpressAppendProofSync,
+        CrashPoint::ExpressAppendMetaCommit,
+        CrashPoint::ExpressAppendResponseDrop,
+    ];
+
+    /// Return the 5 S3 Express atomic rename crash points (`DST-02`).
+    pub const S3_EXPRESS_RENAME_ALL: [CrashPoint; 5] = [
+        CrashPoint::ExpressRenameDualLock,
+        CrashPoint::ExpressRenamePrepare,
+        CrashPoint::ExpressRenameIndexCommit,
+        CrashPoint::ExpressRenameCacheInvalidate,
+        CrashPoint::ExpressRenameGcCleanup,
+    ];
+
+    /// Canonical snake_case identifier for traces and CodeProbe emission.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::RenameAfterDataRename => "rename_after_data_rename",
+            Self::RenameAfterBackupBeforeMetaCommit => "rename_after_backup_before_meta_commit",
+            Self::RenameAfterMetaCommit => "rename_after_meta_commit",
+            Self::MetaWriteAfterTmpBeforeRename => "meta_write_after_tmp_before_rename",
+            Self::MultipartBeforeCommitRename => "multipart_before_commit_rename",
+            Self::MultipartAfterCommitBeforeCleanup => "multipart_after_commit_before_cleanup",
+            Self::UsagePublishBeforeRename => "usage_publish_before_rename",
+            Self::IlmTierBeforeStubFsync => "ilm_tier_before_stub_fsync",
+            Self::IlmDeleteBeforeRemoteFree => "ilm_delete_before_remote_free",
+            Self::HealWriteBeforeMetaFsync => "heal_write_before_meta_fsync",
+            Self::ReplBacklogBeforeFsync => "repl_backlog_before_fsync",
+            Self::ExpressAppendSegmentWrite => "express_append_segment_write",
+            Self::ExpressAppendProofSync => "express_append_proof_sync",
+            Self::ExpressAppendMetaCommit => "express_append_meta_commit",
+            Self::ExpressAppendResponseDrop => "express_append_response_drop",
+            Self::ExpressRenameDualLock => "express_rename_dual_lock",
+            Self::ExpressRenamePrepare => "express_rename_prepare",
+            Self::ExpressRenameIndexCommit => "express_rename_index_commit",
+            Self::ExpressRenameCacheInvalidate => "express_rename_cache_invalidate",
+            Self::ExpressRenameGcCleanup => "express_rename_gc_cleanup",
+            Self::ExpressAuthEpochPublish => "express_auth_epoch_publish",
+            Self::ExpressZoneBindPartial => "express_zone_bind_partial",
+            Self::ExpressCapabilityMinReadPersist => "express_capability_min_read_persist",
+        }
+    }
+
+    /// Required reachability probe ID corresponding to each S3 Express crash point.
+    pub const fn express_probe_id(self) -> Option<&'static str> {
+        match self {
+            Self::ExpressAppendSegmentWrite => Some("express.dst01.crash_segment_write"),
+            Self::ExpressAppendProofSync => Some("express.dst01.crash_proof_sync"),
+            Self::ExpressAppendMetaCommit => Some("express.dst01.crash_meta_commit"),
+            Self::ExpressAppendResponseDrop => Some("express.dst01.crash_response_drop"),
+            Self::ExpressRenameDualLock => Some("express.dst02.crash_dual_lock"),
+            Self::ExpressRenamePrepare => Some("express.dst02.crash_prepare"),
+            Self::ExpressRenameIndexCommit => Some("express.dst02.crash_index_commit"),
+            Self::ExpressRenameCacheInvalidate => Some("express.dst02.crash_cache_invalidate"),
+            Self::ExpressRenameGcCleanup => Some("express.dst02.crash_gc_cleanup"),
+            Self::ExpressAuthEpochPublish => Some("express.dst03.crash_auth_epoch_publish"),
+            Self::ExpressZoneBindPartial => Some("express.dst04.crash_zone_bind_partial"),
+            Self::ExpressCapabilityMinReadPersist => {
+                Some("express.dst05.crash_capability_min_read_persist")
+            }
+            _ => None,
+        }
+    }
 }
 
 type ArmedEntry = (CrashPoint, String, Option<(String, usize)>);
@@ -147,5 +254,21 @@ mod tests {
         assert!(reg.take_if_armed_on_drive(CrashPoint::RenameAfterMetaCommit, "bkt/k", "n3", 2));
         // One-shot: second call on the same drive does not fire again.
         assert!(!reg.take_if_armed_on_drive(CrashPoint::RenameAfterMetaCommit, "bkt/k", "n3", 2));
+    }
+
+    #[test]
+    fn s3_express_crash_points_have_unique_slugs_and_required_probes() {
+        let mut slugs = BTreeSet::new();
+        let mut probes = BTreeSet::new();
+        assert_eq!(CrashPoint::S3_EXPRESS_ALL.len(), 12);
+        assert_eq!(CrashPoint::S3_EXPRESS_APPEND_ALL.len(), 4);
+        assert_eq!(CrashPoint::S3_EXPRESS_RENAME_ALL.len(), 5);
+        for cp in CrashPoint::S3_EXPRESS_ALL {
+            assert!(slugs.insert(cp.slug()), "duplicate slug for {cp:?}");
+            let probe = cp
+                .express_probe_id()
+                .expect("every S3 Express crash point must map to a required probe");
+            assert!(probes.insert(probe), "duplicate probe {probe} for {cp:?}");
+        }
     }
 }

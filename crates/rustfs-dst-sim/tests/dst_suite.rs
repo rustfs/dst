@@ -23,7 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 73);
+    assert_eq!(ScenarioKind::ALL.len(), 80);
+    assert_eq!(ScenarioKind::S3_EXPRESS.len(), 7);
     assert_eq!(ScenarioKind::GAPS.len(), 24);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 21);
@@ -1334,5 +1335,108 @@ fn encrypted_storage_and_oidc_cache_faults_are_exercised_deterministically() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn s3_express_dst01_through_dst07_are_deterministic_and_topology_distinct() {
+    for scenario in ScenarioKind::S3_EXPRESS {
+        let mut topo_traces = std::collections::BTreeSet::new();
+        for topo in [
+            TopologyKind::FourByFour,
+            TopologyKind::ThreeByTwo,
+            TopologyKind::FourByTwo,
+        ] {
+            let r1 = run_scenario(scenario, topo, 2026);
+            let r2 = run_scenario(scenario, topo, 2026);
+            assert!(
+                r1.passed,
+                "S3 Express scenario {scenario} on {topo} failed: {:?}",
+                r1.violations
+            );
+            assert_eq!(r1, r2, "non-determinism detected in {scenario} on {topo}");
+            assert!(!r1.trace_sha256.is_empty());
+            assert!(
+                r1.model_trace.iter().any(|ev| {
+                    ev.get("evidence_tier").and_then(|v| v.as_str())
+                        == Some("express_simulation_model")
+                        && ev
+                            .get("production_ecstore_adapter_verified")
+                            .and_then(|v| v.as_bool())
+                            == Some(false)
+                        && ev.get("topology").and_then(|v| v.as_str()) == Some(topo.spec().name)
+                        && ev.get("seed").and_then(|v| v.as_u64()) == Some(2026)
+                }),
+                "missing express_simulation_model receipt for {scenario} on {topo}"
+            );
+            topo_traces.insert(r1.trace_sha256.clone());
+        }
+        assert_eq!(
+            topo_traces.len(),
+            3,
+            "scenario {scenario} must produce distinct traces across 4x4, 3x2, and 4x2"
+        );
+    }
+}
+
+#[test]
+fn s3_express_scenarios_pass_on_1x1_1x4_and_3x1_without_panicking() {
+    for scenario in ScenarioKind::S3_EXPRESS {
+        let mut single_and_ec1_traces = std::collections::BTreeSet::new();
+        for topo in [
+            TopologyKind::OneByOne,
+            TopologyKind::OneByFour,
+            TopologyKind::ThreeByOne,
+        ] {
+            let r1 = run_scenario(scenario, topo, 2026);
+            let r2 = run_scenario(scenario, topo, 2026);
+            assert!(
+                r1.passed,
+                "S3 Express scenario {scenario} on {topo} failed: {:?}",
+                r1.violations
+            );
+            assert_eq!(r1, r2, "non-determinism detected in {scenario} on {topo}");
+            assert!(
+                r1.model_trace.iter().any(|ev| {
+                    ev.get("evidence_tier").and_then(|v| v.as_str())
+                        == Some("express_simulation_model")
+                        && ev.get("topology").and_then(|v| v.as_str()) == Some(topo.spec().name)
+                        && ev.get("seed").and_then(|v| v.as_u64()) == Some(2026)
+                }),
+                "missing express_simulation_model receipt for {scenario} on {topo}"
+            );
+            single_and_ec1_traces.insert(r1.trace_sha256);
+        }
+        assert_eq!(
+            single_and_ec1_traces.len(),
+            3,
+            "scenario {scenario} must produce distinct traces across 1x1, 1x4, and 3x1"
+        );
+    }
+}
+
+#[test]
+fn s3_express_distinct_seeds_produce_distinct_fault_schedules() {
+    for scenario in ScenarioKind::S3_EXPRESS {
+        let mut seed_traces = std::collections::BTreeSet::new();
+        for seed in [1u64, 2, 3, 2026] {
+            let r1 = run_scenario(scenario, TopologyKind::ThreeByTwo, seed);
+            let r2 = run_scenario(scenario, TopologyKind::ThreeByTwo, seed);
+            assert!(
+                r1.passed,
+                "S3 Express scenario {scenario} failed on seed={seed}: {:?}",
+                r1.violations
+            );
+            assert_eq!(
+                r1, r2,
+                "non-determinism detected in {scenario} on seed={seed}"
+            );
+            seed_traces.insert(r1.trace_sha256);
+        }
+        assert_eq!(
+            seed_traces.len(),
+            4,
+            "scenario {scenario} must produce distinct fault schedules & traces for distinct seeds"
+        );
     }
 }
