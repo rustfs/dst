@@ -16,7 +16,7 @@
 | `cancel-safety` | Exhaustive async yield-boundary (`Poll::Pending`) cancellation sweep (`CancelAtPending`) across quorum PUT, distributed lock acquisition/renewal, multipart commit, and online bitrot heal -> zero orphaned locks, zero torn/mixed metadata vs data, zero corrupted committed objects, clean subsequent ops (`backlog#3491`) |
 | `refinement-oracle` | AWS S3 ShardStore-style executable reference model (`RefS3Oracle`: buckets, versions, DeleteMarkers, `If-None-Match`/`If-Match`, multipart staging/commit/abort, WORM compliance retention, crash-refinement allowed-subset semantics) + seeded random command generator + delta-debugging (`ddmin`) automatic sequence shrinker (`backlog#3491`) |
 
-## Enterprise Domain Scenarios (19, `--scenario enterprise`)
+## Enterprise Domain Scenarios (21, `--scenario enterprise`)
 
 | # | Scenario Slug | Domain | Chaos States & Key Invariants |
 |---:|---|---|---|
@@ -31,7 +31,7 @@
 | 9 | `pool-rebalance` | Pool Rebalance | Skewed multi-pool utilization rebalance under live linearizable reads -> converged spread, zero missing/duplicate keys |
 | 10 | `decommission-consistency-safety` | Decommission Data Safety | Concurrent overwrite & delete races, WORM retention preservation, crash between dest commit & source cleanup -> zero clobber, zero resurrection, WORM intact |
 | 11 | `rebalance-consistency-safety` | Rebalance Data Safety | Source-shard bitrot RS-reconstructed before cross-pool move, generation fence, dest-durable-before-source-delete -> zero bitrot propagation |
-| 12 | `oidc-sts-auth` | OIDC / STS | Rotating JWKS (`kid-1` -> `kid-2`), IdP outage JWKS cache survival, real `SimClock` skew & advancement across `nbf`/`exp` boundaries, forged/wrong-aud/revoked tokens -> 100% fail-closed |
+| 12 | `oidc-sts-auth` | OIDC / STS | Multi-verifier (`sts-a` / `sts-b`) independent JWKS caches over lossy `SimNetwork` links aligned with `ProviderRuntime`: 24h `OIDC_JWKS_REFRESH_INTERVAL` stale-cache fallback (`Ok(stale_state)`) across IdP outages, 60s `OIDC_JWKS_REFRESH_COOLDOWN`, immediate unknown-`kid`/signature-miss refresh outside cooldown, real `SimClock` skew & advancement across `nbf`/`exp` boundaries, revocation, and minimal discovery (`G15`) -> 100% fail-closed |
 | 13 | `bucket-notification` | Bucket Notification | Webhook + Kafka fan-out, prefix/suffix filters, target outage + crash-durable spill queue -> non-blocking S3 writes, at-least-once delivery |
 | 14 | `audit-logging` | Audit Logging | Cryptographic hash-chained WAL, power-loss recovery, credential/token redaction -> zero missing entries, unbroken chain, zero secret leaks |
 | 15 | `tiering-management` | Tiering Management | Stateful `SimNetwork` + `SimDiskIo` multi-tier registry (S3/GCS/Azure), credential rotation, live tier outage rejection, in-use deletion guard (`TierInUse`) -> zero dangling stubs |
@@ -39,6 +39,8 @@
 | 17 | `s3-tables` | S3 Tables | Table Buckets, Namespaces, concurrent Iceberg `UpdateTableMetadataLocation` `versionToken` CAS + crashes -> strictly 1 winner/token, unbroken snapshot lineage |
 | 18 | `capacity-quota` | Capacity Quota | `HARD` & `FIFO` quotas across `PUT`, `CopyObject` (`#7947`), multipart reserve/abort, deletes, and WORM-safe FIFO eviction -> zero over-quota breach or byte leak |
 | 19 | `on-demand-migration` | On-Demand Migration | Lazy pull-through from legacy S3/MinIO, legacy outage, background sync -> local `PutObject` & delete tombstones strictly shadow legacy source (zero resurrection) |
+| 20 | `encrypted-object-commit` | SSE-KMS | Crash across encrypted body/envelope/index publication cuts, historical version & byte-range decryption after key rotation, KMS outage fail-closed reads, and per-generation key revocation |
+| 21 | `encrypted-lifecycle-transition` | Encrypted ILM | Crash across hot-to-cold encrypted envelope copy & pointer rename cuts (`durable_state_hash`-traced on both tiers), mid-transition key rotation + KMS outage recovery, and stale-transition fencing on concurrent overwrite |
 
 ## Scanner-Centric Issue-Driven Chaos Scenarios (13, `--scenario scanner`)
 

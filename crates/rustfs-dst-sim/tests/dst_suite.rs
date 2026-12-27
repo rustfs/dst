@@ -23,10 +23,10 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 71);
+    assert_eq!(ScenarioKind::ALL.len(), 73);
     assert_eq!(ScenarioKind::GAPS.len(), 24);
     assert_eq!(ScenarioKind::CORE.len(), 9);
-    assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
+    assert_eq!(ScenarioKind::ENTERPRISE.len(), 21);
     assert_eq!(ScenarioKind::SCANNER.len(), 14);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
@@ -1264,4 +1264,75 @@ fn peer_health_progress_exercises_quorum_boundaries_clock_and_controls_across_to
         6,
         "each topology must drive a distinct cluster execution trace"
     );
+}
+
+#[test]
+fn encrypted_storage_and_oidc_cache_faults_are_exercised_deterministically() {
+    let scenarios: &[(ScenarioKind, &[(&str, u64)])] = &[
+        (
+            ScenarioKind::OidcStsAuth,
+            &[
+                ("oidc.invalid_forged_expired_tokens_fail_closed", 1),
+                ("oidc.jwks_cache_survives_idp_outage", 1),
+                ("oidc.sim_clock_nbf_and_exp_boundaries_enforced", 1),
+                ("oidc.jwks_rotation_accepts_new_rejects_retired", 1),
+                ("oidc.revoked_subject_immediately_denied", 1),
+                ("oidc.minimal_issuer_jwks_discovery_allows_assume_role", 1),
+                ("oidc.jwks_verifiers_refresh_independently", 1),
+                ("oidc.jwks_refresh_cooldown_enforced", 1),
+                ("oidc.jwks_stale_cache_survives_outage", 1),
+                ("oidc.jwks_verifiers_converge_after_outage", 1),
+            ],
+        ),
+        (
+            ScenarioKind::EncryptedObjectCommit,
+            &[
+                ("encrypted.commit_crash_is_old_or_new", 6),
+                ("encrypted.ack_survives_reboot", 1),
+                ("encrypted.body_without_envelope_stays_hidden", 1),
+                ("encrypted.version_and_range_match_plaintext", 6),
+                ("encrypted.cold_kms_failure_returns_no_plaintext", 6),
+            ],
+        ),
+        (
+            ScenarioKind::EncryptedLifecycleTransition,
+            &[
+                ("encrypted_ilm.crash_preserves_readable_version", 6),
+                ("encrypted_ilm.cold_copy_matches_envelope", 6),
+                ("encrypted_ilm.kms_outage_and_recovery", 1),
+                ("encrypted_ilm.stale_transition_preserves_current", 1),
+                ("encrypted_ilm.versioned_reads_after_rotation", 1),
+                ("encrypted_ilm.failed_archive_keeps_hot", 1),
+                ("encrypted_ilm.rotation_during_transition_recovers", 1),
+                ("encrypted_ilm.mid_move_rotation_outage_exercised", 1),
+                ("encrypted_ilm.superseded_publish_fenced", 1),
+            ],
+        ),
+    ];
+
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        for &(scenario, expected) in scenarios {
+            let first = run_scenario(scenario, topo, 2026);
+            let second = run_scenario(scenario, topo, 2026);
+            assert!(first.passed, "{scenario} on {topo}: {:?}", first.violations);
+            assert_eq!(first, second, "non-determinism in {scenario} on {topo}");
+            for &(id, minimum_hits) in expected {
+                let probe = first
+                    .probes
+                    .get(id)
+                    .unwrap_or_else(|| panic!("{scenario} skipped {id}"));
+                assert!(
+                    probe.pass_count >= minimum_hits && probe.fail_count == 0,
+                    "{scenario}: {id} had pass={} fail={} (expected >= {minimum_hits}, 0)",
+                    probe.pass_count,
+                    probe.fail_count
+                );
+            }
+        }
+    }
 }

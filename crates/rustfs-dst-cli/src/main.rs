@@ -232,6 +232,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::LifecycleTransition,
             ScenarioKind::LifecycleExpiration,
             ScenarioKind::LifecycleTagExpiration,
+            ScenarioKind::EncryptedLifecycleTransition,
             ScenarioKind::TieringManagement,
             ScenarioKind::TieredRemoteRestore,
         ]),
@@ -254,6 +255,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
         ]),
         "security" => Ok(vec![
             ScenarioKind::OidcStsAuth,
+            ScenarioKind::EncryptedObjectCommit,
             ScenarioKind::PostObjectSts,
             ScenarioKind::PostObjectPolicyLifetime,
             ScenarioKind::BucketNotification,
@@ -1356,5 +1358,19 @@ mod tests {
             outcome.report.violations[0].invariant,
             "determinism_replay_mismatch"
         );
+    }
+
+    #[test]
+    fn governance_security_and_enterprise_groups_include_encrypted_scenarios() {
+        let governance = parse_scenarios("governance").expect("governance group");
+        assert!(governance.contains(&ScenarioKind::EncryptedLifecycleTransition));
+
+        let security = parse_scenarios("security").expect("security group");
+        assert!(security.contains(&ScenarioKind::EncryptedObjectCommit));
+        assert!(security.contains(&ScenarioKind::OidcStsAuth));
+
+        let enterprise = parse_scenarios("enterprise").expect("enterprise group");
+        assert!(enterprise.contains(&ScenarioKind::EncryptedObjectCommit));
+        assert!(enterprise.contains(&ScenarioKind::EncryptedLifecycleTransition));
     }
 }

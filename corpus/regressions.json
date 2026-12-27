@@ -352,6 +352,33 @@
       "seed": 9857,
       "description": "4-state drive health (Suspect=2, Returning=3), #9862 host-only vs drive RPC progress, SimClock 15s/10s/2s peer timeout correlation/TTL/re-probe windows, negative controls, and SimECStore quorum boundaries on 4x4",
       "required": true
+    },
+    {
+      "id": "ent-encrypted-object-commit-4x4",
+      "backlog_issue": "rustfs/dst#23",
+      "scenario": "encrypted-object-commit",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Encrypted object body/envelope/index commit crash cuts, historical version & Range decryption across key rotation, and KMS outage/revocation fail-closed checks on 4x4",
+      "required": true
+    },
+    {
+      "id": "ent-encrypted-lifecycle-transition-4x4",
+      "backlog_issue": "rustfs/dst#23",
+      "scenario": "encrypted-lifecycle-transition",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Encrypted hot-to-cold lifecycle transition crash recovery with hot/cold durable_state_hash determinism tracing, mid-move key rotation + KMS outage recovery, and superseded-version fencing on 4x4",
+      "required": true
+    },
+    {
+      "id": "ent-oidc-sts-auth-multi-verifier-4x4",
+      "backlog_issue": "rustfs/dst#23",
+      "scenario": "oidc-sts-auth",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Multi-verifier (sts-a/sts-b) ProviderRuntime JWKS rotation, 60s refresh cooldown, immediate signature-miss refresh, 24h stale-cache outage survival, SimClock nbf/exp skew, and G15 discovery on 4x4",
+      "required": true
     }
   ]
 }
