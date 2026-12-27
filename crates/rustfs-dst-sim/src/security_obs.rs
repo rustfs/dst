@@ -891,7 +891,8 @@ pub async fn run_post_object_policy_lifetime_scenario(
     let mut hit_past_seven_day = 0u32;
     let mut hit_non_positive_ttl = 0u32;
     let mut hit_expired = 0u32;
-    let mut hit_query_invalid_ttl = 0u32;
+    let mut hit_query_invalid_ttl_over_7d = 0u32;
+    let mut hit_query_invalid_ttl_non_positive = 0u32;
     let mut hit_header_past_skew = 0u32;
 
     for iter in 0..128u32 {
@@ -943,7 +944,7 @@ pub async fn run_post_object_policy_lifetime_scenario(
             }
             // Rejected PresignedQuery with invalid TTL (`<= 0` or `> 7d`) at valid `offset`.
             5 => {
-                let ttl = if iter % 2 == 0 {
+                let ttl = if (iter / 8) % 2 == 0 {
                     MAX_SIGNING_KEY_LIFETIME_SECS + 1 + rng.gen_range_usize(500_000) as i64
                 } else {
                     -(rng.gen_range_usize(60) as i64)
@@ -999,8 +1000,11 @@ pub async fn run_post_object_policy_lifetime_scenario(
                     }
                 }
                 SigV4Surface::PresignedQuery => {
-                    if ttl <= 0 || ttl > MAX_SIGNING_KEY_LIFETIME_SECS {
-                        hit_query_invalid_ttl += 1;
+                    if ttl <= 0 {
+                        hit_query_invalid_ttl_non_positive += 1;
+                        SkewVerdict::InvalidPresignedExpiry
+                    } else if ttl > MAX_SIGNING_KEY_LIFETIME_SECS {
+                        hit_query_invalid_ttl_over_7d += 1;
                         SkewVerdict::InvalidPresignedExpiry
                     } else if now >= signed_at + ttl || sts_exp.is_some_and(|s| now >= s) {
                         hit_expired += 1;
@@ -1038,7 +1042,8 @@ pub async fn run_post_object_policy_lifetime_scenario(
         && hit_past_seven_day > 0
         && hit_non_positive_ttl > 0
         && hit_expired > 0
-        && hit_query_invalid_ttl > 0
+        && hit_query_invalid_ttl_over_7d > 0
+        && hit_query_invalid_ttl_non_positive > 0
         && hit_header_past_skew > 0;
     let ok = aged_unexpired_ok
         && seven_day_ceiling_ok
@@ -1069,7 +1074,8 @@ pub async fn run_post_object_policy_lifetime_scenario(
                 "past_seven_day": hit_past_seven_day,
                 "non_positive_ttl": hit_non_positive_ttl,
                 "expired": hit_expired,
-                "query_invalid_ttl": hit_query_invalid_ttl,
+                "query_invalid_ttl_over_7d": hit_query_invalid_ttl_over_7d,
+                "query_invalid_ttl_non_positive": hit_query_invalid_ttl_non_positive,
                 "header_past_skew": hit_header_past_skew,
             },
         }),
