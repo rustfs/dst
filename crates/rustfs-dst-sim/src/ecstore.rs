@@ -38,7 +38,8 @@ use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_runtime::SimNodeEnv;
 use rustfs_dst_runtime::clock::{Clock, SimClock};
 use rustfs_dst_runtime::disk::{
-    DiskError, DiskIo, DiskIoMetrics, DiskPerfConfig, SimDiskIo, current_io_class, with_io_class,
+    DiskError, DiskFaultConfig, DiskIo, DiskIoMetrics, DiskPerfConfig, SimDiskIo, current_io_class,
+    with_io_class,
 };
 use rustfs_dst_runtime::network::{NetError, Network, RpcFrame, RpcHandler, SimNetwork};
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
@@ -55,6 +56,8 @@ use thiserror::Error;
 const METHOD_DISK_STAGE: &str = "rustfs.disk.StageShard";
 const METHOD_DISK_COMMIT: &str = "rustfs.disk.CommitShard";
 const METHOD_DISK_ROLLBACK: &str = "rustfs.disk.RollbackMeta";
+const METHOD_DISK_CLEANUP_BKP: &str = "rustfs.disk.CleanupBackup";
+const METHOD_DISK_CLEANUP_TX: &str = "rustfs.disk.CleanupTx";
 const METHOD_DISK_RECLAIM_DELETED: &str = "rustfs.disk.ReclaimDeleted";
 const METHOD_DISK_READ: &str = "rustfs.disk.ReadShard";
 const METHOD_DISK_READ_VERSIONS: &str = "rustfs.disk.ReadVersions";
@@ -159,6 +162,17 @@ async fn read_versions_file(
     match read_file_optional(disk, versions_path).await? {
         Some(raw) => serde_json::from_slice(&raw)
             .map_err(|e| NetError::Io(format!("corrupt {versions_path}: {e}"))),
+        None => Ok(Vec::new()),
+    }
+}
+
+async fn read_deleted_versions_file(
+    disk: &SimDiskIo,
+    deleted_path: &str,
+) -> Result<Vec<String>, NetError> {
+    match read_file_optional(disk, deleted_path).await? {
+        Some(raw) => serde_json::from_slice(&raw)
+            .map_err(|e| NetError::Io(format!("corrupt {deleted_path}: {e}"))),
         None => Ok(Vec::new()),
     }
 }
@@ -482,6 +496,8 @@ pub enum StoreError {
     SsecInvalid(String),
     #[error("requested range is not satisfiable")]
     RangeNotSatisfiable,
+    #[error("stale fencing token rejected: {0}")]
+    StaleFence(String),
     #[error("internal storage error: {0}")]
     Internal(String),
 }
@@ -501,6 +517,7 @@ impl StoreError {
             | Self::InvalidMultipartPartOrder
             | Self::QuotaExceeded => 400,
             Self::RetentionProtected => 403,
+            Self::StaleFence(_) => 409,
             Self::PreconditionFailed => 412,
             Self::LockUnavailable(_)
             | Self::ReadQuorumNotMet { .. }
@@ -854,6 +871,10 @@ struct CommitShardReq {
     reset_versions: bool,
     #[serde(default)]
     shard_sha256s: Vec<String>,
+    #[serde(default)]
+    skip_shard_write: bool,
+    #[serde(default)]
+    deleted_version_id: Option<String>,
 }
 
 /// Version history entry persisted under `<bucket>/<key>/versions.json` for versioned buckets (`#10106`).
@@ -878,6 +899,8 @@ struct ReadVersionsReq {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReadVersionsResp {
     versions: Vec<ObjectVersionRecord>,
+    #[serde(default)]
+    deleted_version_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -901,6 +924,25 @@ struct RollbackMetaReq {
     failed_generation: u64,
     #[serde(default)]
     expected_version_id: Option<String>,
+    #[serde(default)]
+    preserve_version_data: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CleanupTxReq {
+    drive_idx: usize,
+    tx_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CleanupBkpReq {
+    drive_idx: usize,
+    bucket: String,
+    key: String,
+    committed_generation: u64,
+    committed_version_id: String,
+    #[serde(default)]
+    removed_version_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -962,6 +1004,8 @@ struct ListBucketReq {
 struct ListBucketResp {
     metas: Vec<XlMeta>,
     #[serde(default)]
+    corrupt_keys: Vec<String>,
+    #[serde(default)]
     delete_watermarks: BTreeMap<String, u64>,
     #[serde(default)]
     truncated: bool,
@@ -985,6 +1029,8 @@ struct HealWriteReq {
     force_overwrite_orphan: bool,
     #[serde(default)]
     version_history: Vec<ObjectVersionRecord>,
+    #[serde(default)]
+    deleted_version_ids: Vec<String>,
     #[serde(default)]
     historical_shards: Vec<HistoricalShardWrite>,
 }
@@ -1298,8 +1344,7 @@ impl NodeRpcServer {
         req_gen: u64,
         existing_meta: &XlMeta,
     ) -> Result<(), NetError> {
-        if req_fence > 0 && existing_meta.fence_token > 0 && req_fence <= existing_meta.fence_token
-        {
+        if existing_meta.fence_token > 0 && req_fence <= existing_meta.fence_token {
             self.probes.reachable(
                 "ecstore.stale_fence_rejected",
                 json!({
@@ -1366,7 +1411,7 @@ impl NodeRpcServer {
         disk.create_dir_all(&tmp_dir)
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
-        if !req.meta.is_delete_marker {
+        if !req.meta.is_delete_marker && !req.skip_shard_write {
             disk.write_file(&tmp_part, Bytes::from(req.shard_bytes))
                 .await
                 .map_err(|e| NetError::Io(e.to_string()))?;
@@ -1487,7 +1532,7 @@ impl NodeRpcServer {
         disk.create_dir_all(&obj_dir)
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
-        if !req.meta.is_delete_marker {
+        if !req.meta.is_delete_marker && !req.skip_shard_write {
             disk.create_dir_all(&ver_dir)
                 .await
                 .map_err(|e| NetError::Io(e.to_string()))?;
@@ -1564,26 +1609,28 @@ impl NodeRpcServer {
             .map_err(|e| NetError::Io(e.to_string()))?;
         if req.preserve_versions {
             let versions_path = format!("{obj_dir}/versions.json");
-            let rec = ObjectVersionRecord {
-                generation: req.meta.generation,
-                version_id: req.meta.version_id.clone(),
-                is_delete_marker: req.meta.is_delete_marker,
-                orig_len: req.meta.orig_len,
-                payload_sha256: req.meta.payload_sha256.clone(),
-                shard_sha256s: req.shard_sha256s.clone(),
-            };
-            let mut versions = if req.reset_versions {
-                Vec::new()
-            } else {
-                read_versions_file(disk, &versions_path).await?
-            };
-            if req.reset_versions
-                || !versions
-                    .iter()
-                    .any(|v| v.generation == rec.generation && v.version_id == rec.version_id)
-            {
-                versions.push(rec);
-                versions.sort();
+            let deleted_path = format!("{obj_dir}/versions.deleted.json");
+            if let Some(ref del_vid) = req.deleted_version_id {
+                if let Some(old_v) = read_file_optional(disk, &versions_path).await? {
+                    let v_bkp = format!("{obj_dir}/versions.json.bkp");
+                    disk.write_file(&v_bkp, old_v)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                    disk.fsync_file(&v_bkp)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                }
+                if let Some(old_d) = read_file_optional(disk, &deleted_path).await? {
+                    let d_bkp = format!("{obj_dir}/versions.deleted.json.bkp");
+                    disk.write_file(&d_bkp, old_d)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                    disk.fsync_file(&d_bkp)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                }
+                let mut versions = read_versions_file(disk, &versions_path).await?;
+                versions.retain(|v| &v.version_id != del_vid);
                 let vbytes = Bytes::from(
                     serde_json::to_vec(&versions).map_err(|e| NetError::Io(e.to_string()))?,
                 );
@@ -1593,6 +1640,55 @@ impl NodeRpcServer {
                 disk.fsync_file(&versions_path)
                     .await
                     .map_err(|e| NetError::Io(e.to_string()))?;
+
+                let mut deleted = read_deleted_versions_file(disk, &deleted_path).await?;
+                if !deleted.contains(del_vid) {
+                    deleted.push(del_vid.clone());
+                    deleted.sort();
+                    let dbytes = Bytes::from(
+                        serde_json::to_vec(&deleted).map_err(|e| NetError::Io(e.to_string()))?,
+                    );
+                    disk.write_file(&deleted_path, dbytes)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                    disk.fsync_file(&deleted_path)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                }
+            } else {
+                if req.reset_versions {
+                    remove_file_idempotent(disk, &deleted_path).await?;
+                }
+                let rec = ObjectVersionRecord {
+                    generation: req.meta.generation,
+                    version_id: req.meta.version_id.clone(),
+                    is_delete_marker: req.meta.is_delete_marker,
+                    orig_len: req.meta.orig_len,
+                    payload_sha256: req.meta.payload_sha256.clone(),
+                    shard_sha256s: req.shard_sha256s.clone(),
+                };
+                let mut versions = if req.reset_versions {
+                    Vec::new()
+                } else {
+                    read_versions_file(disk, &versions_path).await?
+                };
+                if req.reset_versions
+                    || !versions
+                        .iter()
+                        .any(|v| v.generation == rec.generation && v.version_id == rec.version_id)
+                {
+                    versions.push(rec);
+                    versions.sort();
+                    let vbytes = Bytes::from(
+                        serde_json::to_vec(&versions).map_err(|e| NetError::Io(e.to_string()))?,
+                    );
+                    disk.write_file(&versions_path, vbytes)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                    disk.fsync_file(&versions_path)
+                        .await
+                        .map_err(|e| NetError::Io(e.to_string()))?;
+                }
             }
         }
         fsync_dir_chain(disk, &obj_dir)
@@ -1648,6 +1744,10 @@ impl NodeRpcServer {
         let obj_dir = format!("{}/{}", req.bucket, req.key);
         let dst_meta = format!("{obj_dir}/xl.meta");
         let bkp_meta = format!("{obj_dir}/xl.meta.bkp");
+        let versions_path = format!("{obj_dir}/versions.json");
+        let versions_bkp = format!("{obj_dir}/versions.json.bkp");
+        let deleted_path = format!("{obj_dir}/versions.deleted.json");
+        let deleted_bkp = format!("{obj_dir}/versions.deleted.json.bkp");
 
         match read_file_optional(disk, &dst_meta).await? {
             Some(cur_bytes) => {
@@ -1658,15 +1758,56 @@ impl NodeRpcServer {
                         .as_deref()
                         .is_none_or(|expected| expected == cur_meta.version_id)
                 {
-                    if let Some(bkp_bytes) = read_file_optional(disk, &bkp_meta).await? {
-                        disk.write_file(&dst_meta, bkp_bytes)
+                    if disk.stat(&versions_bkp).await.is_ok() {
+                        disk.rename(&versions_bkp, &versions_path)
+                            .await
+                            .map_err(|e| NetError::Io(e.to_string()))?;
+                        disk.fsync_file(&versions_path)
+                            .await
+                            .map_err(|e| NetError::Io(e.to_string()))?;
+                        if disk.stat(&deleted_bkp).await.is_ok() {
+                            disk.rename(&deleted_bkp, &deleted_path)
+                                .await
+                                .map_err(|e| NetError::Io(e.to_string()))?;
+                            disk.fsync_file(&deleted_path)
+                                .await
+                                .map_err(|e| NetError::Io(e.to_string()))?;
+                        } else {
+                            remove_file_idempotent(disk, &deleted_path).await?;
+                        }
+                    } else if disk.stat(&versions_path).await.is_ok() {
+                        let mut vers = read_versions_file(disk, &versions_path).await?;
+                        let before = vers.len();
+                        vers.retain(|v| {
+                            !(v.generation == cur_meta.generation
+                                && v.version_id == cur_meta.version_id)
+                        });
+                        if vers.is_empty() {
+                            remove_file_idempotent(disk, &versions_path).await?;
+                        } else if vers.len() != before {
+                            let vbytes = Bytes::from(
+                                serde_json::to_vec(&vers)
+                                    .map_err(|e| NetError::Io(e.to_string()))?,
+                            );
+                            disk.write_file(&versions_path, vbytes)
+                                .await
+                                .map_err(|e| NetError::Io(e.to_string()))?;
+                            disk.fsync_file(&versions_path)
+                                .await
+                                .map_err(|e| NetError::Io(e.to_string()))?;
+                        }
+                    }
+
+                    if disk.stat(&bkp_meta).await.is_ok() {
+                        // Atomically restore `xl.meta.bkp -> xl.meta` via POSIX rename
+                        // so power loss mid-rollback can never tear `xl.meta`!
+                        disk.rename(&bkp_meta, &dst_meta)
                             .await
                             .map_err(|e| NetError::Io(e.to_string()))?;
                         disk.fsync_file(&dst_meta)
                             .await
                             .map_err(|e| NetError::Io(e.to_string()))?;
-                        remove_file_idempotent(disk, &bkp_meta).await?;
-                        if !cur_meta.version_id.is_empty() {
+                        if !req.preserve_version_data && !cur_meta.version_id.is_empty() {
                             remove_dir_all_idempotent(
                                 disk,
                                 &format!("{obj_dir}/{}", cur_meta.version_id),
@@ -1680,7 +1821,7 @@ impl NodeRpcServer {
                         // Unconditionally remove `dst_meta` even when `failed_generation > 1`
                         // on a drive that missed earlier generations ([D-03]).
                         remove_file_idempotent(disk, &dst_meta).await?;
-                        if !cur_meta.version_id.is_empty() {
+                        if !req.preserve_version_data && !cur_meta.version_id.is_empty() {
                             remove_dir_all_idempotent(
                                 disk,
                                 &format!("{obj_dir}/{}", cur_meta.version_id),
@@ -1697,6 +1838,79 @@ impl NodeRpcServer {
             }
         }
         Ok(RpcFrame::new(METHOD_DISK_ROLLBACK, Vec::new()))
+    }
+
+    async fn handle_cleanup_tx(&self, req: CleanupTxReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let skip_tmp_cleanup = self
+            .buggify
+            .should_fire_with_prob("ecstore.skip_tmp_cleanup", 0.15);
+        self.probes.sometimes(
+            "ecstore.buggify_fired",
+            skip_tmp_cleanup,
+            json!({"site": "ecstore.skip_tmp_cleanup"}),
+        );
+        if !skip_tmp_cleanup {
+            let tmp_dir = format!(".rustfs.sys/tmp/{}", req.tx_id);
+            let _ = disk.remove_dir_all(&tmp_dir).await;
+            let _ = disk.fsync_dir(".rustfs.sys/tmp").await;
+        }
+        Ok(RpcFrame::new(METHOD_DISK_CLEANUP_TX, Vec::new()))
+    }
+
+    async fn handle_cleanup_bkp(&self, req: CleanupBkpReq) -> Result<RpcFrame, NetError> {
+        let disk = self.disk(req.drive_idx)?;
+        let obj_dir = format!("{}/{}", req.bucket, req.key);
+        let dst_meta = format!("{obj_dir}/xl.meta");
+        let bkp_meta = format!("{obj_dir}/xl.meta.bkp");
+        let versions_path = format!("{obj_dir}/versions.json");
+        let versions_bkp = format!("{obj_dir}/versions.json.bkp");
+        let deleted_bkp = format!("{obj_dir}/versions.deleted.json.bkp");
+
+        if let Some(cur_bytes) = read_file_optional(disk, &dst_meta).await?
+            && let Ok(cur_meta) = serde_json::from_slice::<XlMeta>(&cur_bytes)
+            && cur_meta.generation == req.committed_generation
+            && cur_meta.version_id == req.committed_version_id
+        {
+            let mut mutated = false;
+            if let Some(bkp_bytes) = read_file_optional(disk, &bkp_meta).await? {
+                let bkp_parsed = serde_json::from_slice::<XlMeta>(&bkp_bytes).ok();
+                remove_file_idempotent(disk, &bkp_meta).await?;
+                if let Some(old_meta) = bkp_parsed
+                    && !old_meta.version_id.is_empty()
+                    && old_meta.version_id != cur_meta.version_id
+                    && disk.stat(&versions_path).await.is_err()
+                {
+                    remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", old_meta.version_id))
+                        .await?;
+                }
+                mutated = true;
+            }
+            if disk.stat(&versions_bkp).await.is_ok() {
+                remove_file_idempotent(disk, &versions_bkp).await?;
+                mutated = true;
+            }
+            if disk.stat(&deleted_bkp).await.is_ok() {
+                remove_file_idempotent(disk, &deleted_bkp).await?;
+                mutated = true;
+            }
+            if let Some(ref rm_vid) = req.removed_version_id
+                && !rm_vid.is_empty()
+                && rm_vid != &cur_meta.version_id
+            {
+                let rm_dir = format!("{obj_dir}/{rm_vid}");
+                if disk.stat(&rm_dir).await.is_ok() {
+                    remove_dir_all_idempotent(disk, &rm_dir).await?;
+                    mutated = true;
+                }
+            }
+            if mutated {
+                disk.fsync_dir(&obj_dir)
+                    .await
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+            }
+        }
+        Ok(RpcFrame::new(METHOD_DISK_CLEANUP_BKP, Vec::new()))
     }
 
     async fn handle_reclaim_deleted(&self, req: ReclaimDeletedReq) -> Result<RpcFrame, NetError> {
@@ -1767,10 +1981,16 @@ impl NodeRpcServer {
 
     async fn handle_read_versions(&self, req: ReadVersionsReq) -> Result<RpcFrame, NetError> {
         let disk = self.disk(req.drive_idx)?;
-        let versions_path = format!("{}/{}/versions.json", req.bucket, req.key);
+        let obj_dir = format!("{}/{}", req.bucket, req.key);
+        let versions_path = format!("{obj_dir}/versions.json");
+        let deleted_path = format!("{obj_dir}/versions.deleted.json");
         let versions = read_versions_file(disk, &versions_path).await?;
-        let payload = serde_json::to_vec(&ReadVersionsResp { versions })
-            .map_err(|e| NetError::Io(e.to_string()))?;
+        let deleted_version_ids = read_deleted_versions_file(disk, &deleted_path).await?;
+        let payload = serde_json::to_vec(&ReadVersionsResp {
+            versions,
+            deleted_version_ids,
+        })
+        .map_err(|e| NetError::Io(e.to_string()))?;
         Ok(RpcFrame::new(METHOD_DISK_READ_VERSIONS, payload))
     }
 
@@ -1793,6 +2013,7 @@ impl NodeRpcServer {
         if req.max_entries == Some(0) {
             let payload = serde_json::to_vec(&ListBucketResp {
                 metas: Vec::new(),
+                corrupt_keys: Vec::new(),
                 delete_watermarks: BTreeMap::new(),
                 truncated: false,
                 last_key: None,
@@ -1886,6 +2107,7 @@ impl NodeRpcServer {
         }
 
         let mut metas = Vec::new();
+        let mut corrupt_keys = Vec::new();
         let mut seen_live_entries = BTreeSet::new();
         let mut truncated = false;
         let mut last_key = None;
@@ -1908,30 +2130,39 @@ impl NodeRpcServer {
                     break;
                 }
                 let meta_path = format!("{dir}/xl.meta");
-                if let Some(bytes) = read_file_optional(disk, &meta_path).await?
-                    && let Ok(meta) = serde_json::from_slice::<XlMeta>(&bytes)
-                    && !all_watermarks
-                        .get(&meta.key)
-                        .is_some_and(|&wm_gen| wm_gen >= meta.generation)
-                {
-                    last_key = Some(meta.key.clone());
-                    let counts_as_live = !meta.is_delete_marker;
-                    let entry_key = if counts_as_live {
-                        folded_listing_prefix(&meta.key, &req.prefix, &req.delimiter)
-                            .unwrap_or(&meta.key)
-                            .to_string()
-                    } else {
-                        String::new()
-                    };
-                    metas.push(meta);
-                    if counts_as_live {
-                        seen_live_entries.insert(entry_key);
-                        if let Some(limit) = req.max_entries
-                            && seen_live_entries.len() >= limit
-                            && !heap.is_empty()
-                        {
-                            truncated = true;
-                            break;
+                if let Some(bytes) = read_file_optional(disk, &meta_path).await? {
+                    match serde_json::from_slice::<XlMeta>(&bytes) {
+                        Ok(meta) => {
+                            if !all_watermarks
+                                .get(&meta.key)
+                                .is_some_and(|&wm_gen| wm_gen >= meta.generation)
+                            {
+                                last_key = Some(meta.key.clone());
+                                let counts_as_live = !meta.is_delete_marker;
+                                let entry_key = if counts_as_live {
+                                    folded_listing_prefix(&meta.key, &req.prefix, &req.delimiter)
+                                        .unwrap_or(&meta.key)
+                                        .to_string()
+                                } else {
+                                    String::new()
+                                };
+                                metas.push(meta);
+                                if counts_as_live {
+                                    seen_live_entries.insert(entry_key);
+                                    if let Some(limit) = req.max_entries
+                                        && seen_live_entries.len() >= limit
+                                        && !heap.is_empty()
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if !all_watermarks.contains_key(&rel_key) {
+                                corrupt_keys.push(rel_key);
+                            }
                         }
                     }
                 }
@@ -1960,6 +2191,7 @@ impl NodeRpcServer {
 
         let payload = serde_json::to_vec(&ListBucketResp {
             metas,
+            corrupt_keys,
             delete_watermarks,
             truncated,
             last_key,
@@ -2020,10 +2252,12 @@ impl NodeRpcServer {
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
         let full_key = format!("{}/{}", req.meta.bucket, req.meta.key);
-        if self
-            .crashes
-            .take_if_armed(CrashPoint::HealWriteBeforeMetaFsync, &full_key)
-        {
+        if self.crashes.take_if_armed_on_drive(
+            CrashPoint::HealWriteBeforeMetaFsync,
+            &full_key,
+            &self.node_id,
+            req.drive_idx,
+        ) {
             disk.crash_and_reboot();
             return Err(NetError::NodeDown(
                 "crash:HealWriteBeforeMetaFsync".to_string(),
@@ -2032,6 +2266,24 @@ impl NodeRpcServer {
         disk.fsync_file(&dst_meta)
             .await
             .map_err(|e| NetError::Io(e.to_string()))?;
+        let flat_bkp = format!("{obj_dir}/xl.meta.bkp");
+        if let Some(bkp_raw) = read_file_optional(disk, &flat_bkp).await? {
+            let old_parsed = serde_json::from_slice::<XlMeta>(&bkp_raw).ok();
+            let _ = remove_file_idempotent(disk, &flat_bkp).await;
+            if let Some(old_meta) = old_parsed
+                && !old_meta.version_id.is_empty()
+                && old_meta.version_id != req.meta.version_id
+                && req.version_history.is_empty()
+                && disk
+                    .stat(&format!("{obj_dir}/versions.json"))
+                    .await
+                    .is_err()
+            {
+                let _ =
+                    remove_dir_all_idempotent(disk, &format!("{obj_dir}/{}", old_meta.version_id))
+                        .await;
+            }
+        }
         for hs in req.historical_shards {
             let hs_dir = format!("{obj_dir}/{}", hs.version_id);
             let hs_part = format!("{hs_dir}/part.1");
@@ -2048,8 +2300,32 @@ impl NodeRpcServer {
                 .await
                 .map_err(|e| NetError::Io(e.to_string()))?;
         }
-        if !req.version_history.is_empty() {
+        if !req.version_history.is_empty() || !req.deleted_version_ids.is_empty() {
             let versions_path = format!("{obj_dir}/versions.json");
+            let deleted_path = format!("{obj_dir}/versions.deleted.json");
+            let mut deleted_set: BTreeSet<String> = read_deleted_versions_file(disk, &deleted_path)
+                .await?
+                .into_iter()
+                .collect();
+            for del_vid in &req.deleted_version_ids {
+                deleted_set.insert(del_vid.clone());
+                let rm_dir = format!("{obj_dir}/{del_vid}");
+                if disk.stat(&rm_dir).await.is_ok() {
+                    let _ = remove_dir_all_idempotent(disk, &rm_dir).await;
+                }
+            }
+            if !deleted_set.is_empty() {
+                let dvec: Vec<String> = deleted_set.iter().cloned().collect();
+                let dbytes = Bytes::from(
+                    serde_json::to_vec(&dvec).map_err(|e| NetError::Io(e.to_string()))?,
+                );
+                disk.write_file(&deleted_path, dbytes)
+                    .await
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                disk.fsync_file(&deleted_path)
+                    .await
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+            }
             let mut merged = read_versions_file(disk, &versions_path).await?;
             for rec in req.version_history {
                 if !merged
@@ -2059,6 +2335,7 @@ impl NodeRpcServer {
                     merged.push(rec);
                 }
             }
+            merged.retain(|v| !deleted_set.contains(&v.version_id));
             merged.sort();
             let vbytes =
                 Bytes::from(serde_json::to_vec(&merged).map_err(|e| NetError::Io(e.to_string()))?);
@@ -2306,6 +2583,33 @@ impl NodeRpcServer {
                     .await;
             }
             let _ = disk.fsync_dir(".rustfs.sys/tmp").await;
+        }
+        for path in disk.all_files() {
+            if let Some(dir) = path.strip_suffix("/xl.meta.bkp")
+                && !dir.starts_with(".rustfs.sys")
+            {
+                let sibling_meta = format!("{dir}/xl.meta");
+                if let Ok(raw) = disk.read_file(&sibling_meta).await
+                    && let Ok(cur_meta) = serde_json::from_slice::<XlMeta>(&raw)
+                {
+                    let old_parsed = disk
+                        .read_file(&path)
+                        .await
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<XlMeta>(&b).ok());
+                    let _ = disk.remove_file(&path).await;
+                    if let Some(old_meta) = old_parsed
+                        && !old_meta.version_id.is_empty()
+                        && old_meta.version_id != cur_meta.version_id
+                        && disk.stat(&format!("{dir}/versions.json")).await.is_err()
+                    {
+                        let _ = disk
+                            .remove_dir_all(&format!("{dir}/{}", old_meta.version_id))
+                            .await;
+                    }
+                    let _ = disk.fsync_dir(dir).await;
+                }
+            }
         }
         Ok(RpcFrame::new(METHOD_DISK_SWEEP_TMP, Vec::new()))
     }
@@ -3236,6 +3540,16 @@ impl RpcHandler for NodeRpcServer {
                     .map_err(|e| NetError::Io(e.to_string()))?;
                 self.handle_rollback(req).await
             }
+            METHOD_DISK_CLEANUP_TX => {
+                let req: CleanupTxReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_cleanup_tx(req).await
+            }
+            METHOD_DISK_CLEANUP_BKP => {
+                let req: CleanupBkpReq = serde_json::from_slice(&request.payload)
+                    .map_err(|e| NetError::Io(e.to_string()))?;
+                self.handle_cleanup_bkp(req).await
+            }
             METHOD_DISK_RECLAIM_DELETED => {
                 let req: ReclaimDeletedReq = serde_json::from_slice(&request.payload)
                     .map_err(|e| NetError::Io(e.to_string()))?;
@@ -3465,6 +3779,19 @@ struct CorruptHeads {
 impl SimCluster {
     pub fn new(topology: TopologySpec, seed: u64) -> Self {
         Self::new_with_config(topology, seed, ClusterSimConfig::default())
+    }
+
+    /// Construct a cluster whose virtual clock operates in discrete-event mode
+    /// (`auto_advance_clock = false`), driven by [`SimClock::drive_to_completion`].
+    pub fn new_discrete_event(topology: TopologySpec, seed: u64) -> Self {
+        Self::new_with_config(
+            topology,
+            seed,
+            ClusterSimConfig {
+                auto_advance_clock: false,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn new_with_config(topology: TopologySpec, seed: u64, config: ClusterSimConfig) -> Self {
@@ -3901,6 +4228,32 @@ impl SimCluster {
         }
     }
 
+    /// Simulate ALICE / CrashMonkey power loss on a node (dirty 4 KiB block
+    /// subset + 512 B sector tears on un-fsynced dirty files/dentries).
+    pub fn crash_node_alice(&self, node_id: &str) {
+        self.network.set_node_down(node_id, true);
+        if let Some(env) = self.nodes.get(node_id) {
+            for disk in &env.disks {
+                disk.crash_and_reboot_alice();
+            }
+        }
+        if let Some(lock_svc) = self.lock_services.get(node_id) {
+            lock_svc.clear_on_crash();
+        }
+    }
+
+    /// Pause (freeze) a node without losing volatile RAM or disk page cache.
+    pub fn pause_node(&self, node_id: &str) {
+        self.clock.set_node_paused(node_id, true);
+        self.network.set_node_paused(node_id, true);
+    }
+
+    /// Resume a previously paused node.
+    pub fn resume_node(&self, node_id: &str) {
+        self.network.set_node_paused(node_id, false);
+        self.clock.set_node_paused(node_id, false);
+    }
+
     /// Bring a previously crashed node back online and wake any `MissingQuorum`
     /// delete-recovery waiters on this erasure set.
     pub fn restart_node(&self, node_id: &str) {
@@ -3915,6 +4268,15 @@ impl SimCluster {
             && let Some(disk) = env.disks.get(drive_idx)
         {
             disk.set_offline(offline);
+        }
+    }
+
+    /// Apply a custom [`DiskFaultConfig`] to `(node_id, drive_idx)`.
+    pub fn set_drive_faults(&self, node_id: &str, drive_idx: usize, faults: DiskFaultConfig) {
+        if let Some(env) = self.nodes.get(node_id)
+            && let Some(disk) = env.disks.get(drive_idx)
+        {
+            disk.set_faults(faults);
         }
     }
 
@@ -3987,8 +4349,15 @@ impl SimCluster {
             self.network.set_node_down(node_id, false);
             for disk in &env.disks {
                 disk.set_offline(false);
+                disk.set_read_only(false);
+                disk.set_io_delay_ms(0, 0);
+                disk.clear_latent_sector_errors();
                 disk.set_gray_slowdown(1);
                 disk.set_capacity_bytes(None);
+                let mut faults = disk.faults();
+                faults.fsync_error_prob = 0.0;
+                faults.lost_write_prob = 0.0;
+                disk.set_faults(faults);
             }
             let _ = self.notify_remote_peer_returned(node_id, now_ms);
         }
@@ -4047,7 +4416,7 @@ impl SimCluster {
             ordered[ord] = Some((node_id, drive_idx, global_idx, res));
         }
 
-        let mut responded = 0usize;
+        let mut healthy_responded = 0usize;
         let mut corrupt = CorruptHeads::default();
         let mut found = Vec::new();
         let mut watermarks = Vec::new();
@@ -4055,13 +4424,13 @@ impl SimCluster {
             if let Ok(frame) = res
                 && let Ok(resp) = serde_json::from_slice::<ReadShardResp>(&frame.payload)
             {
-                responded += 1;
                 match resp {
                     ReadShardResp::Found {
                         meta,
                         shard_bytes,
                         delete_watermark,
                     } => {
+                        healthy_responded += 1;
                         if delete_watermark > 0 {
                             watermarks.push(delete_watermark);
                         }
@@ -4071,6 +4440,10 @@ impl SimCluster {
                         empty,
                         delete_watermark,
                     } => {
+                        // Do NOT count `CorruptMeta` as a healthy absence witness:
+                        // corrupt metadata enters `unknown` (`unreachable`) in W + R > N
+                        // quorum intersection so an acknowledged write with 1 corrupt
+                        // xl.meta never gets misclassified as an uncommitted orphan!
                         corrupt.count += 1;
                         corrupt.has_empty |= empty;
                         if delete_watermark > 0 {
@@ -4082,6 +4455,7 @@ impl SimCluster {
                         );
                     }
                     ReadShardResp::NotFound { delete_watermark } => {
+                        healthy_responded += 1;
                         if delete_watermark > 0 {
                             watermarks.push(delete_watermark);
                         }
@@ -4089,7 +4463,7 @@ impl SimCluster {
                 }
             }
         }
-        (responded, corrupt, found, watermarks)
+        (healthy_responded, corrupt, found, watermarks)
     }
 
     /// Execute an erasure-coded `PutObject` with optional conditional headers.
@@ -4189,9 +4563,10 @@ impl SimCluster {
         generation: u64,
         version_id: &str,
     ) -> Result<(), StoreError> {
-        let (responded, corrupt, found, _) = self
+        let (healthy_responded, corrupt, found, _) = self
             .read_all_metas_detailed(via_node, bucket, key, false, false)
             .await;
+        let responded = healthy_responded + corrupt.count;
         if responded < self.topology.read_quorum {
             return Err(StoreError::ReadQuorumNotMet {
                 healthy: responded,
@@ -4216,6 +4591,7 @@ impl SimCluster {
                 key: key.to_string(),
                 failed_generation: generation,
                 expected_version_id: Some(version_id.to_string()),
+                preserve_version_data: false,
             };
             let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
             match self
@@ -4239,7 +4615,7 @@ impl SimCluster {
         }
         if corrupt.count > 0 {
             return Err(StoreError::ReadQuorumNotMet {
-                healthy: responded.saturating_sub(corrupt.count),
+                healthy: healthy_responded,
                 required: self.topology.total_drives,
             });
         }
@@ -4277,6 +4653,165 @@ impl SimCluster {
         .await
     }
 
+    /// Adversarially attempt a direct storage write carrying a stale or zero
+    /// `stale_fence_token` (simulating a paused zombie writer waking up after
+    /// its lease expired without re-acquiring a quorum lock).
+    pub async fn attempt_zombie_write_with_stale_fence(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        payload: &[u8],
+        forced_generation: u64,
+        stale_fence_token: u64,
+    ) -> Result<PutResult, StoreError> {
+        let tx_id = self.rng.gen_uuid_v4().to_string();
+        let version_id = self.rng.gen_uuid_v4().to_string();
+        let payload_sha256 = sha256_hex(payload);
+        let shards = encode(
+            payload,
+            self.topology.data_shards,
+            self.topology.parity_shards,
+        )
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+        let all_shard_sha256s: Vec<String> = shards.iter().map(|s| s.sha256_hex.clone()).collect();
+        let preserve_versions = self.is_bucket_versioned(bucket);
+
+        let mut staged = Vec::new();
+        let mut stale_fence_rejections = 0usize;
+        for (node_id, drive_idx, global_idx) in self.drive_slots() {
+            let s = &shards[global_idx];
+            let meta = XlMeta {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version_id: version_id.clone(),
+                generation: forced_generation,
+                fence_token: stale_fence_token,
+                is_delete_marker: false,
+                orig_len: payload.len(),
+                payload_sha256: payload_sha256.clone(),
+                shard_index: global_idx,
+                shard_sha256: s.sha256_hex.clone(),
+            };
+            let req = CommitShardReq {
+                drive_idx,
+                tx_id: tx_id.clone(),
+                fence_token: stale_fence_token,
+                meta,
+                shard_bytes: s.bytes.clone(),
+                is_multipart_commit: false,
+                preserve_versions,
+                reset_versions: false,
+                shard_sha256s: all_shard_sha256s.clone(),
+                skip_shard_write: false,
+                deleted_version_id: None,
+            };
+            let req_bytes = serde_json::to_vec(&req).expect("serialize CommitShardReq");
+            match self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_STAGE, req_bytes.clone()),
+                )
+                .await
+            {
+                Ok(_) => staged.push((node_id, drive_idx, req_bytes)),
+                Err(NetError::Io(msg)) if msg.contains("stale fence_token") => {
+                    stale_fence_rejections += 1;
+                }
+                Err(_) => {}
+            }
+        }
+        if staged.len() < self.topology.write_quorum {
+            for (node_id, drive_idx, _) in &staged {
+                let clean = CleanupTxReq {
+                    drive_idx: *drive_idx,
+                    tx_id: tx_id.clone(),
+                };
+                let _ = self
+                    .network
+                    .call(
+                        via_node,
+                        node_id,
+                        RpcFrame::new(
+                            METHOD_DISK_CLEANUP_TX,
+                            serde_json::to_vec(&clean).expect("serialize CleanupTxReq"),
+                        ),
+                    )
+                    .await;
+            }
+            if stale_fence_rejections > 0 {
+                return Err(StoreError::StaleFence(format!(
+                    "rejected on {stale_fence_rejections} drives (fence={stale_fence_token})"
+                )));
+            }
+            return Err(StoreError::WriteQuorumNotMet {
+                acked: staged.len(),
+                required: self.topology.write_quorum,
+            });
+        }
+
+        let mut acked = 0usize;
+        let mut attempted = Vec::new();
+        for (node_id, drive_idx, req_bytes) in staged {
+            attempted.push((node_id.clone(), drive_idx));
+            match self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(METHOD_DISK_COMMIT, req_bytes),
+                )
+                .await
+            {
+                Ok(_) => acked += 1,
+                Err(NetError::Io(msg)) if msg.contains("stale fence_token") => {
+                    stale_fence_rejections += 1;
+                }
+                Err(_) => {}
+            }
+        }
+        if acked >= self.topology.write_quorum {
+            return Ok(PutResult {
+                generation: forced_generation,
+                version_id,
+                payload_sha256,
+            });
+        }
+        for (node_id, drive_idx) in attempted {
+            let rb = RollbackMetaReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                failed_generation: forced_generation,
+                expected_version_id: Some(version_id.clone()),
+                preserve_version_data: false,
+            };
+            let _ = self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(
+                        METHOD_DISK_ROLLBACK,
+                        serde_json::to_vec(&rb).expect("serialize RollbackMetaReq"),
+                    ),
+                )
+                .await;
+        }
+        if stale_fence_rejections > 0 {
+            Err(StoreError::StaleFence(format!(
+                "rejected on {stale_fence_rejections} drives (fence={stale_fence_token})"
+            )))
+        } else {
+            Err(StoreError::WriteQuorumNotMet {
+                acked,
+                required: self.topology.write_quorum,
+            })
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn commit_object_inner(
         &self,
@@ -4304,21 +4839,25 @@ impl SimCluster {
             (Some(lease), token)
         };
 
-        let (responded, corrupt, found, watermarks) = self
+        let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, false, true)
             .await;
+        let responded = healthy_responded + corrupt.count;
         let preserve_versions = self.is_bucket_versioned(bucket);
+        let has_conditions = conditions.if_none_match_any
+            || conditions.if_none_match_etag.is_some()
+            || conditions.if_match_sha256.is_some();
         let recover_empty = preserve_versions
             && self.topology.total_drives == 1
             && corrupt.has_empty
             && !is_delete_marker
             && !is_multipart_commit
             && copied_version.is_none()
-            && !conditions.if_none_match_any
-            && conditions.if_none_match_etag.is_none()
-            && conditions.if_match_sha256.is_none();
+            && !has_conditions;
         let healthy = if preserve_versions && corrupt.count > 0 && !recover_empty {
             found.len()
+        } else if has_conditions {
+            healthy_responded
         } else {
             responded
         };
@@ -4327,7 +4866,7 @@ impl SimCluster {
         self.probes.sometimes(
             "ecstore.quorum_rejection",
             read_quorum_failed,
-            json!({"op": "commit_read_meta", "key": resource, "responded": responded}),
+            json!({"op": "commit_read_meta", "key": resource, "responded": healthy_responded}),
         );
         if read_quorum_failed {
             if let Some(ref lease) = lease_opt {
@@ -4339,11 +4878,65 @@ impl SimCluster {
             });
         }
 
-        let current_latest = found
-            .iter()
-            .max_by_key(|(_, m, _)| m.generation)
-            .map(|(_, m, _)| m.clone())
-            .filter(|meta| !watermarks.iter().any(|&wm| wm >= meta.generation));
+        // Resolve `current_latest` via quorum intersection: exclude provably
+        // uncommitted `< write_quorum` orphans so a 1-drive crashed orphan never
+        // breaks `If-Match` / `If-None-Match`, and fail closed on conditional
+        // writes if the top candidate is ambiguous (`votes + skipped < W`).
+        let unreachable_for_quorum = self.topology.total_drives.saturating_sub(healthy_responded);
+        let mut by_gen_ver: BTreeMap<(u64, String), Vec<&ShardReadEntry>> = BTreeMap::new();
+        for entry in &found {
+            by_gen_ver
+                .entry((entry.1.generation, entry.1.version_id.clone()))
+                .or_default()
+                .push(entry);
+        }
+        let mut ordered_candidates: Vec<Vec<&ShardReadEntry>> = by_gen_ver.into_values().collect();
+        ordered_candidates.sort_by(|a, b| {
+            let gen_cmp = b[0].1.generation.cmp(&a[0].1.generation);
+            if gen_cmp != std::cmp::Ordering::Equal {
+                gen_cmp
+            } else {
+                b.len()
+                    .cmp(&a.len())
+                    .then_with(|| b[0].1.version_id.cmp(&a[0].1.version_id))
+            }
+        });
+        let mut current_latest: Option<XlMeta> = None;
+        let mut skipped_higher_votes = 0usize;
+        for entries in ordered_candidates {
+            let canonical = &entries[0].1;
+            if watermarks.iter().any(|&wm| wm >= canonical.generation) {
+                current_latest = None;
+                break;
+            }
+            let votes = entries.len();
+            let max_possible = votes + skipped_higher_votes + unreachable_for_quorum;
+            if max_possible < self.topology.write_quorum {
+                skipped_higher_votes += votes;
+                continue;
+            }
+            if has_conditions {
+                let confirmed = if canonical.is_delete_marker {
+                    votes + skipped_higher_votes >= self.topology.write_quorum
+                } else {
+                    votes + skipped_higher_votes >= self.topology.write_quorum
+                        || (votes + skipped_higher_votes + corrupt.count
+                            >= self.topology.write_quorum
+                            && votes >= self.topology.data_shards)
+                };
+                if !confirmed {
+                    if let Some(ref lease) = lease_opt {
+                        lock_client.release(lease).await;
+                    }
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: votes + skipped_higher_votes,
+                        required: self.topology.write_quorum,
+                    });
+                }
+            }
+            current_latest = Some(canonical.clone());
+            break;
+        }
 
         // Enforce S3 conditional write headers (`If-None-Match: *` and `If-Match`).
         if conditions.if_none_match_any
@@ -4441,6 +5034,8 @@ impl SimCluster {
                 preserve_versions,
                 reset_versions: recover_empty,
                 shard_sha256s: all_shard_sha256s.clone(),
+                skip_shard_write: false,
+                deleted_version_id: None,
             };
             req_payloads.push((
                 node_id.clone(),
@@ -4491,6 +5086,24 @@ impl SimCluster {
                 "ecstore.write_quorum_rollback",
                 json!({"key": resource, "acked": staged_indices.len(), "required": self.topology.write_quorum}),
             );
+            for &ord in &staged_indices {
+                let (ref node_id, drive_idx, _) = req_payloads[ord];
+                let clean = CleanupTxReq {
+                    drive_idx,
+                    tx_id: tx_id.clone(),
+                };
+                let _ = self
+                    .network
+                    .call(
+                        via_node,
+                        node_id,
+                        RpcFrame::new(
+                            METHOD_DISK_CLEANUP_TX,
+                            serde_json::to_vec(&clean).expect("serialize CleanupTxReq"),
+                        ),
+                    )
+                    .await;
+            }
             if let Some(ref lease) = lease_opt {
                 lock_client.release(lease).await;
             }
@@ -4501,9 +5114,11 @@ impl SimCluster {
         }
 
         // Phase 2: Publish `xl.meta` concurrently across all staged drives.
+        let mut attempted_commit_slots = Vec::with_capacity(staged_indices.len());
         let mut commit_join = tokio::task::JoinSet::new();
         for ord in staged_indices {
             let (node_id, drive_idx, req_bytes) = req_payloads[ord].clone();
+            attempted_commit_slots.push((node_id.clone(), drive_idx));
             let net = self.network.clone();
             let caller = via_node.to_string();
             commit_join.spawn(with_io_class(io_class, async move {
@@ -4553,6 +5168,32 @@ impl SimCluster {
         );
 
         if !commit_quorum_failed {
+            if !found.is_empty() && acked == self.topology.total_drives && reply_lost == 0 {
+                let mut cleanup_join = tokio::task::JoinSet::new();
+                for (node_id, drive_idx) in committed_slots.iter().cloned() {
+                    let net = self.network.clone();
+                    let caller = via_node.to_string();
+                    let req = CleanupBkpReq {
+                        drive_idx,
+                        bucket: bucket.to_string(),
+                        key: key.to_string(),
+                        committed_generation: next_gen,
+                        committed_version_id: version_id.clone(),
+                        removed_version_id: None,
+                    };
+                    let req_bytes = serde_json::to_vec(&req).expect("serialize CleanupBkpReq");
+                    cleanup_join.spawn(with_io_class(io_class, async move {
+                        let _ = net
+                            .call(
+                                &caller,
+                                &node_id,
+                                RpcFrame::new(METHOD_DISK_CLEANUP_BKP, req_bytes),
+                            )
+                            .await;
+                    }));
+                }
+                while cleanup_join.join_next().await.is_some() {}
+            }
             self.probes.sometimes(
                 "ecstore.degraded_quorum_put_succeeded",
                 acked < self.topology.total_drives,
@@ -4631,13 +5272,14 @@ impl SimCluster {
             "ecstore.write_quorum_rollback",
             json!({"key": resource, "acked": acked, "required": self.topology.write_quorum}),
         );
-        for (node_id, drive_idx) in committed_slots {
+        for (node_id, drive_idx) in attempted_commit_slots {
             let rb = RollbackMetaReq {
                 drive_idx,
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 failed_generation: next_gen,
                 expected_version_id: Some(version_id.clone()),
+                preserve_version_data: false,
             };
             let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
             let _ = self
@@ -4678,27 +5320,36 @@ impl SimCluster {
             let _ = self.read_all_metas(via_node, bucket, key, false).await;
             tokio::task::yield_now().await;
         }
-        let (responded, _corrupt, found, watermarks) = self
+        let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, true, true)
             .await;
-        let read_quorum_failed = responded < self.topology.read_quorum;
+        let read_quorum_failed = healthy_responded < self.topology.read_quorum;
         self.probes.sometimes(
             "ecstore.quorum_rejection",
             read_quorum_failed,
-            json!({"op": "get", "bucket": bucket, "key": key, "responded": responded}),
+            json!({"op": "get", "bucket": bucket, "key": key, "responded": healthy_responded}),
         );
         if read_quorum_failed {
             return Err(StoreError::ReadQuorumNotMet {
-                healthy: responded,
+                healthy: healthy_responded,
                 required: self.topology.read_quorum,
             });
         }
 
         if found.is_empty() {
+            if corrupt.count > 0
+                && self.topology.total_drives.saturating_sub(healthy_responded)
+                    >= self.topology.write_quorum
+            {
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: 0,
+                    required: self.topology.read_quorum,
+                });
+            }
             return Err(StoreError::NotFound(format!("{bucket}/{key}")));
         }
 
-        let unreachable = self.topology.total_drives.saturating_sub(responded);
+        let unreachable = self.topology.total_drives.saturating_sub(healthy_responded);
         let mut by_gen_ver: BTreeMap<(u64, String), Vec<&ShardReadEntry>> = BTreeMap::new();
         for entry in &found {
             by_gen_ver
@@ -4745,15 +5396,21 @@ impl SimCluster {
                 continue;
             }
 
-            if votes + skipped_higher_votes < self.topology.write_quorum {
+            if canonical.is_delete_marker {
+                if votes + skipped_higher_votes < self.topology.write_quorum {
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: votes + skipped_higher_votes,
+                        required: self.topology.write_quorum,
+                    });
+                }
+                return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+            }
+
+            if votes + skipped_higher_votes + corrupt.count < self.topology.write_quorum {
                 return Err(StoreError::ReadQuorumNotMet {
                     healthy: votes + skipped_higher_votes,
                     required: self.topology.write_quorum,
                 });
-            }
-
-            if canonical.is_delete_marker {
-                return Err(StoreError::NotFound(format!("{bucket}/{key}")));
             }
 
             // Verify per-shard SHA-256 checksums to filter out silent bitrot!
@@ -4845,19 +5502,28 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<Option<XlMeta>, StoreError> {
-        let (responded, _corrupt, found, watermarks) = self
+        let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, false, true)
             .await;
-        if responded < self.topology.read_quorum {
+        if healthy_responded < self.topology.read_quorum {
             return Err(StoreError::ReadQuorumNotMet {
-                healthy: responded,
+                healthy: healthy_responded,
                 required: self.topology.read_quorum,
             });
         }
         if found.is_empty() {
+            if corrupt.count > 0
+                && self.topology.total_drives.saturating_sub(healthy_responded)
+                    >= self.topology.write_quorum
+            {
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: 0,
+                    required: self.topology.read_quorum,
+                });
+            }
             return Ok(None);
         }
-        let unreachable = self.topology.total_drives.saturating_sub(responded);
+        let unreachable = self.topology.total_drives.saturating_sub(healthy_responded);
         let mut by_gen: BTreeMap<u64, Vec<&ShardReadEntry>> = BTreeMap::new();
         for entry in &found {
             by_gen.entry(entry.1.generation).or_default().push(entry);
@@ -4905,38 +5571,67 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<HeadResult, StoreError> {
-        let (responded, _corrupt, found, watermarks) = self
+        let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, false, true)
             .await;
-        if responded < self.topology.read_quorum {
+        if healthy_responded < self.topology.read_quorum {
             return Err(StoreError::ReadQuorumNotMet {
-                healthy: responded,
+                healthy: healthy_responded,
                 required: self.topology.read_quorum,
             });
         }
         if found.is_empty() {
+            if corrupt.count > 0
+                && self.topology.total_drives.saturating_sub(healthy_responded)
+                    >= self.topology.write_quorum
+            {
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: 0,
+                    required: self.topology.read_quorum,
+                });
+            }
             return Err(StoreError::NotFound(format!("{bucket}/{key}")));
         }
+        let unreachable = self.topology.total_drives.saturating_sub(healthy_responded);
         let mut by_gen: BTreeMap<u64, Vec<&ShardReadEntry>> = BTreeMap::new();
         for entry in &found {
             by_gen.entry(entry.1.generation).or_default().push(entry);
         }
+        let mut skipped_higher_votes = 0usize;
         for (_gen, entries) in by_gen.into_iter().rev() {
             let canonical = &entries[0].1;
             if watermarks.iter().any(|&wm| wm >= canonical.generation) {
                 return Err(StoreError::NotFound(format!("{bucket}/{key}")));
             }
-            if canonical.is_delete_marker {
-                if entries.len() >= self.topology.write_quorum {
-                    return Err(StoreError::NotFound(format!("{bucket}/{key}")));
-                }
+            let votes = entries.len();
+            if votes + skipped_higher_votes + unreachable < self.topology.write_quorum {
+                skipped_higher_votes += votes;
                 continue;
             }
-            return Ok(HeadResult {
-                generation: canonical.generation,
-                version_id: canonical.version_id.clone(),
-                payload_sha256: canonical.payload_sha256.clone(),
-                orig_len: canonical.orig_len,
+            if canonical.is_delete_marker {
+                if votes + skipped_higher_votes >= self.topology.write_quorum {
+                    return Err(StoreError::NotFound(format!("{bucket}/{key}")));
+                }
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: votes + skipped_higher_votes,
+                    required: self.topology.write_quorum,
+                });
+            }
+            if votes >= self.topology.read_quorum {
+                return Ok(HeadResult {
+                    generation: canonical.generation,
+                    version_id: canonical.version_id.clone(),
+                    payload_sha256: canonical.payload_sha256.clone(),
+                    orig_len: canonical.orig_len,
+                });
+            }
+            if votes + unreachable < self.topology.read_quorum {
+                skipped_higher_votes += votes;
+                continue;
+            }
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: votes,
+                required: self.topology.read_quorum,
             });
         }
         Err(StoreError::NotFound(format!("{bucket}/{key}")))
@@ -5000,6 +5695,7 @@ impl SimCluster {
     ) -> Result<Vec<ListedObject>, StoreError> {
         let mut responded = 0usize;
         let mut by_key: BTreeMap<String, Vec<XlMeta>> = BTreeMap::new();
+        let mut corrupt_by_key: BTreeMap<String, usize> = BTreeMap::new();
         let mut watermarks_by_key: BTreeMap<String, u64> = BTreeMap::new();
         for (node_id, drive_idx, _) in self.drive_slots() {
             let req = ListBucketReq {
@@ -5022,6 +5718,10 @@ impl SimCluster {
                 for meta in resp.metas {
                     by_key.entry(meta.key.clone()).or_default().push(meta);
                 }
+                for ck in resp.corrupt_keys {
+                    *corrupt_by_key.entry(ck.clone()).or_insert(0) += 1;
+                    by_key.entry(ck).or_default();
+                }
                 for (key, wm_gen) in resp.delete_watermarks {
                     let slot = watermarks_by_key.entry(key).or_insert(0);
                     *slot = (*slot).max(wm_gen);
@@ -5038,6 +5738,24 @@ impl SimCluster {
         let unreachable = self.topology.total_drives.saturating_sub(responded);
         let mut out = Vec::new();
         for (key, metas) in by_key {
+            let key_corrupt = corrupt_by_key.get(&key).copied().unwrap_or(0);
+            let key_healthy_responded = responded.saturating_sub(key_corrupt);
+            if key_healthy_responded < self.topology.read_quorum {
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: key_healthy_responded,
+                    required: self.topology.read_quorum,
+                });
+            }
+            let key_unreachable = unreachable + key_corrupt;
+            if metas.is_empty() {
+                if key_corrupt > 0 && key_unreachable >= self.topology.write_quorum {
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: key_healthy_responded,
+                        required: self.topology.read_quorum,
+                    });
+                }
+                continue;
+            }
             let max_wm = watermarks_by_key.get(&key).copied().unwrap_or(0);
             let mut gens: Vec<u64> = metas.iter().map(|meta| meta.generation).collect();
             gens.sort_unstable();
@@ -5056,7 +5774,7 @@ impl SimCluster {
                     .filter(|meta| meta.generation == generation)
                     .collect();
                 let votes = top.len();
-                let max_possible = votes + skipped_higher_votes + unreachable;
+                let max_possible = votes + skipped_higher_votes + key_unreachable;
                 if max_possible < self.topology.write_quorum {
                     skipped_higher_votes += votes;
                     continue;
@@ -5069,7 +5787,10 @@ impl SimCluster {
                     ambiguous = true;
                     break;
                 }
-                if votes + skipped_higher_votes >= self.topology.write_quorum {
+                if votes + skipped_higher_votes >= self.topology.write_quorum
+                    || (votes + skipped_higher_votes + key_corrupt >= self.topology.write_quorum
+                        && votes >= self.topology.data_shards)
+                {
                     choice = Some(top[0]);
                     break;
                 }
@@ -5078,7 +5799,7 @@ impl SimCluster {
             }
             if ambiguous {
                 return Err(StoreError::ReadQuorumNotMet {
-                    healthy: responded,
+                    healthy: key_healthy_responded,
                     required: self.topology.read_quorum,
                 });
             }
@@ -5858,15 +6579,25 @@ impl SimCluster {
         mut lease_ctx: Option<(&QuorumLockClient, &mut crate::lock::DistributedLease, u64)>,
     ) -> Result<usize, StoreError> {
         let mut last_renewed = self.clock.now_instant();
-        let (responded, _corrupt, found, watermarks) = self
+        let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, true, true)
             .await;
         if found.is_empty() {
+            if corrupt.count > 0
+                && (healthy_responded < self.topology.read_quorum
+                    || self.topology.total_drives.saturating_sub(healthy_responded)
+                        >= self.topology.write_quorum)
+            {
+                return Err(StoreError::ReadQuorumNotMet {
+                    healthy: healthy_responded,
+                    required: self.topology.read_quorum,
+                });
+            }
             return Ok(0);
         }
         let max_finalized_watermark = watermarks.iter().copied().max().unwrap_or(0);
 
-        let unreachable = self.topology.total_drives.saturating_sub(responded);
+        let unreachable = self.topology.total_drives.saturating_sub(healthy_responded);
         let mut by_gen_ver: BTreeMap<(u64, String), Vec<&ShardReadEntry>> = BTreeMap::new();
         for entry in &found {
             by_gen_ver
@@ -5999,12 +6730,13 @@ impl SimCluster {
             heal_slots.reverse();
         }
 
-        let (version_history, version_votes) = if self.is_bucket_versioned(bucket) {
-            self.collect_union_versions_with_votes_across_drives(via_node, bucket, key)
-                .await
-        } else {
-            (Vec::new(), BTreeMap::new())
-        };
+        let (version_history, version_votes, deleted_version_ids) =
+            if self.is_bucket_versioned(bucket) {
+                self.collect_union_versions_with_votes_across_drives(via_node, bucket, key)
+                    .await
+            } else {
+                (Vec::new(), BTreeMap::new(), Vec::new())
+            };
 
         let mut historical_repaired: BTreeMap<String, Vec<crate::erasure::EncodedShard>> =
             BTreeMap::new();
@@ -6102,6 +6834,7 @@ impl SimCluster {
                 key,
                 global_idx,
                 &version_history,
+                &deleted_version_ids,
             );
             if current_durable && versions_durable {
                 continue;
@@ -6153,6 +6886,7 @@ impl SimCluster {
                 shard_bytes,
                 force_overwrite_orphan,
                 version_history: version_history.clone(),
+                deleted_version_ids: deleted_version_ids.clone(),
                 historical_shards,
             };
             let req_bytes = serde_json::to_vec(&req).expect("serialize HealWriteReq");
@@ -6187,20 +6921,25 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<usize, StoreError> {
-        let (responded, _corrupt, found, watermarks) = self
+        let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, true, true)
             .await;
-        if found.is_empty() {
+        if found.is_empty() && corrupt.count == 0 {
             return Ok(0);
         }
         let max_finalized_watermark = watermarks.iter().copied().max().unwrap_or(0);
-        if found
-            .iter()
-            .all(|(_, meta, _)| max_finalized_watermark >= meta.generation)
+        if corrupt.count == 0
+            && !found.is_empty()
+            && found
+                .iter()
+                .all(|(_, meta, _)| max_finalized_watermark >= meta.generation)
         {
             return Ok(0);
         }
-        if responded == self.topology.total_drives && found.len() == self.topology.total_drives {
+        if corrupt.count == 0
+            && healthy_responded == self.topology.total_drives
+            && found.len() == self.topology.total_drives
+        {
             let gen0 = found[0].1.generation;
             let del0 = found[0].1.is_delete_marker;
             let all_healthy = found.iter().all(|(_, meta, maybe_bytes)| {
@@ -6377,9 +7116,10 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<(u64, Vec<ShardReadEntry>), StoreError> {
-        let (responded, _corrupt, found, watermarks) = self
+        let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, false, true)
             .await;
+        let responded = healthy_responded + corrupt.count;
         if responded < self.topology.write_quorum {
             return Err(StoreError::WriteQuorumNotMet {
                 acked: responded,
@@ -7889,6 +8629,7 @@ impl SimCluster {
         durable_ok && volatile_ok
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn is_slot_versions_durably_up_to_date(
         &self,
         node_id: &str,
@@ -7897,8 +8638,9 @@ impl SimCluster {
         key: &str,
         global_idx: usize,
         version_history: &[ObjectVersionRecord],
+        deleted_version_ids: &[String],
     ) -> bool {
-        if version_history.is_empty() {
+        if version_history.is_empty() && deleted_version_ids.is_empty() {
             return true;
         }
         let Some(disk) = self.nodes.get(node_id).and_then(|n| n.disks.get(drive_idx)) else {
@@ -7906,7 +8648,7 @@ impl SimCluster {
         };
         let versions_path = format!("{bucket}/{key}/versions.json");
         let Some(raw_versions) = disk.read_durable_file_sync(&versions_path) else {
-            return false;
+            return version_history.is_empty() && deleted_version_ids.is_empty();
         };
         if disk.read_volatile_file_sync(&versions_path).as_ref() != Some(&raw_versions) {
             return false;
@@ -7915,6 +8657,11 @@ impl SimCluster {
         else {
             return false;
         };
+        for del_vid in deleted_version_ids {
+            if local_versions.iter().any(|lv| &lv.version_id == del_vid) {
+                return false;
+            }
+        }
         for ver in version_history {
             if !local_versions
                 .iter()
@@ -8037,6 +8784,7 @@ impl SimCluster {
                         key: key.to_string(),
                         failed_generation: target_generation,
                         expected_version_id: Some(vid.clone()),
+                        preserve_version_data: false,
                     };
                     let rb_bytes = serde_json::to_vec(&rb).expect("serialize RollbackMetaReq");
                     let _ = self
@@ -8780,7 +9528,11 @@ impl SimCluster {
         via_node: &str,
         bucket: &str,
         key: &str,
-    ) -> (Vec<ObjectVersionRecord>, BTreeMap<(u64, String), usize>) {
+    ) -> (
+        Vec<ObjectVersionRecord>,
+        BTreeMap<(u64, String), usize>,
+        Vec<String>,
+    ) {
         let slots = self.drive_slots();
         let io_class = current_io_class();
         let mut join_set = tokio::task::JoinSet::new();
@@ -8803,11 +9555,15 @@ impl SimCluster {
             }));
         }
         let mut union = BTreeSet::new();
+        let mut deleted_union = BTreeSet::new();
         let mut votes: BTreeMap<(u64, String), usize> = BTreeMap::new();
         while let Some(Ok(res)) = join_set.join_next().await {
             if let Ok(frame) = res
                 && let Ok(resp) = serde_json::from_slice::<ReadVersionsResp>(&frame.payload)
             {
+                for d in resp.deleted_version_ids {
+                    deleted_union.insert(d);
+                }
                 for v in resp.versions {
                     *votes
                         .entry((v.generation, v.version_id.clone()))
@@ -8816,7 +9572,11 @@ impl SimCluster {
                 }
             }
         }
-        (union.into_iter().collect(), votes)
+        let filtered: Vec<ObjectVersionRecord> = union
+            .into_iter()
+            .filter(|v| !deleted_union.contains(&v.version_id))
+            .collect();
+        (filtered, votes, deleted_union.into_iter().collect())
     }
 
     async fn read_version_shards_over_network(
@@ -8874,6 +9634,39 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<Vec<ObjectVersionRecord>, StoreError> {
+        let (healthy_responded, corrupt, found, _) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, false)
+            .await;
+        if healthy_responded < self.topology.read_quorum {
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: healthy_responded,
+                required: self.topology.read_quorum,
+            });
+        }
+        if corrupt.count > 0 && !found.is_empty() {
+            let unreachable = self.topology.total_drives.saturating_sub(healthy_responded);
+            let mut by_gen: BTreeMap<u64, usize> = BTreeMap::new();
+            let mut is_del: BTreeMap<u64, bool> = BTreeMap::new();
+            for (_, m, _) in &found {
+                *by_gen.entry(m.generation).or_insert(0) += 1;
+                is_del.insert(m.generation, m.is_delete_marker);
+            }
+            let mut skipped_higher_votes = 0usize;
+            for (g, votes) in by_gen.into_iter().rev() {
+                if votes + skipped_higher_votes + unreachable < self.topology.write_quorum {
+                    skipped_higher_votes += votes;
+                    continue;
+                }
+                if is_del[&g] && votes + skipped_higher_votes < self.topology.write_quorum {
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: votes + skipped_higher_votes,
+                        required: self.topology.write_quorum,
+                    });
+                }
+                break;
+            }
+        }
+
         let slots = self.drive_slots();
         let io_class = current_io_class();
         let mut join_set = tokio::task::JoinSet::new();
@@ -8897,11 +9690,15 @@ impl SimCluster {
         }
         let mut responded = 0usize;
         let mut union = BTreeSet::new();
+        let mut deleted_union = BTreeSet::new();
         while let Some(Ok(res)) = join_set.join_next().await {
             if let Ok(frame) = res
                 && let Ok(resp) = serde_json::from_slice::<ReadVersionsResp>(&frame.payload)
             {
                 responded += 1;
+                for d in resp.deleted_version_ids {
+                    deleted_union.insert(d);
+                }
                 for v in resp.versions {
                     union.insert(v);
                 }
@@ -8913,7 +9710,282 @@ impl SimCluster {
                 required: self.topology.read_quorum,
             });
         }
-        Ok(union.into_iter().collect())
+        Ok(union
+            .into_iter()
+            .filter(|v| !deleted_union.contains(&v.version_id))
+            .collect())
+    }
+
+    /// Permanently delete a specific `target_version_id` from a versioned bucket
+    /// (`DELETE /{bucket}/{key}?versionId=...`), promoting the newest remaining
+    /// version (if any) as current head and preserving all surviving version shards
+    /// if the delete fails below write quorum.
+    pub async fn delete_object_version(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+        target_version_id: &str,
+    ) -> Result<bool, StoreError> {
+        let resource = format!("{bucket}/{key}");
+        let lock_client = self.lock_client(via_node);
+        let owner = format!("{via_node}-{}", self.rng.gen_uuid_v4());
+        let lease = lock_client
+            .acquire(&resource, &owner, DEFAULT_MAX_LEASE_TTL_MS, false)
+            .await
+            .map_err(|e| StoreError::LockUnavailable(e.to_string()))?;
+
+        let (healthy_responded, _corrupt, found, watermarks) = self
+            .read_all_metas_detailed(via_node, bucket, key, false, true)
+            .await;
+        if healthy_responded < self.topology.read_quorum {
+            lock_client.release(&lease).await;
+            return Err(StoreError::ReadQuorumNotMet {
+                healthy: healthy_responded,
+                required: self.topology.read_quorum,
+            });
+        }
+        let versions = match self.list_object_versions(via_node, bucket, key).await {
+            Ok(v) => v,
+            Err(e) => {
+                lock_client.release(&lease).await;
+                return Err(e);
+            }
+        };
+        let Some(target_rec) = versions
+            .iter()
+            .find(|v| v.version_id == target_version_id)
+            .cloned()
+        else {
+            lock_client.release(&lease).await;
+            return Err(StoreError::NotFound(format!(
+                "{bucket}/{key}?versionId={target_version_id}"
+            )));
+        };
+
+        let remaining: Vec<ObjectVersionRecord> = versions
+            .into_iter()
+            .filter(|v| v.version_id != target_version_id)
+            .collect();
+        let max_delete_watermark = watermarks.iter().copied().max().unwrap_or(0);
+        let max_seen_gen = found
+            .iter()
+            .map(|(_, m, _)| m.generation)
+            .chain(remaining.iter().map(|v| v.generation))
+            .chain([target_rec.generation, max_delete_watermark])
+            .max()
+            .unwrap_or(0);
+        let next_gen = max_seen_gen + 1;
+        let tx_id = self.rng.gen_uuid_v4().to_string();
+        let fence_token = lease.fence_token;
+
+        let (new_ver_id, new_is_del, new_orig_len, new_payload_sha, per_slot_sha) =
+            if let Some(top) = remaining.last() {
+                (
+                    top.version_id.clone(),
+                    top.is_delete_marker,
+                    top.orig_len,
+                    top.payload_sha256.clone(),
+                    top.shard_sha256s.clone(),
+                )
+            } else {
+                (
+                    self.rng.gen_uuid_v4().to_string(),
+                    true,
+                    0,
+                    String::new(),
+                    Vec::new(),
+                )
+            };
+
+        let slots = self.drive_slots();
+        let mut req_payloads = Vec::with_capacity(slots.len());
+        for (node_id, drive_idx, global_idx) in &slots {
+            let shard_sha256 = per_slot_sha.get(*global_idx).cloned().unwrap_or_default();
+            let meta = XlMeta {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                version_id: new_ver_id.clone(),
+                generation: next_gen,
+                fence_token,
+                is_delete_marker: new_is_del,
+                orig_len: new_orig_len,
+                payload_sha256: new_payload_sha.clone(),
+                shard_index: *global_idx,
+                shard_sha256,
+            };
+            let req = CommitShardReq {
+                drive_idx: *drive_idx,
+                tx_id: tx_id.clone(),
+                fence_token,
+                meta,
+                shard_bytes: Vec::new(),
+                is_multipart_commit: false,
+                preserve_versions: true,
+                reset_versions: false,
+                shard_sha256s: per_slot_sha.clone(),
+                skip_shard_write: true,
+                deleted_version_id: Some(target_version_id.to_string()),
+            };
+            req_payloads.push((
+                node_id.clone(),
+                *drive_idx,
+                serde_json::to_vec(&req).expect("serialize CommitShardReq"),
+            ));
+        }
+
+        let io_class = current_io_class();
+        let mut stage_join = tokio::task::JoinSet::new();
+        for (ord, (node_id, drive_idx, req_bytes)) in req_payloads.iter().cloned().enumerate() {
+            let net = self.network.clone();
+            let caller = via_node.to_string();
+            stage_join.spawn(with_io_class(io_class, async move {
+                let res = net
+                    .call(
+                        &caller,
+                        &node_id,
+                        RpcFrame::new(METHOD_DISK_STAGE, req_bytes),
+                    )
+                    .await;
+                (ord, node_id, drive_idx, res)
+            }));
+        }
+        let mut stage_results = vec![None; req_payloads.len()];
+        while let Some(Ok((ord, node_id, drive_idx, res))) = stage_join.join_next().await {
+            stage_results[ord] = Some((node_id, drive_idx, res));
+        }
+        let mut staged_indices = Vec::new();
+        for (ord, (_node_id, _drive_idx, res)) in stage_results.into_iter().flatten().enumerate() {
+            if matches!(res, Ok(_) | Err(NetError::ReplyLost { .. })) {
+                staged_indices.push(ord);
+            }
+        }
+        if staged_indices.len() < self.topology.write_quorum {
+            for &ord in &staged_indices {
+                let (ref node_id, drive_idx, _) = req_payloads[ord];
+                let clean = CleanupTxReq {
+                    drive_idx,
+                    tx_id: tx_id.clone(),
+                };
+                let _ = self
+                    .network
+                    .call(
+                        via_node,
+                        node_id,
+                        RpcFrame::new(
+                            METHOD_DISK_CLEANUP_TX,
+                            serde_json::to_vec(&clean).expect("serialize CleanupTxReq"),
+                        ),
+                    )
+                    .await;
+            }
+            lock_client.release(&lease).await;
+            return Err(StoreError::WriteQuorumNotMet {
+                acked: staged_indices.len(),
+                required: self.topology.write_quorum,
+            });
+        }
+
+        let mut attempted_commit_slots = Vec::with_capacity(staged_indices.len());
+        let mut commit_join = tokio::task::JoinSet::new();
+        for ord in staged_indices {
+            let (node_id, drive_idx, req_bytes) = req_payloads[ord].clone();
+            attempted_commit_slots.push((node_id.clone(), drive_idx));
+            let net = self.network.clone();
+            let caller = via_node.to_string();
+            commit_join.spawn(with_io_class(io_class, async move {
+                let res = net
+                    .call(
+                        &caller,
+                        &node_id,
+                        RpcFrame::new(METHOD_DISK_COMMIT, req_bytes),
+                    )
+                    .await;
+                (ord, node_id, drive_idx, res)
+            }));
+        }
+        let mut commit_results = vec![None; req_payloads.len()];
+        while let Some(Ok((ord, node_id, drive_idx, res))) = commit_join.join_next().await {
+            commit_results[ord] = Some((node_id, drive_idx, res));
+        }
+
+        let mut acked = 0usize;
+        let mut reply_lost = 0usize;
+        let mut committed_slots = Vec::new();
+        for (node_id, drive_idx, res) in commit_results.into_iter().flatten() {
+            match res {
+                Ok(_) => {
+                    acked += 1;
+                    committed_slots.push((node_id, drive_idx));
+                }
+                Err(NetError::ReplyLost { .. }) => {
+                    reply_lost += 1;
+                    committed_slots.push((node_id, drive_idx));
+                }
+                Err(_) => {}
+            }
+        }
+
+        if acked >= self.topology.write_quorum {
+            for (node_id, drive_idx) in committed_slots {
+                let clean = CleanupBkpReq {
+                    drive_idx,
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    committed_generation: next_gen,
+                    committed_version_id: new_ver_id.clone(),
+                    removed_version_id: Some(target_version_id.to_string()),
+                };
+                let _ = self
+                    .network
+                    .call(
+                        via_node,
+                        &node_id,
+                        RpcFrame::new(
+                            METHOD_DISK_CLEANUP_BKP,
+                            serde_json::to_vec(&clean).expect("serialize CleanupBkpReq"),
+                        ),
+                    )
+                    .await;
+            }
+            lock_client.release(&lease).await;
+            return Ok(target_rec.is_delete_marker);
+        }
+
+        if acked + reply_lost >= self.topology.write_quorum {
+            lock_client.release(&lease).await;
+            return Err(StoreError::Indeterminate {
+                generation: next_gen,
+                version_id: new_ver_id,
+            });
+        }
+
+        for (node_id, drive_idx) in attempted_commit_slots {
+            let rb = RollbackMetaReq {
+                drive_idx,
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                failed_generation: next_gen,
+                expected_version_id: Some(new_ver_id.clone()),
+                preserve_version_data: true,
+            };
+            let _ = self
+                .network
+                .call(
+                    via_node,
+                    &node_id,
+                    RpcFrame::new(
+                        METHOD_DISK_ROLLBACK,
+                        serde_json::to_vec(&rb).expect("serialize RollbackMetaReq"),
+                    ),
+                )
+                .await;
+        }
+        lock_client.release(&lease).await;
+        Err(StoreError::WriteQuorumNotMet {
+            acked,
+            required: self.topology.write_quorum,
+        })
     }
 
     /// Retrieve a specific historical `version_id` from a versioned bucket using Reed-Solomon reconstruction.
@@ -9085,6 +10157,7 @@ impl SimCluster {
 
             let mut responded = 0usize;
             let mut by_key: BTreeMap<String, Vec<XlMeta>> = BTreeMap::new();
+            let mut corrupt_by_key: BTreeMap<String, usize> = BTreeMap::new();
             let mut watermarks_by_key: BTreeMap<String, u64> = BTreeMap::new();
             let mut min_truncated_last_key: Option<String> = None;
             for res in ordered.into_iter().flatten() {
@@ -9105,6 +10178,10 @@ impl SimCluster {
                     }
                     for meta in resp.metas {
                         by_key.entry(meta.key.clone()).or_default().push(meta);
+                    }
+                    for ck in resp.corrupt_keys {
+                        *corrupt_by_key.entry(ck.clone()).or_insert(0) += 1;
+                        by_key.entry(ck).or_default();
                     }
                     for (key, wm_gen) in resp.delete_watermarks {
                         let slot = watermarks_by_key.entry(key).or_insert(0);
@@ -9127,6 +10204,24 @@ impl SimCluster {
                 {
                     continue;
                 }
+                let key_corrupt = corrupt_by_key.get(&key).copied().unwrap_or(0);
+                let key_healthy_responded = responded.saturating_sub(key_corrupt);
+                if key_healthy_responded < self.topology.read_quorum {
+                    return Err(StoreError::ReadQuorumNotMet {
+                        healthy: key_healthy_responded,
+                        required: self.topology.read_quorum,
+                    });
+                }
+                let key_unreachable = unreachable + key_corrupt;
+                if metas.is_empty() {
+                    if key_corrupt > 0 && key_unreachable >= self.topology.write_quorum {
+                        return Err(StoreError::ReadQuorumNotMet {
+                            healthy: key_healthy_responded,
+                            required: self.topology.read_quorum,
+                        });
+                    }
+                    continue;
+                }
                 let max_wm = watermarks_by_key.get(&key).copied().unwrap_or(0);
                 let mut gens: Vec<u64> = metas.iter().map(|meta| meta.generation).collect();
                 gens.sort_unstable();
@@ -9145,7 +10240,7 @@ impl SimCluster {
                         .filter(|meta| meta.generation == generation)
                         .collect();
                     let votes = top.len();
-                    let max_possible = votes + skipped_higher_votes + unreachable;
+                    let max_possible = votes + skipped_higher_votes + key_unreachable;
                     if max_possible < self.topology.write_quorum {
                         skipped_higher_votes += votes;
                         continue;
@@ -9158,7 +10253,11 @@ impl SimCluster {
                         ambiguous = true;
                         break;
                     }
-                    if votes + skipped_higher_votes >= self.topology.write_quorum {
+                    if votes + skipped_higher_votes >= self.topology.write_quorum
+                        || (votes + skipped_higher_votes + key_corrupt
+                            >= self.topology.write_quorum
+                            && votes >= self.topology.data_shards)
+                    {
                         choice = Some(top[0]);
                         break;
                     }
@@ -9167,7 +10266,7 @@ impl SimCluster {
                 }
                 if ambiguous {
                     return Err(StoreError::ReadQuorumNotMet {
-                        healthy: responded,
+                        healthy: key_healthy_responded,
                         required: self.topology.read_quorum,
                     });
                 }
@@ -12057,6 +13156,7 @@ mod tests {
             key: "obj".into(),
             failed_generation: 2,
             expected_version_id: None,
+            preserve_version_data: false,
         };
         cluster
             .network
@@ -15263,6 +16363,7 @@ mod tests {
                 shard_bytes: b"stale-shard".to_vec(),
                 force_overwrite_orphan: force,
                 version_history: Vec::new(),
+                deleted_version_ids: Vec::new(),
                 historical_shards: Vec::new(),
             };
             let hw_err = cluster
@@ -15638,6 +16739,416 @@ mod tests {
         assert!(matches!(
             cluster.complete_multipart("n1", &upload).await,
             Err(StoreError::UploadNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn corrupt_xl_meta_on_quorum_committed_write_never_falls_back_or_loses_data_on_heal() {
+        // P0 regression test on 3x2 (N=6, k=3, m=3, W=4):
+        // Gen 1 ("OLD-V1") committed on all 6 drives.
+        // Gen 2 ("NEW-V2-ACKED") committed on 4 drives (W=4, acknowledged!); 2 drives stayed offline.
+        // Drive 0 then suffers 1-byte xl.meta bitrot (CorruptMeta).
+        // GET, HEAD, LIST, and HEAL MUST preserve Gen 2 ("NEW-V2-ACKED") and never fall back to Gen 1!
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 71);
+        cluster
+            .put_object("n1", "bkt", "obj", b"OLD-V1", PutConditions::default())
+            .await
+            .expect("put v1");
+
+        let slots = cluster.drive_slots();
+        for (n, d, _) in &slots[4..6] {
+            cluster.set_drive_offline(n, *d, true);
+        }
+        let put2 = cluster
+            .put_object(
+                "n1",
+                "bkt",
+                "obj",
+                b"NEW-V2-ACKED",
+                PutConditions::default(),
+            )
+            .await
+            .expect("gen 2 commits on W=4 drives");
+        for (n, d, _) in &slots[4..6] {
+            cluster.set_drive_offline(n, *d, false);
+        }
+
+        // Corrupt xl.meta on drive 0 -> 3 drives report valid Gen 2 + 1 CorruptMeta + 2 Gen 1!
+        assert!(cluster.inject_xl_meta_bitrot(&slots[0].0, slots[0].1, "bkt", "obj"));
+
+        let got = cluster
+            .get_object("n2", "bkt", "obj")
+            .await
+            .expect("GET must reconstruct acknowledged Gen 2, never fall back to Gen 1!");
+        assert_eq!(got.generation, put2.generation);
+        assert_eq!(got.payload, b"NEW-V2-ACKED");
+
+        let head = cluster
+            .head_object("n2", "bkt", "obj")
+            .await
+            .expect("HEAD must observe acknowledged Gen 2");
+        assert_eq!(head.generation, put2.generation);
+
+        let listed = cluster
+            .list_objects("n2", "bkt")
+            .await
+            .expect("LIST must observe acknowledged Gen 2");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].generation, put2.generation);
+
+        let healed = cluster
+            .heal_object("n1", "bkt", "obj")
+            .await
+            .expect("heal converges to Gen 2");
+        assert_eq!(healed, 3);
+        assert_eq!(
+            cluster
+                .heal_object("n1", "bkt", "obj")
+                .await
+                .expect("idempotent re-heal"),
+            0
+        );
+        let after = cluster
+            .get_object("n3", "bkt", "obj")
+            .await
+            .expect("post-heal read");
+        assert_eq!(after.payload, b"NEW-V2-ACKED");
+        cluster.sweep_tmp_orphans("n1").await;
+        let errs = cluster
+            .verify_cluster_convergence("bkt", &["obj".to_string()])
+            .await;
+        assert!(errs.is_empty(), "{errs:?}");
+
+        // Boundary negative control: when 2 of 4 committed Gen 3 drives suffer CorruptMeta
+        // (leaving only 2 < k = 3 valid Gen 3 shards alongside 2 stale Gen 2 drives),
+        // GET and HEAL must fail closed (`ReadQuorumNotMet`) — NEVER fall back to Gen 2!
+        for (n, d, _) in &slots[4..6] {
+            cluster.set_drive_offline(n, *d, true);
+        }
+        cluster
+            .put_object(
+                "n1",
+                "bkt",
+                "obj",
+                b"NEWEST-V3-ACKED",
+                PutConditions::default(),
+            )
+            .await
+            .expect("gen 3 commits on W=4 drives");
+        for (n, d, _) in &slots[4..6] {
+            cluster.set_drive_offline(n, *d, false);
+        }
+        assert!(cluster.inject_xl_meta_bitrot(&slots[0].0, slots[0].1, "bkt", "obj"));
+        assert!(cluster.inject_xl_meta_bitrot(&slots[1].0, slots[1].1, "bkt", "obj"));
+        assert!(
+            matches!(
+                cluster.get_object("n2", "bkt", "obj").await,
+                Err(StoreError::ReadQuorumNotMet { .. })
+            ),
+            "2 CorruptMeta on W=4 Gen 3 must fail closed rather than falling back to Gen 2"
+        );
+        assert!(
+            matches!(
+                cluster.heal_object("n2", "bkt", "obj").await,
+                Err(StoreError::ReadQuorumNotMet { .. })
+            ),
+            "heal must fail closed rather than clobbering Gen 3 with stale Gen 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_and_stale_fence_tokens_are_rejected_without_fence_inflation() {
+        // Reviewer blocker regression test (`overtrue`):
+        // 1. Storage drives MUST reject `req_fence == 0` when `existing_meta.fence_token > 0`.
+        // 2. `commit_object_inner` MUST NOT inflate `commit_fence` via `.max(max_seen_fence + 1)`:
+        //    both `put_object_with_explicit_fence` and `attempt_zombie_write_with_stale_fence`
+        //    with `fence_token == 0`, `< existing_fence`, or `== existing_fence` MUST be rejected!
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), 72);
+        let p1 = cluster
+            .put_object("n1", "bkt", "obj", b"v1", PutConditions::default())
+            .await
+            .expect("v1");
+        let p2 = cluster
+            .put_object("n2", "bkt", "obj", b"v2-fresh", PutConditions::default())
+            .await
+            .expect("v2");
+        assert!(p2.generation > p1.generation);
+
+        let meta_bytes = cluster.nodes["n1"].disks[0]
+            .read_file("bkt/obj/xl.meta")
+            .await
+            .expect("read committed xl.meta");
+        let on_disk: XlMeta = serde_json::from_slice(&meta_bytes).expect("decode xl.meta");
+        assert!(
+            on_disk.fence_token >= 2,
+            "expected committed fence_token >= 2, got {}",
+            on_disk.fence_token
+        );
+
+        // Explicit fence == 0, 1, and equal to existing_meta.fence_token must ALL fail closed!
+        for bad_fence in [0u64, 1, on_disk.fence_token] {
+            let explicit_res = cluster
+                .put_object_with_explicit_fence("n1", "bkt", "obj", b"bypass-attempt", bad_fence)
+                .await;
+            assert!(
+                matches!(
+                    explicit_res,
+                    Err(StoreError::WriteQuorumNotMet { acked: 0, .. })
+                ),
+                "put_object_with_explicit_fence(fence={bad_fence}) must be rejected on all drives: {explicit_res:?}"
+            );
+
+            let zombie_res = cluster
+                .attempt_zombie_write_with_stale_fence(
+                    "n1",
+                    "bkt",
+                    "obj",
+                    b"zombie-corrupt-v3",
+                    p2.generation + 1,
+                    bad_fence,
+                )
+                .await;
+            assert!(
+                matches!(zombie_res, Err(StoreError::StaleFence(_))),
+                "attempt_zombie_write_with_stale_fence(fence={bad_fence}) must return StaleFence: {zombie_res:?}"
+            );
+        }
+
+        // Strict higher fence token (> existing_meta.fence_token) succeeds cleanly.
+        let p3 = cluster
+            .put_object_with_explicit_fence(
+                "n1",
+                "bkt",
+                "obj",
+                b"v3-valid-fence",
+                on_disk.fence_token + 1,
+            )
+            .await
+            .expect("higher fence token must commit");
+        assert_eq!(p3.generation, p2.generation + 1);
+        let got = cluster.get_object("n3", "bkt", "obj").await.expect("get");
+        assert_eq!(got.payload, b"v3-valid-fence");
+    }
+
+    #[tokio::test]
+    async fn overwrite_cleans_xl_meta_bkp_and_rollback_atomically_renames_bkp() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 73);
+        cluster.buggify.set_enabled(false);
+        let p1 = cluster
+            .put_object("n1", "bkt", "obj", b"v1", PutConditions::default())
+            .await
+            .expect("v1");
+        let p2 = cluster
+            .put_object("n1", "bkt", "obj", b"v2", PutConditions::default())
+            .await
+            .expect("v2");
+        assert!(p2.generation > p1.generation);
+
+        // Post-quorum CleanupBackup MUST have removed flat `bkt/obj/xl.meta.bkp` on all drives!
+        let errs = cluster
+            .verify_cluster_convergence("bkt", &["obj".to_string()])
+            .await;
+        assert!(errs.is_empty(), "{errs:?}");
+
+        // Sub-quorum Phase-2 crash on 3 of 6 drives (< W=4) MUST roll back the remaining 3 drives
+        // by atomically renaming `xl.meta.bkp -> xl.meta`, leaving v2 intact and zero leaked bkp!
+        let slots = cluster.drive_slots();
+        for (n, d, _) in &slots[0..3] {
+            cluster
+                .crashes
+                .arm_on_drive(CrashPoint::RenameAfterDataRename, "bkt/obj", n, *d);
+        }
+        let failed = cluster
+            .put_object(
+                "n1",
+                "bkt",
+                "obj",
+                b"v3-subquorum",
+                PutConditions::default(),
+            )
+            .await;
+        assert!(matches!(failed, Err(StoreError::WriteQuorumNotMet { .. })));
+
+        let got = cluster
+            .get_object("n2", "bkt", "obj")
+            .await
+            .expect("v2 intact");
+        assert_eq!(got.payload, b"v2");
+        let _ = cluster.heal_object("n1", "bkt", "obj").await.unwrap();
+        cluster.sweep_tmp_orphans("n1").await;
+        let errs2 = cluster
+            .verify_cluster_convergence("bkt", &["obj".to_string()])
+            .await;
+        assert!(errs2.is_empty(), "{errs2:?}");
+    }
+
+    #[tokio::test]
+    async fn uncommitted_orphan_and_ambiguous_delete_marker_preserve_conditional_put_safety() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 74);
+        cluster.enable_bucket_versioning("bkt");
+        let p1 = cluster
+            .put_object("n1", "bkt", "obj", b"v1-base", PutConditions::default())
+            .await
+            .expect("v1");
+        // Plant 1-drive uncommitted delete marker orphan at gen=2.
+        plant_meta(&cluster, 1, &delete_meta(p1.generation + 1)).await;
+
+        // `If-None-Match: *` MUST STILL REJECT because gen=1 is live!
+        let bad_create = cluster
+            .put_object(
+                "n2",
+                "bkt",
+                "obj",
+                b"should-fail",
+                PutConditions {
+                    if_none_match_any: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(bad_create, Err(StoreError::PreconditionFailed)));
+
+        // `If-Match: sha(v1)` MUST STILL SUCCEED despite the 1-drive orphan!
+        let p2 = cluster
+            .put_object(
+                "n2",
+                "bkt",
+                "obj",
+                b"v2-cas",
+                PutConditions {
+                    if_match_sha256: Some(p1.payload_sha256),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("If-Match against committed v1 must succeed");
+
+        // Now plant 1-drive orphan delete marker above p2 AND corrupt 3 other drives ->
+        // ambiguous delete marker MUST fail closed on conditional PUT, list_object_versions, and get_object_version!
+        plant_meta(&cluster, 1, &delete_meta(p2.generation + 1)).await;
+        for (node, drive, _) in cluster.drive_slots().into_iter().skip(1).take(3) {
+            assert!(cluster.inject_xl_meta_bitrot(&node, drive, "bkt", "obj"));
+        }
+        assert!(matches!(
+            cluster
+                .put_object(
+                    "n1",
+                    "bkt",
+                    "obj",
+                    b"wrong",
+                    PutConditions {
+                        if_none_match_any: true,
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+        assert!(matches!(
+            cluster.list_object_versions("n1", "bkt", "obj").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+        assert!(matches!(
+            cluster
+                .get_object_version("n1", "bkt", "obj", &p2.version_id)
+                .await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn list_and_heal_fail_closed_when_only_corrupt_metadata_observes_a_key() {
+        let cluster = SimCluster::new(TopologyKind::OneByOne.spec(), 76);
+        cluster
+            .put_object("n1", "bkt", "obj", b"acked", PutConditions::default())
+            .await
+            .unwrap();
+        assert!(cluster.inject_xl_meta_bitrot("n1", 0, "bkt", "obj"));
+        assert!(matches!(
+            cluster.list_objects("n1", "bkt").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+        assert!(matches!(
+            cluster.heal_object("n1", "bkt", "obj").await,
+            Err(StoreError::ReadQuorumNotMet { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn versioned_delete_object_version_resurrects_prior_and_preserves_shards_on_rollback() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 75);
+        cluster.enable_bucket_versioning("vbkt");
+        let v1 = cluster
+            .put_object("n1", "vbkt", "doc", b"version-1", PutConditions::default())
+            .await
+            .expect("v1");
+        let v2 = cluster
+            .put_object("n2", "vbkt", "doc", b"version-2", PutConditions::default())
+            .await
+            .expect("v2");
+        let dm = cluster
+            .delete_object("n3", "vbkt", "doc")
+            .await
+            .expect("dm");
+
+        assert!(matches!(
+            cluster.get_object("n1", "vbkt", "doc").await,
+            Err(StoreError::NotFound(_))
+        ));
+
+        // Deleting the delete marker restores v2 as current!
+        assert!(
+            cluster
+                .delete_object_version("n1", "vbkt", "doc", &dm.version_id)
+                .await
+                .expect("delete dm")
+        );
+        let restored = cluster.get_object("n2", "vbkt", "doc").await.unwrap();
+        assert_eq!(restored.version_id, v2.version_id);
+        assert_eq!(restored.payload, b"version-2");
+
+        // Sub-quorum crash during delete_object_version(v1) MUST roll back without losing v2's shards!
+        let slots = cluster.drive_slots();
+        for (n, d, _) in &slots[0..3] {
+            cluster
+                .crashes
+                .arm_on_drive(CrashPoint::RenameAfterDataRename, "vbkt/doc", n, *d);
+        }
+        assert!(matches!(
+            cluster
+                .delete_object_version("n1", "vbkt", "doc", &v1.version_id)
+                .await,
+            Err(StoreError::WriteQuorumNotMet { .. })
+        ));
+        for (node, drive, _) in cluster.drive_slots() {
+            assert!(
+                cluster.nodes[&node].disks[drive]
+                    .read_file(&format!("vbkt/doc/{}/part.1", v2.version_id))
+                    .await
+                    .is_ok(),
+                "{node}:data{drive} lost surviving v2 shard on rolled-back version delete"
+            );
+        }
+
+        // Deleting both remaining versions leaves empty list_object_versions and NotFound GET!
+        cluster
+            .delete_object_version("n1", "vbkt", "doc", &v1.version_id)
+            .await
+            .unwrap();
+        cluster
+            .delete_object_version("n1", "vbkt", "doc", &v2.version_id)
+            .await
+            .unwrap();
+        assert!(
+            cluster
+                .list_object_versions("n1", "vbkt", "doc")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            cluster.get_object("n1", "vbkt", "doc").await,
+            Err(StoreError::NotFound(_))
         ));
     }
 }

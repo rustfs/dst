@@ -22,7 +22,7 @@ use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 
 /// A single discrete fault action applied to a simulated RustFS cluster.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FaultAction {
     /// Split cluster nodes into two mutually isolated partitions.
     PartitionHalves {

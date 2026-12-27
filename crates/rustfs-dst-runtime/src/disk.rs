@@ -176,6 +176,8 @@ pub enum DiskError {
     Offline,
     #[error("no space left on device (ENOSPC)")]
     NoSpace,
+    #[error("read-only filesystem (EROFS): {0}")]
+    ReadOnly(String),
     #[error("injected I/O error: {0}")]
     Io(String),
     #[error("invalid path: {0}")]
@@ -232,6 +234,7 @@ fn map_io_err(path: &str, err: std::io::Error) -> DiskError {
         std::io::ErrorKind::NotFound => DiskError::NotFound(path.to_string()),
         std::io::ErrorKind::AlreadyExists => DiskError::AlreadyExists(path.to_string()),
         std::io::ErrorKind::StorageFull => DiskError::NoSpace,
+        std::io::ErrorKind::ReadOnlyFilesystem => DiskError::ReadOnly(path.to_string()),
         _ => DiskError::Io(err.to_string()),
     }
 }
@@ -393,6 +396,9 @@ pub enum ByteRangeTearMode {
 pub struct DiskFaultConfig {
     /// Drive completely unreachable (`DiskError::Offline`).
     pub offline: bool,
+    /// Drive remounted read-only (`DiskError::ReadOnly` on all mutating ops).
+    #[serde(default)]
+    pub read_only: bool,
     /// Optional byte quota; writes exceeding this fail with `DiskError::NoSpace`.
     pub capacity_bytes: Option<u64>,
     /// Probability `[0.0, 1.0]` of an injected write I/O error.
@@ -401,6 +407,19 @@ pub struct DiskFaultConfig {
     pub read_error_prob: f64,
     /// Probability `[0.0, 1.0]` that a write tears (persists only a prefix) before returning `Io`.
     pub torn_write_prob: f64,
+    /// Probability `[0.0, 1.0]` that `fsync_file` or `fsync_dir` fails with EIO ("fsyncgate").
+    #[serde(default)]
+    pub fsync_error_prob: f64,
+    /// Probability `[0.0, 1.0]` of a phantom/lost write where `fsync_file` returns `Ok(())`
+    /// while silently failing to persist the new bytes to durable media.
+    #[serde(default)]
+    pub lost_write_prob: f64,
+    /// Minimum virtual I/O latency in milliseconds (fail-slow gray-failure drive modeling).
+    #[serde(default)]
+    pub min_io_delay_ms: u64,
+    /// Maximum virtual I/O latency in milliseconds.
+    #[serde(default)]
+    pub max_io_delay_ms: u64,
     /// Power-loss crash persistence model (defaults to [`CrashSemantics::CleanUnfsyncedDrop`]).
     #[serde(default)]
     pub crash_semantics: CrashSemantics,
@@ -463,6 +482,8 @@ struct SimDiskInner {
     next_inode: u64,
     root: u64,
     faults: DiskFaultConfig,
+    /// Inode IDs affected by persistent Latent Sector Errors (LSE) returning EIO on read.
+    lse_inodes: BTreeSet<u64>,
     /// Total power-loss crashes simulated on this drive.
     crash_count: u64,
     /// Optional virtual performance & queue-contention profile.
@@ -502,6 +523,7 @@ impl SimDiskInner {
             next_inode: 2,
             root,
             faults: DiskFaultConfig::default(),
+            lse_inodes: BTreeSet::new(),
             crash_count: 0,
             perf: None,
             head_busy: false,
@@ -578,6 +600,15 @@ impl SimDiskInner {
     fn ensure_online(&self) -> Result<(), DiskError> {
         if self.faults.offline {
             Err(DiskError::Offline)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_writable(&self, path: &str) -> Result<(), DiskError> {
+        self.ensure_online()?;
+        if self.faults.read_only {
+            Err(DiskError::ReadOnly(path.to_string()))
         } else {
             Ok(())
         }
@@ -780,6 +811,7 @@ impl SimDiskInner {
             }
         }
         self.inodes.retain(|id, _| reachable.contains(id));
+        self.lse_inodes.retain(|id| reachable.contains(id));
     }
 
     fn walk(
@@ -1109,6 +1141,16 @@ impl SimDiskIo {
         }
     }
 
+    /// Create a simulated disk attached to a [`SimClock`] so fail-slow I/O
+    /// latency faults (`min_io_delay_ms` / `max_io_delay_ms`) advance virtual time.
+    pub fn with_clock(id: impl Into<String>, rng: SimRng, clock: SimClock) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SimDiskInner::empty(id.into()))),
+            rng,
+            clock: Some(clock),
+        }
+    }
+
     /// Construct a simulated drive attached to a virtual clock and physical
     /// latency/IOPS/bandwidth contention model.
     pub fn new_with_perf(
@@ -1327,6 +1369,54 @@ impl SimDiskIo {
         inner.faults = faults;
     }
 
+    pub fn faults(&self) -> DiskFaultConfig {
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .faults
+            .clone()
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.faults.read_only = read_only;
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("SimDiskIo lock poisoned")
+            .faults
+            .read_only
+    }
+
+    pub fn set_io_delay_ms(&self, min_ms: u64, max_ms: u64) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.faults.min_io_delay_ms = min_ms;
+        inner.faults.max_io_delay_ms = max_ms.max(min_ms);
+    }
+
+    async fn maybe_io_delay(&self) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        let (min_ms, max_ms) = {
+            let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+            (inner.faults.min_io_delay_ms, inner.faults.max_io_delay_ms)
+        };
+        if max_ms == 0 {
+            return;
+        }
+        let delay_ms = if max_ms <= min_ms {
+            min_ms
+        } else {
+            min_ms + self.rng.gen_range_usize((max_ms - min_ms + 1) as usize) as u64
+        };
+        if delay_ms > 0 {
+            clock.sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
     pub fn set_crash_semantics(&self, semantics: CrashSemantics) {
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.faults.crash_semantics = semantics;
@@ -1524,6 +1614,31 @@ impl SimDiskIo {
         true
     }
 
+    /// Deterministically inject a persistent Latent Sector Error (LSE) on `path`:
+    /// subsequent reads of that inode fail with `DiskError::Io("latent sector error...")`
+    /// until the file is rewritten or replaced.
+    pub fn inject_latent_sector_error(&self, path: &str) -> bool {
+        let Ok(norm) = normalize_path(path) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let Some(id) = inner.lookup(&norm, false) else {
+            return false;
+        };
+        if inner.inodes.get(&id).is_some_and(|inode| !inode.is_dir) {
+            inner.lse_inodes.insert(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear all injected latent sector errors on this drive.
+    pub fn clear_latent_sector_errors(&self) {
+        let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        inner.lse_inodes.clear();
+    }
+
     /// Deterministically truncate `trim_bytes` from the tail of `path` on both
     /// volatile and durable layers (simulating silent tail-truncation corruption,
     /// e.g. `rustfs/rustfs#8005`). Returns `true` if the file was shrunk.
@@ -1605,6 +1720,27 @@ impl SimDiskIo {
         files.into_iter().map(|(path, _)| path).collect()
     }
 
+    /// Return paths whose volatile contents or visibility are NOT yet durably synced.
+    pub fn dirty_file_paths(&self) -> Vec<String> {
+        let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
+        let mut v_files = Vec::new();
+        let mut v_dirs = Vec::new();
+        inner.walk(inner.root, "", false, &mut v_files, &mut v_dirs);
+
+        let mut d_files = Vec::new();
+        let mut d_dirs = Vec::new();
+        inner.walk(inner.root, "", true, &mut d_files, &mut d_dirs);
+
+        let d_map: BTreeMap<String, Bytes> = d_files.into_iter().collect();
+        let mut dirty = Vec::new();
+        for (path, data) in v_files {
+            if d_map.get(&path) != Some(&data) {
+                dirty.push(path);
+            }
+        }
+        dirty
+    }
+
     /// Compute a deterministic SHA-256 digest of the durable namespace.
     pub fn durable_state_hash(&self) -> [u8; 32] {
         let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
@@ -1677,14 +1813,15 @@ impl DiskIo for SimDiskIo {
     async fn create_dir_all(&self, path: &str) -> Result<(), DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-            inner.ensure_online()?;
+            inner.ensure_writable(path)?;
             inner.check_can_ensure_dir(&norm)?;
         }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
         inner.ensure_volatile_dir(&norm)?;
         Ok(())
     }
@@ -1695,10 +1832,11 @@ impl DiskIo for SimDiskIo {
         if norm.is_empty() {
             return Err(DiskError::InvalidPath(path.to_string()));
         }
+        self.maybe_io_delay().await;
         let len = data.len() as u64;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-            inner.ensure_online()?;
+            inner.ensure_writable(path)?;
             if self.rng.gen_bool(inner.faults.write_error_prob) {
                 return Err(DiskError::Io("injected write failure".to_string()));
             }
@@ -1727,7 +1865,7 @@ impl DiskIo for SimDiskIo {
         }
         self.simulate_io(DiskOpKind::Write, len).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
         let (parent_path, name) = split_parent(&norm);
         let parent_id = inner.ensure_volatile_dir(parent_path)?;
         let existing = inner
@@ -1761,6 +1899,7 @@ impl DiskIo for SimDiskIo {
             let inode = inner.inodes.get_mut(&id).expect("file inode");
             inode.volatile_data = stored;
             inode.dirty_data = true;
+            inner.lse_inodes.remove(&id);
         } else {
             let id = inner.alloc(false);
             let inode = inner.inodes.get_mut(&id).expect("new file");
@@ -1782,6 +1921,7 @@ impl DiskIo for SimDiskIo {
     async fn read_file(&self, path: &str) -> Result<Bytes, DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         let (result, len) = {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1791,6 +1931,9 @@ impl DiskIo for SimDiskIo {
             let id = inner
                 .lookup(&norm, false)
                 .ok_or_else(|| DiskError::NotFound(path.to_string()))?;
+            if inner.lse_inodes.contains(&id) {
+                return Err(DiskError::Io(format!("latent sector error on {path}")));
+            }
             let inode = inner.inodes.get(&id).expect("inode");
             if inode.is_dir {
                 return Err(DiskError::InvalidPath(path.to_string()));
@@ -1814,9 +1957,10 @@ impl DiskIo for SimDiskIo {
         if src.is_empty() || dst.is_empty() {
             return Err(DiskError::InvalidPath(from.to_string()));
         }
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-            inner.ensure_online()?;
+            inner.ensure_writable(to)?;
             if self.rng.gen_bool(inner.faults.write_error_prob) {
                 return Err(DiskError::Io("injected rename failure".to_string()));
             }
@@ -1834,7 +1978,7 @@ impl DiskIo for SimDiskIo {
         }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(to)?;
         let (src_parent, src_name) = split_parent(&src);
         let src_parent_id = inner
             .lookup(src_parent, false)
@@ -1899,9 +2043,10 @@ impl DiskIo for SimDiskIo {
     async fn remove_file(&self, path: &str) -> Result<(), DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-            inner.ensure_online()?;
+            inner.ensure_writable(path)?;
             let (parent, name) = split_parent(&norm);
             let parent_id = inner
                 .lookup(parent, false)
@@ -1918,7 +2063,7 @@ impl DiskIo for SimDiskIo {
         }
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
         if self.rng.gen_bool(inner.faults.write_error_prob) {
             return Err(DiskError::Io("injected remove_file failure".to_string()));
         }
@@ -1947,13 +2092,14 @@ impl DiskIo for SimDiskIo {
     async fn remove_dir_all(&self, path: &str) -> Result<(), DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         self.inner
             .lock()
             .expect("SimDiskIo lock poisoned")
-            .ensure_online()?;
+            .ensure_writable(path)?;
         self.simulate_io(DiskOpKind::Meta, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
-        inner.ensure_online()?;
+        inner.ensure_writable(path)?;
         if norm.is_empty() {
             let root = inner.root;
             if let Some(inode) = inner.inodes.get_mut(&root) {
@@ -1977,6 +2123,7 @@ impl DiskIo for SimDiskIo {
     async fn fsync_file(&self, path: &str) -> Result<(), DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -1990,7 +2137,10 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
-        if self.rng.gen_bool(inner.faults.write_error_prob) {
+        if self.rng.gen_bool(inner.faults.write_error_prob)
+            || (inner.faults.fsync_error_prob > 0.0
+                && self.rng.gen_bool(inner.faults.fsync_error_prob))
+        {
             return Err(DiskError::Io("injected fsync_file failure".to_string()));
         }
         let id = inner
@@ -2003,15 +2153,20 @@ impl DiskIo for SimDiskIo {
             inner.dropped_file_fsync_count += 1;
             return Ok(());
         }
+        let lost_write =
+            inner.faults.lost_write_prob > 0.0 && self.rng.gen_bool(inner.faults.lost_write_prob);
         let inode = inner.inodes.get_mut(&id).expect("inode");
-        inode.durable_data = Some(inode.volatile_data.clone());
-        inode.dirty_data = false;
+        if !lost_write {
+            inode.durable_data = Some(inode.volatile_data.clone());
+            inode.dirty_data = false;
+        }
         Ok(())
     }
 
     async fn fsync_dir(&self, path: &str) -> Result<(), DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -2025,7 +2180,10 @@ impl DiskIo for SimDiskIo {
         self.simulate_io(DiskOpKind::Fsync, 0).await;
         let mut inner = self.inner.lock().expect("SimDiskIo lock poisoned");
         inner.ensure_online()?;
-        if self.rng.gen_bool(inner.faults.write_error_prob) {
+        if self.rng.gen_bool(inner.faults.write_error_prob)
+            || (inner.faults.fsync_error_prob > 0.0
+                && self.rng.gen_bool(inner.faults.fsync_error_prob))
+        {
             return Err(DiskError::Io("injected fsync_dir failure".to_string()));
         }
         let id = inner
@@ -2053,6 +2211,7 @@ impl DiskIo for SimDiskIo {
     async fn list_dir(&self, path: &str) -> Result<Vec<String>, DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -2079,6 +2238,7 @@ impl DiskIo for SimDiskIo {
     async fn stat(&self, path: &str) -> Result<FileStat, DiskError> {
         tokio::task::yield_now().await;
         let norm = normalize_path(path)?;
+        self.maybe_io_delay().await;
         {
             let inner = self.inner.lock().expect("SimDiskIo lock poisoned");
             inner.ensure_online()?;
@@ -2969,5 +3129,78 @@ mod tests {
         disk.fsync_dir("express/log").await.unwrap();
         assert_eq!(disk.dropped_dir_fsync_count(), 2);
         disk.set_drop_dir_fsync(false);
+    }
+
+    #[tokio::test]
+    async fn read_only_fsync_eio_lse_lost_write_and_io_delay_behave_realistically() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let disk = SimDiskIo::with_clock("d1", SimRng::from_seed(33), clock.clone());
+        disk.write_file("b/f", Bytes::from_static(b"v1"))
+            .await
+            .unwrap();
+        disk.fsync_file("b/f").await.unwrap();
+        fsync_chain(&disk, "b").await;
+        assert!(disk.dirty_file_paths().is_empty());
+
+        disk.set_read_only(true);
+        assert!(disk.is_read_only());
+        assert!(matches!(
+            disk.write_file("b/f2", Bytes::from_static(b"x")).await,
+            Err(DiskError::ReadOnly(_))
+        ));
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v1")
+        );
+        disk.set_read_only(false);
+
+        disk.set_faults(DiskFaultConfig {
+            fsync_error_prob: 1.0,
+            ..Default::default()
+        });
+        disk.write_file("b/f", Bytes::from_static(b"v2-unflushed"))
+            .await
+            .unwrap();
+        assert_eq!(disk.dirty_file_paths(), vec!["b/f".to_string()]);
+        assert!(matches!(
+            disk.fsync_file("b/f").await,
+            Err(DiskError::Io(_))
+        ));
+        disk.set_faults(DiskFaultConfig::default());
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v1")
+        );
+
+        disk.set_faults(DiskFaultConfig {
+            lost_write_prob: 1.0,
+            ..Default::default()
+        });
+        disk.write_file("b/f", Bytes::from_static(b"v3-phantom"))
+            .await
+            .unwrap();
+        disk.fsync_file("b/f").await.unwrap();
+        disk.set_faults(DiskFaultConfig::default());
+        disk.crash_and_reboot();
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v1")
+        );
+
+        assert!(disk.inject_latent_sector_error("b/f"));
+        assert!(matches!(disk.read_file("b/f").await, Err(DiskError::Io(_))));
+        disk.write_file("b/f", Bytes::from_static(b"v4-healed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            disk.read_file("b/f").await.unwrap(),
+            Bytes::from_static(b"v4-healed")
+        );
+
+        disk.set_io_delay_ms(15, 15);
+        let before_ms = clock.global_instant().as_millis();
+        let _ = disk.read_file("b/f").await.unwrap();
+        assert_eq!(clock.global_instant().as_millis() - before_ms, 15);
     }
 }
