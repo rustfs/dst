@@ -37,7 +37,7 @@ use crate::ecstore::{ClusterSimConfig, ErasureSetId, PutConditions, SimCluster};
 use crate::oracle::ConsistencyOracle;
 use crate::topology::TopologySpec;
 use bytes::Bytes;
-use rustfs_dst_faults::probe::ProbeRegistry;
+use rustfs_dst_faults::probe::{AssertionKind, ProbeRegistry};
 use rustfs_dst_runtime::clock::{Clock, SimClock};
 use rustfs_dst_runtime::disk::{DiskError, DiskIo, SimDiskIo};
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
@@ -70,6 +70,13 @@ enum ExecutionMode {
 struct PlanDigest([u8; 32]);
 
 impl PlanDigest {
+    fn for_snapshot_plan(generation: u64) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"scanner-snapshot-plan-v1:");
+        h.update(generation.to_le_bytes());
+        Self(h.finalize().into())
+    }
+
     fn for_cycle(cycle: u64) -> Self {
         let mut h = Sha256::new();
         h.update(b"scanner-cycle-plan-v1:");
@@ -576,12 +583,15 @@ struct UsageProgressCheckpoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DataUsageBucketObservationSource {
     set_idx: usize,
+    bucket_incarnation: String,
     epoch: u64,
     cycle: u64,
+    scan_plan_digest: PlanDigest,
     started_plan: PlanDigest,
     requested_plan: PlanDigest,
     objects: u64,
     bytes: u64,
+    completed_at_ms: i64,
     visible_current: bool,
     coverage_gap: bool,
 }
@@ -589,8 +599,10 @@ struct DataUsageBucketObservationSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DataUsageBucketObservation {
     bucket: String,
+    bucket_incarnation: String,
     objects: u64,
     bytes: u64,
+    completed_at_ms: i64,
     sources_observed: usize,
     sources_total: usize,
     newest_epoch: u64,
@@ -601,11 +613,19 @@ struct DataUsageBucketObservation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CertifiedBucketUsage {
+    bucket_incarnation: String,
     objects: u64,
     bytes: u64,
     cert_epoch: u64,
     cert_cycle: u64,
     usage_updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ObservedBucketUsage {
+    objects: u64,
+    size: u64,
+    completed_at_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +652,7 @@ struct AccountInfoSnapshot {
     objects: u64,
     size: u64,
     usage_updated_at_ms: i64,
+    observed_usage: Option<ObservedBucketUsage>,
     scan_progress: Option<ScanProgress>,
 }
 
@@ -646,6 +667,8 @@ struct DataUsageInfoSnapshot {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedUsageState {
+    bucket_incarnations: BTreeMap<String, String>,
+    set_snapshot_plan_digests: BTreeMap<usize, Option<PlanDigest>>,
     certified: BTreeMap<String, CertifiedBucketUsage>,
     set_caches: BTreeMap<String, BTreeMap<usize, SetBucketCache>>,
     scan_bucket_observations: BTreeMap<String, BTreeMap<usize, DataUsageBucketObservationSource>>,
@@ -708,29 +731,69 @@ fn current_cycle_observation_excuses_failure_debt(
 
 fn matches_snapshot(
     active_sets: &[usize],
+    incarnation: &str,
+    set_plan_digests: &BTreeMap<usize, Option<PlanDigest>>,
     cert: Option<&CertifiedBucketUsage>,
     sources: &BTreeMap<usize, DataUsageBucketObservationSource>,
 ) -> Option<DataUsageBucketObservation> {
-    if active_sets.is_empty() {
+    if active_sets.is_empty()
+        || incarnation.is_empty()
+        || incarnation == "00000000-0000-0000-0000-000000000000"
+    {
         return None;
     }
+    if let Some(cert) = cert
+        && cert.bucket_incarnation != incarnation
+    {
+        return None;
+    }
+
+    // Mirror `crates/data-usage/src/usage_observation.rs:156-168`: every enclosing
+    // snapshot set state must carry a `scan_plan_digest` and agree on the exact same plan.
+    let mut agreed_plan: Option<PlanDigest> = None;
+    for plan_opt in set_plan_digests.values() {
+        let plan = (*plan_opt)?;
+        if agreed_plan.is_some_and(|prev| prev != plan) {
+            return None;
+        }
+        agreed_plan = Some(plan);
+    }
+    let agreed_plan = agreed_plan?;
+
     let mut total_objects = 0u64;
     let mut total_bytes = 0u64;
     let mut newest = (0u64, 0u64);
+    let mut oldest_completed_at_ms: Option<i64> = None;
     let mut any_partial = false;
     let mut observed = 0usize;
+    let mut prev_set: Option<usize> = None;
 
     for &set_idx in active_sets {
+        if prev_set.is_some_and(|prev| prev >= set_idx) {
+            return None;
+        }
+        prev_set = Some(set_idx);
+        if set_plan_digests.get(&set_idx).copied().flatten() != Some(agreed_plan) {
+            return None;
+        }
         let src = sources.get(&set_idx)?;
-        if !src.visible_current {
+        if !src.visible_current
+            || src.set_idx != set_idx
+            || src.bucket_incarnation != incarnation
+            || src.scan_plan_digest != agreed_plan
+        {
             return None;
         }
         observed += 1;
-        total_objects += src.objects;
-        total_bytes += src.bytes;
+        total_objects = total_objects.checked_add(src.objects)?;
+        total_bytes = total_bytes.checked_add(src.bytes)?;
         if (src.epoch, src.cycle) > newest {
             newest = (src.epoch, src.cycle);
         }
+        oldest_completed_at_ms = Some(match oldest_completed_at_ms {
+            Some(prev) => prev.min(src.completed_at_ms),
+            None => src.completed_at_ms,
+        });
         if src.coverage_gap {
             any_partial = true;
         }
@@ -744,8 +807,10 @@ fn matches_snapshot(
 
     Some(DataUsageBucketObservation {
         bucket: String::new(),
+        bucket_incarnation: incarnation.to_string(),
         objects: total_objects,
         bytes: total_bytes,
+        completed_at_ms: oldest_completed_at_ms?,
         sources_observed: observed,
         sources_total: active_sets.len(),
         newest_epoch: newest.0,
@@ -814,6 +879,13 @@ impl MultiSetCluster {
             sets.push(cluster);
         }
         let scanner_disk = SimDiskIo::new("scanner-usage-disk", rng.fork("scanner-disk"));
+        let default_snapshot_plan = PlanDigest::for_snapshot_plan(1);
+        let mut usage_state = PersistedUsageState::default();
+        for set_idx in 0..num_sets {
+            usage_state
+                .set_snapshot_plan_digests
+                .insert(set_idx, Some(default_snapshot_plan));
+        }
         Self {
             topology,
             seed,
@@ -822,7 +894,7 @@ impl MultiSetCluster {
             tombstoned_sets: vec![false; num_sets],
             dir_stamps: BTreeMap::new(),
             scanner_disk,
-            usage_state: PersistedUsageState::default(),
+            usage_state,
             in_flight_uploads: Vec::new(),
         }
     }
@@ -880,7 +952,38 @@ impl MultiSetCluster {
         self.bump_dir_stamp(set_idx, bucket, "");
     }
 
+    fn bucket_incarnation_for(bucket: &str, generation: u64) -> String {
+        format!("{bucket}-incarnation-gen-{generation}")
+    }
+
+    fn ensure_bucket_incarnation(&mut self, bucket: &str) -> String {
+        self.usage_state
+            .bucket_incarnations
+            .entry(bucket.to_string())
+            .or_insert_with(|| Self::bucket_incarnation_for(bucket, 1))
+            .clone()
+    }
+
+    fn current_bucket_incarnation(&self, bucket: &str) -> &str {
+        self.usage_state
+            .bucket_incarnations
+            .get(bucket)
+            .map_or("", String::as_str)
+    }
+
+    fn current_certified_usage(&self, bucket: &str) -> Option<&CertifiedBucketUsage> {
+        let incarnation = self.current_bucket_incarnation(bucket);
+        if incarnation.is_empty() || incarnation == "00000000-0000-0000-0000-000000000000" {
+            return None;
+        }
+        self.usage_state
+            .certified
+            .get(bucket)
+            .filter(|c| c.bucket_incarnation == incarnation)
+    }
+
     async fn put_object_on_set(&mut self, set_idx: usize, bucket: &str, key: &str, payload: &[u8]) {
+        self.ensure_bucket_incarnation(bucket);
         let node = self.sets[set_idx].topology.node_ids()[0].clone();
         self.sets[set_idx]
             .put_object(&node, bucket, key, payload, PutConditions::default())
@@ -897,6 +1000,7 @@ impl MultiSetCluster {
         part1: &[u8],
         part2: &[u8],
     ) {
+        self.ensure_bucket_incarnation(bucket);
         let node = self.sets[set_idx].topology.node_ids()[0].clone();
         let upload_id = self.sets[set_idx].create_multipart(bucket, key);
         self.sets[set_idx]
@@ -921,6 +1025,7 @@ impl MultiSetCluster {
         key: &str,
         part_data: &[u8],
     ) {
+        self.ensure_bucket_incarnation(bucket);
         let node = self.sets[set_idx].topology.node_ids()[0].clone();
         let upload_id = self.sets[set_idx].create_multipart(bucket, key);
         self.sets[set_idx]
@@ -1483,18 +1588,30 @@ impl MultiSetCluster {
             !new_cache.failed_objects.is_empty() || !new_cache.size_reconciliation.is_empty();
         new_cache.snapshot_complete = !unresolved_objects && !mixed_coverage;
 
+        let bucket_incarnation = self.ensure_bucket_incarnation(bucket);
+        let snapshot_plan_digest = self
+            .usage_state
+            .set_snapshot_plan_digests
+            .get(&set_idx)
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| PlanDigest::for_snapshot_plan(1));
+        let completed_at_ms = self.clock.now_unix_ms();
         let (total_objs, total_bytes) = new_cache.total_usage();
         let mut recorded_obs = None;
         if mixed_coverage && !unresolved_objects {
             let progress = new_cache.scan_progress.expect("mixed progress");
             let obs = DataUsageBucketObservationSource {
                 set_idx,
+                bucket_incarnation: bucket_incarnation.clone(),
                 epoch,
                 cycle,
+                scan_plan_digest: snapshot_plan_digest,
                 started_plan: progress.started_plan,
                 requested_plan: progress.requested_plan,
                 objects: total_objs,
                 bytes: total_bytes,
+                completed_at_ms,
                 visible_current: true,
                 coverage_gap: false,
             };
@@ -1515,7 +1632,7 @@ impl MultiSetCluster {
                 frontier: None,
                 objects: total_objs,
                 bytes: total_bytes,
-                updated_at_ms: self.clock.now_unix_ms(),
+                updated_at_ms: completed_at_ms,
             };
             self.write_progress_checkpoint(&cp).await;
         } else if new_cache.snapshot_complete {
@@ -1528,12 +1645,15 @@ impl MultiSetCluster {
                     set_idx,
                     DataUsageBucketObservationSource {
                         set_idx,
+                        bucket_incarnation,
                         epoch,
                         cycle,
+                        scan_plan_digest: snapshot_plan_digest,
                         started_plan: requested_plan,
                         requested_plan,
                         objects: total_objs,
                         bytes: total_bytes,
+                        completed_at_ms,
                         visible_current: true,
                         coverage_gap: false,
                     },
@@ -1654,9 +1774,11 @@ impl MultiSetCluster {
                 let (o, b) = caches[idx].total_usage();
                 (ao + o, ab + b)
             });
+        let bucket_incarnation = self.ensure_bucket_incarnation(bucket);
         self.usage_state.certified.insert(
             bucket.to_string(),
             CertifiedBucketUsage {
+                bucket_incarnation,
                 objects: total_objects,
                 bytes: total_bytes,
                 cert_epoch: epoch,
@@ -1677,7 +1799,7 @@ impl MultiSetCluster {
     }
 
     fn is_carried(&self, bucket: &str) -> bool {
-        let Some(cert) = self.usage_state.certified.get(bucket) else {
+        let Some(cert) = self.current_certified_usage(bucket) else {
             return false;
         };
         let active_sets = self.active_set_indices();
@@ -1699,7 +1821,7 @@ impl MultiSetCluster {
         bucket: &str,
         mode: ExecutionMode,
     ) -> DataUsageInfoSnapshot {
-        let cert = self.usage_state.certified.get(bucket);
+        let cert = self.current_certified_usage(bucket);
         let carried = self.is_carried(bucket);
         let usage_value_state = match (cert, carried) {
             (None, _) => "unmeasured",
@@ -1710,8 +1832,15 @@ impl MultiSetCluster {
         let mut observed_buckets = BTreeMap::new();
         if (cert.is_none() || carried) && mode != ExecutionMode::MutantDropCarriedSnapshotEstimate {
             let active_sets = self.active_set_indices();
+            let incarnation = self.current_bucket_incarnation(bucket);
             if let Some(sources) = self.usage_state.scan_bucket_observations.get(bucket)
-                && let Some(mut obs) = matches_snapshot(&active_sets, cert, sources)
+                && let Some(mut obs) = matches_snapshot(
+                    &active_sets,
+                    incarnation,
+                    &self.usage_state.set_snapshot_plan_digests,
+                    cert,
+                    sources,
+                )
             {
                 obs.bucket = bucket.to_string();
                 observed_buckets.insert(bucket.to_string(), obs);
@@ -1728,8 +1857,9 @@ impl MultiSetCluster {
     }
 
     fn query_accountinfo_snapshot(&self, bucket: &str, mode: ExecutionMode) -> AccountInfoSnapshot {
-        let cert = self.usage_state.certified.get(bucket);
-        let initial_scan = cert.is_none();
+        let cert = self.current_certified_usage(bucket);
+        let measured = cert.is_some();
+        let initial_scan = !measured;
         let carried = self.is_carried(bucket);
         let usage_value_state = match (cert, carried) {
             (None, _) => "unmeasured",
@@ -1738,7 +1868,39 @@ impl MultiSetCluster {
         };
         let in_progress_sets = self.active_in_progress_sets(bucket);
         let active_sets = self.active_set_indices();
+        let incarnation = self.current_bucket_incarnation(bucket);
 
+        let matched_obs = if (initial_scan || carried)
+            && mode != ExecutionMode::MutantDropCarriedSnapshotEstimate
+        {
+            self.usage_state
+                .scan_bucket_observations
+                .get(bucket)
+                .and_then(|sources| {
+                    matches_snapshot(
+                        &active_sets,
+                        incarnation,
+                        &self.usage_state.set_snapshot_plan_digests,
+                        cert,
+                        sources,
+                    )
+                })
+        } else {
+            None
+        };
+
+        let observed_usage = matched_obs.as_ref().and_then(|obs| {
+            (obs.completed_at_ms > 0 && obs.sources_observed > 0).then_some(ObservedBucketUsage {
+                objects: obs.objects,
+                size: obs.bytes,
+                completed_at_ms: obs.completed_at_ms,
+            })
+        });
+
+        // Mirror `rustfs/src/admin/handlers/account_info.rs:262-274` (`#10828`):
+        // emit `ScanProgressStage::Completed` when `in_progress_sets == 0` ONLY when
+        // `carried` (`measured == true`); when `initial_scan && !carried && in_progress_sets == 0`,
+        // expose `observed_usage` with `scan_progress: None`.
         let scan_progress = if in_progress_sets > 0 {
             let (partial_objs, partial_bytes) =
                 self.usage_state.set_caches.get(bucket).map_or((0, 0), |m| {
@@ -1758,22 +1920,16 @@ impl MultiSetCluster {
                 partial: true,
                 converged: false,
             })
-        } else if (initial_scan || carried)
-            && mode != ExecutionMode::MutantDropCarriedSnapshotEstimate
-        {
-            self.usage_state
-                .scan_bucket_observations
-                .get(bucket)
-                .and_then(|sources| matches_snapshot(&active_sets, cert, sources))
-                .map(|obs| ScanProgress {
-                    stage: ScanProgressStage::Completed,
-                    objects: obs.objects,
-                    size: obs.bytes,
-                    sources_observed: obs.sources_observed,
-                    sources_total: obs.sources_total,
-                    partial: obs.partial,
-                    converged: obs.converged,
-                })
+        } else if measured && carried {
+            matched_obs.map(|obs| ScanProgress {
+                stage: ScanProgressStage::Completed,
+                objects: obs.objects,
+                size: obs.bytes,
+                sources_observed: obs.sources_observed,
+                sources_total: obs.sources_total,
+                partial: obs.partial,
+                converged: obs.converged,
+            })
         } else {
             None
         };
@@ -1784,6 +1940,7 @@ impl MultiSetCluster {
             objects: cert.map_or(0, |c| c.objects),
             size: cert.map_or(0, |c| c.bytes),
             usage_updated_at_ms: cert.map_or(0, |c| c.usage_updated_at_ms),
+            observed_usage,
             scan_progress,
         }
     }
@@ -1921,6 +2078,7 @@ async fn execute_issue_10641_run(
     let pre_cert_stage_ok = !p1_q1.finished_eof
         && pre_cert_acc.initial_scan
         && pre_cert_acc.usage_value_state == "unmeasured"
+        && pre_cert_acc.observed_usage.is_none()
         && matches!(
             pre_cert_acc.scan_progress.as_ref().map(|s| s.stage),
             Some(ScanProgressStage::InProgress { active_sets: 1 })
@@ -1957,6 +2115,7 @@ async fn execute_issue_10641_run(
             .all(|o| o.finished_eof && o.snapshot_complete && !o.scan_failed)
         && !p1_account.initial_scan
         && p1_account.usage_value_state == "certified"
+        && p1_account.observed_usage.is_none()
         && p1_account.scan_progress.is_none()
         && p1_account.objects == base_objects
         && p1_account.size == base_bytes
@@ -2146,13 +2305,22 @@ async fn execute_issue_10641_run(
     {
         phase2_carried_baseline_preserved = false;
     }
+    let expected_incarnation = cluster.current_bucket_incarnation(bucket);
     let c2_obs_ok = c2_du.observed_buckets.get(bucket).is_some_and(|obs| {
-        obs.objects > prev_obs_objects
+        obs.bucket_incarnation == expected_incarnation
+            && obs.completed_at_ms > 0
+            && obs.objects > prev_obs_objects
             && obs.objects < c2_live_objs
             && obs.bytes > prev_obs_bytes
             && obs.bytes < c2_live_bytes
             && obs.sources_observed == num_sets
             && obs.converged
+            && c2_acc.observed_usage
+                == Some(ObservedBucketUsage {
+                    objects: obs.objects,
+                    size: obs.bytes,
+                    completed_at_ms: obs.completed_at_ms,
+                })
     }) && c2_acc.scan_progress.as_ref().is_some_and(|sp| {
         sp.stage == ScanProgressStage::Completed
             && sp.objects > prev_obs_objects
@@ -2287,6 +2455,11 @@ async fn execute_issue_10641_run(
     let mid_p2_acc = cluster.query_accountinfo_snapshot(bucket, mode);
     let mid_p2_in_progress_ok = mid_p2_acc.usage_value_state == "carried"
         && !mid_p2_acc.initial_scan
+        && (mode == ExecutionMode::MutantDropCarriedSnapshotEstimate
+            || mid_p2_acc
+                .observed_usage
+                .as_ref()
+                .is_some_and(|u| u.objects == prev_obs_objects && u.size == prev_obs_bytes))
         && matches!(
             mid_p2_acc.scan_progress.as_ref().map(|s| s.stage),
             Some(ScanProgressStage::InProgress { active_sets: 1 })
@@ -2447,12 +2620,19 @@ async fn execute_issue_10641_run(
         phase2_carried_baseline_preserved = false;
     }
     let c4_obs_ok = c4_du.observed_buckets.get(bucket).is_some_and(|obs| {
-        obs.objects > prev_obs_objects
+        obs.bucket_incarnation == cluster.current_bucket_incarnation(bucket)
+            && obs.objects > prev_obs_objects
             && obs.objects < c4_live_objs
             && obs.bytes > prev_obs_bytes
             && obs.bytes < c4_live_bytes
             && obs.sources_observed == num_sets
             && obs.converged
+            && c4_acc.observed_usage
+                == Some(ObservedBucketUsage {
+                    objects: obs.objects,
+                    size: obs.bytes,
+                    completed_at_ms: obs.completed_at_ms,
+                })
     }) && c4_acc.scan_progress.as_ref().is_some_and(|sp| {
         sp.stage == ScanProgressStage::Completed && sp.objects > prev_obs_objects
     });
@@ -2513,11 +2693,18 @@ async fn execute_issue_10641_run(
         phase2_carried_baseline_preserved = false;
     }
     let c5_obs_ok = c5_du.observed_buckets.get(bucket).is_some_and(|obs| {
-        obs.objects > prev_obs_objects
+        obs.bucket_incarnation == cluster.current_bucket_incarnation(bucket)
+            && obs.objects > prev_obs_objects
             && obs.objects < c5_live_objs
             && obs.bytes > prev_obs_bytes
             && obs.bytes < c5_live_bytes
             && obs.sources_observed == num_sets
+            && c5_acc.observed_usage
+                == Some(ObservedBucketUsage {
+                    objects: obs.objects,
+                    size: obs.bytes,
+                    completed_at_ms: obs.completed_at_ms,
+                })
     });
     if !c5_obs_ok {
         phase2_multisource_monotonic_ok = false;
@@ -2757,6 +2944,7 @@ async fn execute_issue_10641_run(
         && progress_file_cleared
         && p3_acc.usage_value_state == "certified"
         && !p3_acc.initial_scan
+        && p3_acc.observed_usage.is_none()
         && p3_acc.scan_progress.is_none()
         && p3_acc.objects == final_live_objects
         && p3_acc.size == final_live_bytes
@@ -2784,6 +2972,7 @@ async fn execute_issue_10641_run(
         && post_restart_bytes == final_live_bytes
         && cluster.read_progress_checkpoint().await.is_none()
         && restart_acc.usage_value_state == "certified"
+        && restart_acc.observed_usage.is_none()
         && restart_acc.scan_progress.is_none()
         && restart_acc.objects == post_restart_objects
         && restart_acc.size == post_restart_bytes
@@ -2828,6 +3017,18 @@ pub(crate) async fn run_scanner_continuous_write_observation_scenario(
     oracle: &mut ConsistencyOracle,
     trace: &mut Vec<String>,
 ) -> u64 {
+    for probe_id in [
+        "scanner_continuous_write.phase1_initial_certified_baseline",
+        "scanner_continuous_write.phase2_post_eof_root_mutation_downgrades_to_observation",
+        "scanner_continuous_write.phase2_multi_quantum_handoff_and_debt_state_machine",
+        "scanner_continuous_write.phase2_compacted_child_isolates_without_hard_abort",
+        "scanner_continuous_write.phase2_multisource_snapshot_advances_monotonically",
+        "scanner_continuous_write.phase3_quiescent_recertification_and_restart_converge",
+        "scanner_continuous_write.mutants_detected_and_rejected",
+    ] {
+        probes.register_must_hit(probe_id, AssertionKind::Always);
+    }
+
     let fixed = execute_issue_10641_run(topology, seed, 3, ExecutionMode::Fixed10641).await;
     let mutant_abort = execute_issue_10641_run(
         topology,
@@ -3055,8 +3256,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matches_snapshot_enforces_all_active_sets_and_newer_epoch_cycle() {
+    async fn matches_snapshot_enforces_all_active_sets_incarnation_plan_agreement_and_newer_epoch_cycle()
+     {
+        let inc = "bkt-10641-incarnation-gen-1";
+        let snap_plan = PlanDigest::for_snapshot_plan(1);
+        let mut set_plans: BTreeMap<usize, Option<PlanDigest>> =
+            (0..4).map(|idx| (idx, Some(snap_plan))).collect();
         let cert = CertifiedBucketUsage {
+            bucket_incarnation: inc.to_string(),
             objects: 10,
             bytes: 1024,
             cert_epoch: 1,
@@ -3072,30 +3279,36 @@ mod tests {
                 set_idx,
                 DataUsageBucketObservationSource {
                     set_idx,
+                    bucket_incarnation: inc.to_string(),
                     epoch: 1,
                     cycle: 3,
+                    scan_plan_digest: snap_plan,
                     started_plan: p.unverified_after_mutation(),
                     requested_plan: p,
                     objects: 5,
                     bytes: 500,
+                    completed_at_ms: 2_000 + (set_idx as i64) * 100,
                     visible_current: true,
                     coverage_gap: false,
                 },
             );
         }
-        assert!(matches_snapshot(&active_sets, Some(&cert), &sources).is_none());
-        assert!(matches_snapshot(&[0, 1, 2], Some(&cert), &sources).is_some());
+        assert!(matches_snapshot(&active_sets, inc, &set_plans, Some(&cert), &sources).is_none());
+        assert!(matches_snapshot(&[0, 1, 2], inc, &set_plans, Some(&cert), &sources).is_some());
 
         sources.insert(
             3,
             DataUsageBucketObservationSource {
                 set_idx: 3,
+                bucket_incarnation: inc.to_string(),
                 epoch: 1,
                 cycle: 3,
+                scan_plan_digest: snap_plan,
                 started_plan: p,
                 requested_plan: p,
                 objects: 5,
                 bytes: 500,
+                completed_at_ms: 1_950,
                 visible_current: true,
                 coverage_gap: false,
             },
@@ -3105,12 +3318,86 @@ mod tests {
             cert_cycle: 3,
             ..cert.clone()
         };
-        assert!(matches_snapshot(&active_sets, Some(&stale_cert), &sources).is_none());
+        assert!(
+            matches_snapshot(&active_sets, inc, &set_plans, Some(&stale_cert), &sources).is_none()
+        );
 
-        let obs = matches_snapshot(&active_sets, Some(&cert), &sources)
-            .expect("all active sets strictly newer than cert must match");
+        // Negative controls for `bucket_incarnation` (`usage_observation.rs:138-140, 181`):
+        assert!(matches_snapshot(&active_sets, "", &set_plans, Some(&cert), &sources).is_none());
+        assert!(
+            matches_snapshot(
+                &active_sets,
+                "00000000-0000-0000-0000-000000000000",
+                &set_plans,
+                None,
+                &sources,
+            )
+            .is_none()
+        );
+        assert!(
+            matches_snapshot(
+                &active_sets,
+                "bkt-10641-incarnation-gen-2",
+                &set_plans,
+                Some(&cert),
+                &sources,
+            )
+            .is_none()
+        );
+        let mut stale_source_incarnation = sources.clone();
+        stale_source_incarnation
+            .get_mut(&2)
+            .expect("set 2 source")
+            .bucket_incarnation = "bkt-10641-incarnation-gen-0".to_string();
+        assert!(
+            matches_snapshot(
+                &active_sets,
+                inc,
+                &set_plans,
+                Some(&cert),
+                &stale_source_incarnation,
+            )
+            .is_none(),
+            "stale bucket_incarnation on any source must be rejected"
+        );
+
+        // Negative controls for cross-set `scan_plan_digest` agreement (`usage_observation.rs:156-188`):
+        set_plans.insert(2, None);
+        assert!(
+            matches_snapshot(&active_sets, inc, &set_plans, Some(&cert), &sources).is_none(),
+            "missing scan_plan_digest on any set state must be rejected"
+        );
+        set_plans.insert(2, Some(PlanDigest::for_snapshot_plan(2)));
+        assert!(
+            matches_snapshot(&active_sets, inc, &set_plans, Some(&cert), &sources).is_none(),
+            "cross-set scan_plan_digest disagreement must be rejected"
+        );
+        set_plans.insert(2, Some(snap_plan));
+
+        let mut mismatched_source_plan = sources.clone();
+        mismatched_source_plan
+            .get_mut(&1)
+            .expect("set 1 source")
+            .scan_plan_digest = PlanDigest::for_snapshot_plan(99);
+        assert!(
+            matches_snapshot(
+                &active_sets,
+                inc,
+                &set_plans,
+                Some(&cert),
+                &mismatched_source_plan,
+            )
+            .is_none(),
+            "source scan_plan_digest disagreeing with enclosing set state must be rejected"
+        );
+
+        let obs = matches_snapshot(&active_sets, inc, &set_plans, Some(&cert), &sources).expect(
+            "all active sets with matching incarnation/plan strictly newer than cert must match",
+        );
+        assert_eq!(obs.bucket_incarnation, inc);
         assert_eq!(obs.objects, 20);
         assert_eq!(obs.bytes, 2000);
+        assert_eq!(obs.completed_at_ms, 1_950);
         assert_eq!(obs.sources_observed, 4);
         assert_eq!(obs.sources_total, 4);
         assert!(!obs.partial);
@@ -3256,5 +3543,169 @@ mod tests {
                 .downgrade_after_mutation(&cache, ExecutionMode::Fixed10641)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn unmeasured_idle_observation_exposes_observed_usage_without_completed_progress_and_rejects_drift()
+     {
+        let rng = SimRng::from_seed(10_828);
+        let bucket = "bkt-unmeasured-10828";
+        let mut cluster = MultiSetCluster::new(TopologyKind::ThreeByTwo.spec(), 10_828, 3, &rng);
+        for set_idx in 0..3 {
+            cluster
+                .put_object_on_set(set_idx, bucket, "aaa/seed", b"unmeasured-seed-payload")
+                .await;
+            cluster
+                .execute_set_quantum(
+                    ExecutionMode::Fixed10641,
+                    bucket,
+                    set_idx,
+                    1,
+                    1,
+                    QuantumPlan {
+                        mid_walk_mutation_after_prefix: Some("aaa/"),
+                        ..Default::default()
+                    },
+                    set_idx as u64 + 1,
+                    &rng,
+                )
+                .await;
+        }
+
+        // `#10828` (`account_info.rs:262-274`): when `initial_scan && !carried && in_progress_sets == 0`,
+        // `accountinfo?view=snapshot` exposes `observed_usage` with `scan_progress: None` (never `Completed`).
+        let du = cluster.query_datausageinfo_snapshot(bucket, ExecutionMode::Fixed10641);
+        let acc = cluster.query_accountinfo_snapshot(bucket, ExecutionMode::Fixed10641);
+        assert_eq!(du.usage_value_state, "unmeasured");
+        let du_obs = du
+            .observed_buckets
+            .get(bucket)
+            .expect("datausageinfo exposes unmeasured multi-set observation");
+        assert!(acc.initial_scan);
+        assert_eq!(acc.usage_value_state, "unmeasured");
+        assert_eq!(acc.objects, 0);
+        assert_eq!(acc.size, 0);
+        assert_eq!(
+            acc.scan_progress, None,
+            "unmeasured idle bucket must not synthesize ScanProgressStage::Completed"
+        );
+        let expected_observed = ObservedBucketUsage {
+            objects: du_obs.objects,
+            size: du_obs.bytes,
+            completed_at_ms: du_obs.completed_at_ms,
+        };
+        assert_eq!(acc.observed_usage, Some(expected_observed.clone()));
+
+        // Negative control 1: cross-set `scan_plan_digest` disagreement rejects the observation.
+        let orig_plan = cluster.usage_state.set_snapshot_plan_digests[&1];
+        cluster
+            .usage_state
+            .set_snapshot_plan_digests
+            .insert(1, Some(PlanDigest::for_snapshot_plan(2)));
+        assert!(
+            cluster
+                .query_datausageinfo_snapshot(bucket, ExecutionMode::Fixed10641)
+                .observed_buckets
+                .is_empty()
+        );
+        assert_eq!(
+            cluster
+                .query_accountinfo_snapshot(bucket, ExecutionMode::Fixed10641)
+                .observed_usage,
+            None
+        );
+        cluster
+            .usage_state
+            .set_snapshot_plan_digests
+            .insert(1, orig_plan);
+
+        // Negative control 2: bucket recreation rotating `bucket_incarnation` rejects stale observations.
+        let orig_inc = cluster.usage_state.bucket_incarnations[bucket].clone();
+        cluster.usage_state.bucket_incarnations.insert(
+            bucket.to_string(),
+            MultiSetCluster::bucket_incarnation_for(bucket, 2),
+        );
+        assert!(
+            cluster
+                .query_datausageinfo_snapshot(bucket, ExecutionMode::Fixed10641)
+                .observed_buckets
+                .is_empty()
+        );
+        assert_eq!(
+            cluster
+                .query_accountinfo_snapshot(bucket, ExecutionMode::Fixed10641)
+                .observed_usage,
+            None
+        );
+        cluster
+            .usage_state
+            .bucket_incarnations
+            .insert(bucket.to_string(), orig_inc);
+
+        // When a follow-up sweep is actively in progress (`in_progress_sets == 1`),
+        // `observed_usage` is preserved alongside `ScanProgressStage::InProgress`.
+        cluster
+            .execute_set_quantum(
+                ExecutionMode::Fixed10641,
+                bucket,
+                0,
+                1,
+                2,
+                QuantumPlan {
+                    max_prefixes: Some(1),
+                    ..Default::default()
+                },
+                99,
+                &rng,
+            )
+            .await;
+        let in_prog_acc = cluster.query_accountinfo_snapshot(bucket, ExecutionMode::Fixed10641);
+        assert!(in_prog_acc.initial_scan);
+        assert_eq!(in_prog_acc.observed_usage, Some(expected_observed));
+        assert!(matches!(
+            in_prog_acc.scan_progress.as_ref().map(|s| s.stage),
+            Some(ScanProgressStage::InProgress { active_sets: 1 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn scenario_pre_registers_all_seven_always_must_hit_probes_for_gate1() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustfs-dst-pr62-probes-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let probes = ProbeRegistry::with_antithesis_file(tmp.clone());
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        let mut trace = Vec::new();
+        let ops = run_scanner_continuous_write_observation_scenario(
+            TopologyKind::OneByOne.spec(),
+            2026,
+            probes.clone(),
+            &mut oracle,
+            &mut trace,
+        )
+        .await;
+        assert!(ops > 0);
+        assert!(oracle.violations().is_empty());
+
+        let raw = std::fs::read_to_string(&tmp).expect("read antithesis probe log");
+        let _ = std::fs::remove_file(&tmp);
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("parse jsonl"))
+            .collect();
+        assert_eq!(lines.len(), 14, "7 pre-registrations + 7 evaluations");
+        for pre in &lines[..7] {
+            assert_eq!(pre["antithesis_assert"]["assert_type"], "always");
+            assert_eq!(pre["antithesis_assert"]["must_hit"], true);
+            assert_eq!(pre["antithesis_assert"]["hit"], false);
+        }
+        for eval in &lines[7..] {
+            assert_eq!(eval["antithesis_assert"]["assert_type"], "always");
+            assert_eq!(eval["antithesis_assert"]["must_hit"], true);
+            assert_eq!(eval["antithesis_assert"]["hit"], true);
+            assert_eq!(eval["antithesis_assert"]["condition"], true);
+        }
     }
 }
