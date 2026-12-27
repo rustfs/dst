@@ -36,18 +36,18 @@
 //! - **INV-8 (Foreground Isolation & I/O Budget)**: Checked in `scanner_perf.rs`.
 
 use crate::ecstore::{
-    ClusterSimConfig, MrfIntent, MrfReason, PutConditions, SimCluster, StoreError,
+    ClusterSimConfig, MrfIntent, MrfReason, PutConditions, SimCluster, StoreError, XlMeta,
 };
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
 use crate::topology::TopologySpec;
 use bytes::Bytes;
 use rustfs_dst_faults::crash::CrashPoint;
-use rustfs_dst_faults::probe::ProbeRegistry;
+use rustfs_dst_faults::probe::{AssertionKind, ProbeRegistry};
 use rustfs_dst_faults::scheduler::{FaultAction, SwizzleClogScheduler};
 use rustfs_dst_runtime::clock::{Clock, SimClock};
 use rustfs_dst_runtime::disk::{
-    DiskIo, DiskMediaClass, DiskPerfConfig, IoClass, SimDiskIo, with_io_class,
+    DiskError, DiskIo, DiskMediaClass, DiskPerfConfig, IoClass, SimDiskIo, with_io_class,
 };
 use rustfs_dst_runtime::network::LinkFaultProfile;
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
@@ -409,12 +409,21 @@ pub enum ReplStatus {
     Replica,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionStatus {
+    #[default]
+    Pending,
+    Complete,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierStub {
     pub tier_name: String,
     pub remote_key: String,
     pub payload_sha256: String,
     pub generation: u64,
+    #[serde(default)]
+    pub transition_status: TransitionStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,6 +435,26 @@ pub struct IlmRule {
     pub transition_after_secs: Option<u64>,
     pub transition_tier: Option<String>,
     pub min_size_bytes: Option<u64>,
+}
+
+/// Optional per-rule lifecycle attributes (`status == "Disabled"`, noncurrent expiration /
+/// transition, `NewerNoncurrentVersions`, and delete-marker expiration) modeling
+/// `crates/lifecycle/src/evaluator.rs` (`#9932`) while keeping [`IlmRule`] struct literals intact.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IlmRuleOptions {
+    pub disabled: bool,
+    pub noncurrent_expire_after_secs: Option<u64>,
+    pub del_marker_expiration: bool,
+    pub noncurrent_transition_after_secs: Option<u64>,
+    pub noncurrent_transition_tier: Option<String>,
+    pub newer_noncurrent_versions: Option<usize>,
+}
+
+/// Bucket-level hourly lifecycle policy modeling `Evaluator::with_hourly` (`#9932`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HourlyLifecyclePolicy {
+    pub revision: u64,
+    pub expire_after_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +481,12 @@ pub struct GovernedObject {
     pub deleted: bool,
     pub expired_by_ilm: bool,
     pub tier_stub: Option<TierStub>,
+    #[serde(default)]
+    pub is_noncurrent: bool,
+    #[serde(default)]
+    pub restore_ongoing: bool,
+    #[serde(default)]
+    pub restore_expires_ns: Option<u64>,
     pub repl_status: BTreeMap<String, ReplStatus>,
     pub site_origin: String,
     pub site_stamp: u64,
@@ -589,11 +624,15 @@ pub struct SimDataScanner {
 
     // Policies
     pub ilm_rules: BTreeMap<String, Vec<IlmRule>>,
+    pub ilm_rule_options: BTreeMap<(String, String), IlmRuleOptions>,
+    pub hourly_lifecycle: BTreeMap<String, HourlyLifecyclePolicy>,
     pub bucket_repl_rules: BTreeMap<String, Vec<BucketReplRule>>,
     pub site_repl_buckets: BTreeSet<String>,
 
     // State & Governance Metadata
     pub objects_a: BTreeMap<String, GovernedObject>,
+    /// Historical noncurrent versions on Site A ordered newest-noncurrent to oldest-noncurrent.
+    pub noncurrent_versions_a: BTreeMap<String, Vec<GovernedObject>>,
     pub objects_b: BTreeMap<String, GovernedObject>,
     /// Per-site `(site_label, "{bucket}/{key}")` highest deleted generation fence (INV-2).
     pub tombstone_generations: BTreeMap<(String, String), u64>,
@@ -652,9 +691,12 @@ impl SimDataScanner {
             pacing,
             probes,
             ilm_rules: BTreeMap::new(),
+            ilm_rule_options: BTreeMap::new(),
+            hourly_lifecycle: BTreeMap::new(),
             bucket_repl_rules: BTreeMap::new(),
             site_repl_buckets: BTreeSet::new(),
             objects_a: BTreeMap::new(),
+            noncurrent_versions_a: BTreeMap::new(),
             objects_b: BTreeMap::new(),
             tombstone_generations: BTreeMap::new(),
             quarantined_keys: BTreeSet::new(),
@@ -850,6 +892,9 @@ impl SimDataScanner {
             deleted: false,
             expired_by_ilm: false,
             tier_stub: None,
+            is_noncurrent: false,
+            restore_ongoing: false,
+            restore_expires_ns: None,
             repl_status,
             site_origin: if on_site_b { "site-b" } else { "site-a" }.to_string(),
             site_stamp,
@@ -908,6 +953,9 @@ impl SimDataScanner {
             deleted: false,
             expired_by_ilm: false,
             tier_stub: None,
+            is_noncurrent: false,
+            restore_ongoing: false,
+            restore_expires_ns: None,
             repl_status,
             site_origin: origin_target.to_string(),
             site_stamp: now_ns.max(1),
@@ -1408,6 +1456,9 @@ impl SimDataScanner {
                                 deleted: meta.is_delete_marker,
                                 expired_by_ilm: false,
                                 tier_stub: None,
+                                is_noncurrent: false,
+                                restore_ongoing: false,
+                                restore_expires_ns: None,
                                 repl_status: repl_status.clone(),
                                 site_origin: "external".to_string(),
                                 site_stamp: now_ns.max(1),
@@ -1441,6 +1492,57 @@ impl SimDataScanner {
         self.objects_a.get(&full).cloned()
     }
 
+    fn rule_options(&self, bucket: &str, rule_id: &str) -> IlmRuleOptions {
+        self.ilm_rule_options
+            .get(&(bucket.to_string(), rule_id.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Mirrors `Evaluator::only_transition_actions` (`crates/lifecycle/src/evaluator.rs:89-91`
+    /// and `PersistedLifecycleConfiguration::has_only_transition_actions` in `core.rs:521-530`):
+    /// `true` iff `hourly_lifecycle` is `None` AND every non-`Disabled` rule carries no
+    /// expiration, noncurrent-version-expiration, or delete-marker-expiration action.
+    pub fn bucket_has_only_transition_actions(&self, bucket: &str) -> bool {
+        if self.hourly_lifecycle.contains_key(bucket) {
+            return false;
+        }
+        let Some(rules) = self.ilm_rules.get(bucket) else {
+            return false;
+        };
+        if rules.is_empty() {
+            return false;
+        }
+        rules.iter().all(|rule| {
+            let opts = self.rule_options(bucket, &rule.id);
+            opts.disabled
+                || (rule.expire_after_secs.is_none()
+                    && opts.noncurrent_expire_after_secs.is_none()
+                    && !opts.del_marker_expiration)
+        })
+    }
+
+    /// Mirrors `already_transitioned_without_pending_action` (`evaluator.rs:220-222`):
+    /// a completed transition with no ongoing or unexpired/expired restore copy.
+    pub fn already_transitioned_without_pending_action(obj: &GovernedObject) -> bool {
+        !obj.deleted
+            && obj
+                .tier_stub
+                .as_ref()
+                .is_some_and(|stub| stub.transition_status == TransitionStatus::Complete)
+            && !obj.restore_ongoing
+            && obj.restore_expires_ns.is_none()
+    }
+
+    /// Mirrors `Evaluator::skips_already_transitioned` (`crates/lifecycle/src/evaluator.rs:99-101`,
+    /// `#9932`): fast-skip iff the bucket policy has only active transition actions (and no hourly
+    /// lifecycle) AND the version's remote copy is already `TransitionStatus::Complete` without
+    /// restore state.
+    pub fn skips_already_transitioned(&self, bucket: &str, obj: &GovernedObject) -> bool {
+        self.bucket_has_only_transition_actions(bucket)
+            && Self::already_transitioned_without_pending_action(obj)
+    }
+
     async fn process_single_item(
         &mut self,
         coord: &str,
@@ -1465,193 +1567,429 @@ impl SimDataScanner {
             return;
         }
 
-        // --- Step A: Evaluate ILM Rules (mirroring item_actions.rs) ---
+        // --- Step A: Evaluate ILM Rules (mirroring item_actions.rs & Evaluator::eval_inner) ---
         let mut ilm_deleted = false;
         let mut ilm_transitioned = false;
-        if !obj_snapshot.deleted
-            && let Some(rules) = self.ilm_rules.get(bucket).cloned()
-        {
-            self.src_mut(ScannerWorkSource::Lifecycle).checked += 1;
-            for rule in rules {
-                if !key.starts_with(&rule.prefix) {
-                    continue;
-                }
-                if !rule
-                    .required_tags
-                    .iter()
-                    .all(|(tk, tv)| obj_snapshot.tags.get(tk) == Some(tv))
-                {
-                    continue;
-                }
-                if let Some(min_sz) = rule.min_size_bytes
-                    && obj_snapshot.logical_size < min_sz
-                {
-                    continue;
-                }
-                let age_secs = now_ns.saturating_sub(obj_snapshot.created_ns) / 1_000_000_000;
+        let rules = self.ilm_rules.get(bucket).cloned().unwrap_or_default();
+        let hourly = self.hourly_lifecycle.get(bucket).cloned();
+        let has_lifecycle_policy = !rules.is_empty() || hourly.is_some();
 
-                // 1. ILM Expiration
-                if let Some(exp_secs) = rule.expire_after_secs
-                    && age_secs >= exp_secs
-                {
-                    // INV-3: WORM Protection dominates ILM Expiration even under clock skew!
-                    if obj_snapshot.is_worm_protected(now_ns) {
-                        self.summary.worm_deletions_blocked += 1;
-                        self.src_mut(ScannerWorkSource::Lifecycle).skipped += 1;
-                        self.probes.always(
-                            "invariant.inv3_worm_immune_to_ilm",
-                            true,
-                            json!({"key": full, "rule": rule.id}),
-                        );
-                        continue;
-                    }
-                    self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
-                    self.pacing.admit_before_io(3, 1024).await;
-                    let del_res = with_io_class(
-                        IoClass::ScannerLifecycle,
-                        self.site_a.delete_object(coord, bucket, key),
-                    )
-                    .await;
-                    if let Ok(dr) = del_res {
-                        ilm_deleted = true;
-                        self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
-                        self.record_tombstone(false, &full, dr.generation);
-                        // Remote tier free-version GC + CrashPoint::IlmDeleteBeforeRemoteFree.
-                        if let Some(stub) = &obj_snapshot.tier_stub
-                            && let Some(tier) = self.remote_tiers.get(&stub.tier_name).cloned()
-                        {
-                            if self
-                                .site_a
-                                .crashes
-                                .take_if_armed(CrashPoint::IlmDeleteBeforeRemoteFree, &full)
-                            {
-                                tier.free_version_gc_queue
-                                    .lock()
-                                    .expect("gc queue")
-                                    .push(stub.remote_key.clone());
-                                self.probes.reachable(
-                                    "scanner.ilm_delete_before_remote_free_queued",
-                                    json!({"key": full}),
-                                );
-                            } else if tier.delete_remote(&stub.remote_key).await.is_err() {
-                                tier.free_version_gc_queue
-                                    .lock()
-                                    .expect("gc queue")
-                                    .push(stub.remote_key.clone());
-                            }
-                        }
-                        if let Some(obj) = self.objects_a.get_mut(&full) {
-                            obj.deleted = true;
-                            obj.expired_by_ilm = true;
-                            obj.generation = dr.generation;
-                            obj.version_id = dr.version_id;
-                            obj.tier_stub = None;
-                            obj.site_stamp = now_ns.max(obj.site_stamp + 1);
-                            // INV-4: If bucket replication rules propagate delete markers, mark pending.
-                            for status in obj.repl_status.values_mut() {
-                                if *status != ReplStatus::Replica {
-                                    *status = ReplStatus::Pending;
-                                }
-                            }
-                        }
-                        // Immediately settle delete marker replication if applicable (INV-4).
-                        self.process_bucket_replication(coord, bucket, key, trace)
-                            .await;
-                        break;
-                    } else {
-                        self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
-                    }
-                }
+        if has_lifecycle_policy {
+            let has_active_del_marker_exp = rules.iter().any(|r| {
+                let opts = self.rule_options(bucket, &r.id);
+                !opts.disabled && opts.del_marker_expiration
+            });
 
-                // 2. ILM Cold-Tier Transition
-                if !ilm_deleted
-                    && obj_snapshot.tier_stub.is_none()
-                    && let (Some(tr_secs), Some(tier_name)) =
-                        (rule.transition_after_secs, &rule.transition_tier)
-                    && age_secs >= tr_secs
-                    && let Some(tier) = self.remote_tiers.get(tier_name).cloned()
-                {
-                    self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
-                    self.pacing
-                        .admit_before_io(4, obj_snapshot.logical_size.max(1024))
-                        .await;
-                    // INV-1 (Heal-Before-Propagate): Deep heal & verify payload BEFORE transitioning!
-                    match with_io_class(
-                        IoClass::ScannerBitrot,
-                        self.site_a.scrub_and_heal_object(coord, bucket, key),
-                    )
-                    .await
+            if !obj_snapshot.deleted {
+                if self.skips_already_transitioned(bucket, &obj_snapshot) {
+                    self.src_mut(ScannerWorkSource::Lifecycle).skipped += 1;
+                    self.probes.reachable(
+                        "scanner.ilm_settled_stub_fast_skipped",
+                        json!({
+                            "key": full,
+                            "version_id": obj_snapshot.version_id,
+                            "is_noncurrent": false
+                        }),
+                    );
+                } else {
+                    self.src_mut(ScannerWorkSource::Lifecycle).checked += 1;
+                    // Restored-copy expiry removes only the temporary local restore copy while
+                    // keeping the logical version and its remote tier stub intact.
+                    if !obj_snapshot.restore_ongoing
+                        && let Some(exp_ns) = obj_snapshot.restore_expires_ns
+                        && now_ns >= exp_ns
+                        && let Some(obj) = self.objects_a.get_mut(&full)
                     {
-                        Ok(healed) => {
-                            if healed > 0 {
-                                self.summary.bitrot_healed_before_propagate += 1;
-                                self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
-                                self.src_mut(ScannerWorkSource::Heal).queued += 1;
-                                self.src_mut(ScannerWorkSource::Heal).executed += 1;
-                                self.probes.reachable(
-                                    "scanner.heal_before_ilm_transition",
-                                    json!({"key": full, "healed": healed}),
-                                );
-                            }
-                        }
-                        Err(StoreError::UnrecoverableBitrot { .. }) => {
-                            self.quarantine_unrecoverable(false, &full, trace, "ilm_transition");
-                            self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
-                            self.account_item_usage(&full, false, bucket_usage);
-                            return;
-                        }
-                        Err(_) => {
-                            self.src_mut(ScannerWorkSource::Heal).failed += 1;
-                            self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
-                            break;
-                        }
+                        obj.restore_expires_ns = None;
+                        self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
                     }
-                    let got = with_io_class(
-                        IoClass::ScannerLifecycle,
-                        self.site_a.get_object(coord, bucket, key),
-                    )
-                    .await;
-                    match got {
-                        Ok(res) => {
-                            let remote_key = format!("{bucket}/{key}/{}", res.version_id);
-                            if tier
-                                .put_remote(&remote_key, Bytes::from(res.payload.clone()))
-                                .await
-                                .is_ok()
-                            {
-                                if self
-                                    .site_a
-                                    .crashes
-                                    .take_if_armed(CrashPoint::IlmTierBeforeStubFsync, &full)
+
+                    let age_secs = now_ns.saturating_sub(obj_snapshot.created_ns) / 1_000_000_000;
+                    let hourly_expire_due = hourly
+                        .as_ref()
+                        .and_then(|h| h.expire_after_secs)
+                        .is_some_and(|exp_secs| age_secs >= exp_secs);
+
+                    for rule in &rules {
+                        let opts = self.rule_options(bucket, &rule.id);
+                        if opts.disabled {
+                            continue;
+                        }
+                        if !key.starts_with(&rule.prefix) {
+                            continue;
+                        }
+                        if !rule
+                            .required_tags
+                            .iter()
+                            .all(|(tk, tv)| obj_snapshot.tags.get(tk) == Some(tv))
+                        {
+                            continue;
+                        }
+                        if let Some(min_sz) = rule.min_size_bytes
+                            && obj_snapshot.logical_size < min_sz
+                        {
+                            continue;
+                        }
+
+                        // 1. ILM Expiration
+                        if let Some(exp_secs) = rule.expire_after_secs
+                            && age_secs >= exp_secs
+                        {
+                            // INV-3: WORM Protection dominates ILM Expiration even under clock skew!
+                            if obj_snapshot.is_worm_protected(now_ns) {
+                                self.summary.worm_deletions_blocked += 1;
+                                self.src_mut(ScannerWorkSource::Lifecycle).skipped += 1;
+                                self.probes.always(
+                                    "invariant.inv3_worm_immune_to_ilm",
+                                    true,
+                                    json!({"key": full, "rule": rule.id}),
+                                );
+                                continue;
+                            }
+                            self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
+                            self.pacing.admit_before_io(3, 1024).await;
+                            let del_res = with_io_class(
+                                IoClass::ScannerLifecycle,
+                                self.site_a.delete_object(coord, bucket, key),
+                            )
+                            .await;
+                            if let Ok(dr) = del_res {
+                                ilm_deleted = true;
+                                self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
+                                self.record_tombstone(false, &full, dr.generation);
+                                // Remote tier free-version GC + CrashPoint::IlmDeleteBeforeRemoteFree.
+                                if let Some(stub) = &obj_snapshot.tier_stub
+                                    && let Some(tier) =
+                                        self.remote_tiers.get(&stub.tier_name).cloned()
                                 {
-                                    // Crash before local stub commits: object remains safely local!
-                                    self.probes.reachable(
-                                        "scanner.ilm_tier_crash_before_stub_safe",
-                                        json!({"key": full}),
-                                    );
-                                    self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
-                                } else {
-                                    if let Some(obj) = self.objects_a.get_mut(&full) {
-                                        obj.tier_stub = Some(TierStub {
-                                            tier_name: tier_name.clone(),
-                                            remote_key,
-                                            payload_sha256: res.payload_sha256,
-                                            generation: res.generation,
-                                        });
+                                    if self
+                                        .site_a
+                                        .crashes
+                                        .take_if_armed(CrashPoint::IlmDeleteBeforeRemoteFree, &full)
+                                    {
+                                        tier.free_version_gc_queue
+                                            .lock()
+                                            .expect("gc queue")
+                                            .push(stub.remote_key.clone());
+                                        self.probes.reachable(
+                                            "scanner.ilm_delete_before_remote_free_queued",
+                                            json!({"key": full}),
+                                        );
+                                    } else if tier.delete_remote(&stub.remote_key).await.is_err() {
+                                        tier.free_version_gc_queue
+                                            .lock()
+                                            .expect("gc queue")
+                                            .push(stub.remote_key.clone());
                                     }
-                                    ilm_transitioned = true;
-                                    self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
                                 }
+                                if let Some(obj) = self.objects_a.get_mut(&full) {
+                                    obj.deleted = true;
+                                    obj.expired_by_ilm = true;
+                                    obj.generation = dr.generation;
+                                    obj.version_id = dr.version_id;
+                                    obj.tier_stub = None;
+                                    obj.site_stamp = now_ns.max(obj.site_stamp + 1);
+                                    // INV-4: If bucket replication rules propagate delete markers, mark pending.
+                                    for status in obj.repl_status.values_mut() {
+                                        if *status != ReplStatus::Replica {
+                                            *status = ReplStatus::Pending;
+                                        }
+                                    }
+                                }
+                                // Immediately settle delete marker replication if applicable (INV-4).
+                                self.process_bucket_replication(coord, bucket, key, trace)
+                                    .await;
+                                break;
                             } else {
                                 self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
                             }
                         }
-                        Err(_) => {
-                            self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+
+                        // 2. ILM Cold-Tier Transition (transition actions refuse an already-Complete copy
+                        //    and wait while restore is ongoing, matching `evaluator.rs:220`).
+                        let already_complete = obj_snapshot
+                            .tier_stub
+                            .as_ref()
+                            .is_some_and(|s| s.transition_status == TransitionStatus::Complete);
+                        if !ilm_deleted
+                            && !already_complete
+                            && !obj_snapshot.restore_ongoing
+                            && let (Some(tr_secs), Some(tier_name)) =
+                                (rule.transition_after_secs, &rule.transition_tier)
+                            && age_secs >= tr_secs
+                            && let Some(tier) = self.remote_tiers.get(tier_name).cloned()
+                        {
+                            self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
+                            self.pacing
+                                .admit_before_io(4, obj_snapshot.logical_size.max(1024))
+                                .await;
+                            // INV-1 (Heal-Before-Propagate): Deep heal & verify payload BEFORE transitioning!
+                            match with_io_class(
+                                IoClass::ScannerBitrot,
+                                self.site_a.scrub_and_heal_object(coord, bucket, key),
+                            )
+                            .await
+                            {
+                                Ok(healed) => {
+                                    if healed > 0 {
+                                        self.summary.bitrot_healed_before_propagate += 1;
+                                        self.src_mut(ScannerWorkSource::Bitrot).executed += 1;
+                                        self.src_mut(ScannerWorkSource::Heal).queued += 1;
+                                        self.src_mut(ScannerWorkSource::Heal).executed += 1;
+                                        self.probes.reachable(
+                                            "scanner.heal_before_ilm_transition",
+                                            json!({"key": full, "healed": healed}),
+                                        );
+                                    }
+                                }
+                                Err(StoreError::UnrecoverableBitrot { .. }) => {
+                                    self.quarantine_unrecoverable(
+                                        false,
+                                        &full,
+                                        trace,
+                                        "ilm_transition",
+                                    );
+                                    self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+                                    self.account_item_usage(&full, false, bucket_usage);
+                                    return;
+                                }
+                                Err(_) => {
+                                    self.src_mut(ScannerWorkSource::Heal).failed += 1;
+                                    self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+                                    break;
+                                }
+                            }
+                            let got = with_io_class(
+                                IoClass::ScannerLifecycle,
+                                self.site_a.get_object(coord, bucket, key),
+                            )
+                            .await;
+                            match got {
+                                Ok(res) => {
+                                    let remote_key = format!("{bucket}/{key}/{}", res.version_id);
+                                    if tier
+                                        .put_remote(&remote_key, Bytes::from(res.payload.clone()))
+                                        .await
+                                        .is_ok()
+                                    {
+                                        if self.site_a.crashes.take_if_armed(
+                                            CrashPoint::IlmTierBeforeStubFsync,
+                                            &full,
+                                        ) {
+                                            // Crash before local stub commits: object remains safely local!
+                                            self.probes.reachable(
+                                                "scanner.ilm_tier_crash_before_stub_safe",
+                                                json!({"key": full}),
+                                            );
+                                            self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+                                        } else {
+                                            if let Some(obj) = self.objects_a.get_mut(&full) {
+                                                obj.tier_stub = Some(TierStub {
+                                                    tier_name: tier_name.clone(),
+                                                    remote_key,
+                                                    payload_sha256: res.payload_sha256,
+                                                    generation: res.generation,
+                                                    transition_status: TransitionStatus::Complete,
+                                                });
+                                            }
+                                            ilm_transitioned = true;
+                                            self.src_mut(ScannerWorkSource::Lifecycle).executed +=
+                                                1;
+                                        }
+                                    } else {
+                                        self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+                                    }
+                                }
+                                Err(_) => {
+                                    self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+                                }
+                            }
+                            break;
                         }
                     }
-                    break;
+
+                    // Hourly lifecycle override (`Evaluator::with_hourly`): expires due objects
+                    // even when standard rules are transition-only.
+                    if !ilm_deleted && hourly_expire_due && !obj_snapshot.is_worm_protected(now_ns)
+                    {
+                        self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
+                        let del_res = with_io_class(
+                            IoClass::ScannerLifecycle,
+                            self.site_a.delete_object(coord, bucket, key),
+                        )
+                        .await;
+                        if let Ok(dr) = del_res {
+                            ilm_deleted = true;
+                            self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
+                            self.record_tombstone(false, &full, dr.generation);
+                            if let Some(stub) = &obj_snapshot.tier_stub
+                                && let Some(tier) = self.remote_tiers.get(&stub.tier_name).cloned()
+                                && tier.delete_remote(&stub.remote_key).await.is_err()
+                            {
+                                tier.free_version_gc_queue
+                                    .lock()
+                                    .expect("gc queue")
+                                    .push(stub.remote_key.clone());
+                            }
+                            if let Some(obj) = self.objects_a.get_mut(&full) {
+                                obj.deleted = true;
+                                obj.expired_by_ilm = true;
+                                obj.generation = dr.generation;
+                                obj.version_id = dr.version_id;
+                                obj.tier_stub = None;
+                                obj.site_stamp = now_ns.max(obj.site_stamp + 1);
+                            }
+                        }
+                    }
                 }
+            } else if has_active_del_marker_exp {
+                self.src_mut(ScannerWorkSource::Lifecycle).checked += 1;
+                let has_live_noncurrent = self
+                    .noncurrent_versions_a
+                    .get(&full)
+                    .is_some_and(|vers| vers.iter().any(|v| !v.deleted));
+                if !has_live_noncurrent
+                    && let Some(obj) = self.objects_a.get_mut(&full)
+                    && !obj.expired_by_ilm
+                {
+                    obj.expired_by_ilm = true;
+                    self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
+                }
+            }
+
+            // Evaluate historical noncurrent versions (newest-noncurrent first) while
+            // preserving `newer_noncurrent_versions` accounting across fast-skipped
+            // settled versions (`crates/lifecycle/src/evaluator.rs:106-175`, `#9932`).
+            if let Some(nc_versions) = self.noncurrent_versions_a.get(&full).cloned() {
+                let mut newer_noncurrent_versions: usize = 0;
+                let mut updated_nc = nc_versions;
+                for nc in &mut updated_nc {
+                    if nc.deleted {
+                        continue;
+                    }
+                    if self.skips_already_transitioned(bucket, nc) {
+                        self.src_mut(ScannerWorkSource::Lifecycle).skipped += 1;
+                        self.probes.reachable(
+                            "scanner.ilm_settled_stub_fast_skipped",
+                            json!({
+                                "key": full,
+                                "version_id": nc.version_id,
+                                "is_noncurrent": true
+                            }),
+                        );
+                        // Fast-skipped settled noncurrent version is spared, so it MUST still
+                        // count toward `newer_noncurrent_versions` retention!
+                        newer_noncurrent_versions += 1;
+                        continue;
+                    }
+
+                    self.src_mut(ScannerWorkSource::Lifecycle).checked += 1;
+                    if !nc.restore_ongoing
+                        && let Some(exp_ns) = nc.restore_expires_ns
+                        && now_ns >= exp_ns
+                    {
+                        nc.restore_expires_ns = None;
+                        self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
+                    }
+
+                    let nc_age_secs = now_ns.saturating_sub(nc.created_ns) / 1_000_000_000;
+                    let mut nc_expired = false;
+
+                    for rule in &rules {
+                        let opts = self.rule_options(bucket, &rule.id);
+                        if opts.disabled {
+                            continue;
+                        }
+                        if !key.starts_with(&rule.prefix) {
+                            continue;
+                        }
+                        if !rule
+                            .required_tags
+                            .iter()
+                            .all(|(tk, tv)| nc.tags.get(tk) == Some(tv))
+                        {
+                            continue;
+                        }
+                        if let Some(min_sz) = rule.min_size_bytes
+                            && nc.logical_size < min_sz
+                        {
+                            continue;
+                        }
+
+                        let retain_met = opts
+                            .newer_noncurrent_versions
+                            .is_none_or(|retain| newer_noncurrent_versions >= retain);
+
+                        if let Some(nc_exp_secs) = opts.noncurrent_expire_after_secs
+                            && nc_age_secs >= nc_exp_secs
+                            && retain_met
+                        {
+                            if nc.is_worm_protected(now_ns) {
+                                self.summary.worm_deletions_blocked += 1;
+                                self.src_mut(ScannerWorkSource::Lifecycle).skipped += 1;
+                                continue;
+                            }
+                            self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
+                            if let Some(stub) = &nc.tier_stub
+                                && let Some(tier) = self.remote_tiers.get(&stub.tier_name).cloned()
+                                && tier.delete_remote(&stub.remote_key).await.is_err()
+                            {
+                                tier.free_version_gc_queue
+                                    .lock()
+                                    .expect("gc queue")
+                                    .push(stub.remote_key.clone());
+                            }
+                            nc.deleted = true;
+                            nc.expired_by_ilm = true;
+                            nc.tier_stub = None;
+                            nc_expired = true;
+                            self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
+                            break;
+                        }
+
+                        let nc_already_complete = nc
+                            .tier_stub
+                            .as_ref()
+                            .is_some_and(|s| s.transition_status == TransitionStatus::Complete);
+                        if !nc_already_complete
+                            && !nc.restore_ongoing
+                            && retain_met
+                            && let (Some(tr_secs), Some(tier_name)) = (
+                                opts.noncurrent_transition_after_secs,
+                                &opts.noncurrent_transition_tier,
+                            )
+                            && nc_age_secs >= tr_secs
+                            && let Some(tier) = self.remote_tiers.get(tier_name).cloned()
+                        {
+                            self.src_mut(ScannerWorkSource::Lifecycle).queued += 1;
+                            let remote_key = format!("{bucket}/{key}/{}", nc.version_id);
+                            let placeholder_payload =
+                                Bytes::from(vec![b'v'; nc.logical_size as usize]);
+                            if tier
+                                .put_remote(&remote_key, placeholder_payload)
+                                .await
+                                .is_ok()
+                            {
+                                nc.tier_stub = Some(TierStub {
+                                    tier_name: tier_name.clone(),
+                                    remote_key,
+                                    payload_sha256: nc.payload_sha256.clone(),
+                                    generation: nc.generation,
+                                    transition_status: TransitionStatus::Complete,
+                                });
+                                self.src_mut(ScannerWorkSource::Lifecycle).executed += 1;
+                            } else {
+                                self.src_mut(ScannerWorkSource::Lifecycle).failed += 1;
+                            }
+                            break;
+                        }
+                    }
+
+                    if !nc_expired {
+                        newer_noncurrent_versions += 1;
+                    }
+                }
+                self.noncurrent_versions_a.insert(full.clone(), updated_nc);
             }
         }
 
@@ -2533,7 +2871,13 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
         probes.clone(),
     );
 
-    // Configure all 6 duties across 4 buckets.
+    probes.register_must_hit(
+        "scanner.ilm_settled_stub_fast_skipped",
+        AssertionKind::Reachable,
+    );
+
+    // Configure all 6 duties across buckets, including a dedicated transition-only
+    // bucket (`bkt-ilm-trans-only`) exercising `Evaluator::skips_already_transitioned` (#9932).
     scanner.ilm_rules.insert(
         "bkt-ilm".to_string(),
         vec![
@@ -2556,6 +2900,18 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
                 min_size_bytes: Some(256),
             },
         ],
+    );
+    scanner.ilm_rules.insert(
+        "bkt-ilm-trans-only".to_string(),
+        vec![IlmRule {
+            id: "tier-only-settled".to_string(),
+            prefix: "settled/".to_string(),
+            required_tags: BTreeMap::new(),
+            expire_after_secs: None,
+            transition_after_secs: Some(20),
+            transition_tier: Some("COLD-S3".to_string()),
+            min_size_bytes: None,
+        }],
     );
     scanner.bucket_repl_rules.insert(
         "bkt-repl".to_string(),
@@ -2626,6 +2982,23 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
             .await
             .expect("seed archive");
         archive_versions.push((obj.key, obj.version_id));
+        ops += 1;
+    }
+    for i in 0..2 {
+        let p = deterministic_bytes(&rng, 512, 1536);
+        scanner
+            .fg_put_object(
+                false,
+                "bkt-ilm-trans-only",
+                &format!("settled/obj-{i}"),
+                &p,
+                BTreeMap::new(),
+                None,
+                0,
+                false,
+            )
+            .await
+            .expect("seed transition-only settled candidate");
         ops += 1;
     }
 
@@ -2773,6 +3146,23 @@ pub async fn run_scanner_all_duties_concurrent_scenario(
         "invariant.inv4_repl_loop_blocked",
         scanner.summary.replication_loops_blocked > 0,
         json!({"loops_blocked": scanner.summary.replication_loops_blocked}),
+    );
+    let trans_only_fast_skipped_ok = ["settled/obj-0", "settled/obj-1"].iter().all(|k| {
+        scanner
+            .objects_a
+            .get(&format!("bkt-ilm-trans-only/{k}"))
+            .is_some_and(|obj| scanner.skips_already_transitioned("bkt-ilm-trans-only", obj))
+    }) && scanner
+        .objects_a
+        .get("bkt-ilm/archive/cold-0")
+        .is_some_and(|obj| !scanner.skips_already_transitioned("bkt-ilm", obj));
+    probes.always(
+        "invariant.ilm_transition_only_fast_skip_selective",
+        trans_only_fast_skipped_ok,
+        json!({
+            "lifecycle_skipped": scanner.summary.sources["lifecycle"].skipped,
+            "lifecycle_checked": scanner.summary.sources["lifecycle"].checked
+        }),
     );
 
     // Verify all 7 correctness invariants (INV-1..INV-7) & 6-source anti-vacuity!
@@ -3409,13 +3799,760 @@ pub async fn run_scanner_drive_replacement_and_unrecoverable_bitrot_scenario(
     // Verify all healthy invariants (INV-1..INV-5).
     scanner.verify_invariants(oracle, false).await;
 
+    // Exercise #9918 & #9996: Auto-replacement rebuild where unversioned & versioned objects
+    // are deleted between heal listing and per-object repair -> verified `AuthoritativelyAbsent`
+    // `HealObjectReceipt` settles absent targets once (cleaning any on-disk residue and setting
+    // `removed` accurately with `error: None`, zero transient skips, no 3-attempt exhaustion,
+    // clearing `healing: false`), whereas unverified/mismatched receipts and offline target
+    // cleanup failures record `TargetUncommitted` and keep `healing: true`.
+    let race_cfg = ClusterSimConfig {
+        auto_advance_clock: true,
+        disk_perf: None,
+        buggify_prob: 0.0,
+    };
+    let race_cluster = SimCluster::new_with_shared_clock(
+        topology,
+        seed.wrapping_add(9918),
+        clock.clone(),
+        race_cfg,
+    );
+    let coord = topology.node_ids()[0].clone();
+    let put_unv = race_cluster
+        .put_object(
+            &coord,
+            "bkt-replace-race",
+            "unv-deleted",
+            b"unversioned-before-delete",
+            PutConditions::default(),
+        )
+        .await
+        .expect("seed unversioned race object");
+    let put_unv_dm = race_cluster
+        .put_object(
+            &coord,
+            "bkt-replace-race",
+            "unv-dm-deleted",
+            b"unversioned-dm-before-delete",
+            PutConditions::default(),
+        )
+        .await
+        .expect("seed unversioned delete-marker race object");
+    let put_ver = race_cluster
+        .put_object(
+            &coord,
+            "bkt-replace-race",
+            "ver-deleted",
+            b"versioned-before-delete",
+            PutConditions::default(),
+        )
+        .await
+        .expect("seed versioned race object");
+    let _put_live = race_cluster
+        .put_object(
+            &coord,
+            "bkt-replace-race",
+            "still-live",
+            b"live-object-survives",
+            PutConditions::default(),
+        )
+        .await
+        .expect("seed live race object");
+    ops += 4;
+
+    let race_slots = race_cluster.drive_slots();
+    let (race_node, race_drive, _) = race_slots[race_slots.len() - 1].clone();
+    race_cluster.wipe_drive(&race_node, race_drive);
+
+    // Take replacement drive offline during the concurrent quorum deletes so it misses
+    // `ReclaimDeletedReq` and genuinely retains stale unversioned (`version_id: None`)
+    // residue on disk until `run_rebuild_pass` cleans it up (while `unv-deleted` and
+    // `ver-deleted` remain empty on the wiped replacement drive -> `removed=false`).
+    let stale_unv_dm_shard = format!(
+        "bkt-replace-race/unv-dm-deleted/{}/part.1",
+        put_unv_dm.version_id
+    );
+    race_cluster.nodes[&race_node].disks[race_drive]
+        .write_file(&stale_unv_dm_shard, Bytes::from_static(b"stale-unv-shard"))
+        .await
+        .expect("plant stale unversioned shard");
+    let _ = put_unv;
+
+    // Heal listing captures all 4 objects prior to concurrent deletions.
+    let listed = vec![
+        ListedReplacementEntry {
+            bucket: "bkt-replace-race".to_string(),
+            key: "unv-deleted".to_string(),
+            version_id: None,
+        },
+        ListedReplacementEntry {
+            bucket: "bkt-replace-race".to_string(),
+            key: "unv-dm-deleted".to_string(),
+            version_id: None,
+        },
+        ListedReplacementEntry {
+            bucket: "bkt-replace-race".to_string(),
+            key: "ver-deleted".to_string(),
+            version_id: Some(put_ver.version_id.clone()),
+        },
+        ListedReplacementEntry {
+            bucket: "bkt-replace-race".to_string(),
+            key: "still-live".to_string(),
+            version_id: None,
+        },
+    ];
+
+    // Delete objects on quorum while the replacement target drive is offline, then remount
+    // it online for per-object replacement repair.
+    race_cluster.set_drive_offline(&race_node, race_drive, true);
+    race_cluster
+        .delete_object_unversioned_absence(&coord, "bkt-replace-race", "unv-deleted")
+        .await
+        .expect("delete unversioned absence between listing and repair");
+    race_cluster
+        .delete_object(&coord, "bkt-replace-race", "unv-dm-deleted")
+        .await
+        .expect("delete unversioned via delete marker between listing and repair");
+    race_cluster
+        .delete_object(&coord, "bkt-replace-race", "ver-deleted")
+        .await
+        .expect("delete versioned between listing and repair");
+    race_cluster.set_drive_offline(&race_node, race_drive, false);
+    assert!(
+        race_cluster.nodes[&race_node].disks[race_drive]
+            .read_file(&stale_unv_dm_shard)
+            .await
+            .is_ok(),
+        "stale unversioned shard must still exist on target before run_rebuild_pass"
+    );
+    ops += 3;
+
+    let mut repl_heal = SimReplacementDriveHeal::new(&race_node, race_drive, listed);
+    let receipts = repl_heal.run_rebuild_pass(&race_cluster, &coord).await;
+    ops += 1;
+
+    let absent_receipts_ok = receipts.len() == 4
+        && receipts[0].disposition == ReplacementHealDisposition::AuthoritativelyAbsent
+        && !receipts[0].removed
+        && receipts[0].error.is_none()
+        && receipts[1].disposition == ReplacementHealDisposition::AuthoritativelyAbsent
+        && receipts[1].removed
+        && receipts[1].error.is_none()
+        && race_cluster.nodes[&race_node].disks[race_drive]
+            .read_file(&stale_unv_dm_shard)
+            .await
+            .is_err()
+        && receipts[2].disposition == ReplacementHealDisposition::AuthoritativelyAbsent
+        && !receipts[2].removed
+        && receipts[2].error.is_none();
+    let live_receipt_ok = receipts.get(3).is_some_and(|r| {
+        r.disposition == ReplacementHealDisposition::TargetOk && r.error.is_none()
+    });
+
+    // Negative controls (#9996 & offline target cleanup):
+    // 1) Mismatched incarnation on `HealObjectReceipt` must NOT settle.
+    let mut bad_receipt_heal = SimReplacementDriveHeal::new(
+        &race_node,
+        race_drive,
+        vec![ListedReplacementEntry {
+            bucket: "bkt-replace-race".to_string(),
+            key: "unv-deleted".to_string(),
+            version_id: None,
+        }],
+    );
+    bad_receipt_heal.inject_receipt_override(
+        "bkt-replace-race",
+        "unv-deleted",
+        None,
+        Some(HealObjectReceipt {
+            identity: HealObjectIdentity {
+                bucket: "bkt-replace-race".to_string(),
+                key: "unv-deleted".to_string(),
+                version_id: None,
+                bucket_incarnation_id: Some("stale-incarnation-uuid".to_string()),
+                pool_index: Some(0),
+                set_index: Some(0),
+            },
+            disposition: HealObjectDisposition::AuthoritativelyAbsent,
+        }),
+    );
+    let bad_r = bad_receipt_heal
+        .run_rebuild_pass(&race_cluster, &coord)
+        .await;
+    let bad_receipt_rejected = bad_r.len() == 1
+        && bad_r[0].disposition == ReplacementHealDisposition::TargetUncommitted
+        && !bad_r[0].removed
+        && bad_r[0].error.is_some()
+        && bad_receipt_heal.transient_skips == 1
+        && bad_receipt_heal.healing;
+
+    // 2) Offline replacement target drive fails `cleanup_absent_target_residue` and keeps `healing: true`.
+    race_cluster.set_drive_offline(&race_node, race_drive, true);
+    let mut offline_cleanup_heal = SimReplacementDriveHeal::new(
+        &race_node,
+        race_drive,
+        vec![ListedReplacementEntry {
+            bucket: "bkt-replace-race".to_string(),
+            key: "unv-deleted".to_string(),
+            version_id: None,
+        }],
+    );
+    let off_r = offline_cleanup_heal
+        .run_rebuild_pass(&race_cluster, &coord)
+        .await;
+    race_cluster.set_drive_offline(&race_node, race_drive, false);
+    let offline_cleanup_rejected = off_r.len() == 1
+        && off_r[0].disposition == ReplacementHealDisposition::TargetUncommitted
+        && !off_r[0].removed
+        && off_r[0].error.is_some()
+        && offline_cleanup_heal.transient_skips == 1
+        && offline_cleanup_heal.healing;
+
+    let replacement_cleared_ok = absent_receipts_ok
+        && live_receipt_ok
+        && repl_heal.transient_skips == 0
+        && !repl_heal.retry_exhausted
+        && repl_heal.attempts == 1
+        && !repl_heal.healing
+        && bad_receipt_rejected
+        && offline_cleanup_rejected;
+
+    probes.always(
+        "invariant.replacement_heal_absent_clears_healing",
+        replacement_cleared_ok,
+        json!({
+            "transient_skips": repl_heal.transient_skips,
+            "attempts": repl_heal.attempts,
+            "healing": repl_heal.healing,
+            "absent_settled": repl_heal.absent_settled,
+            "bad_receipt_rejected": bad_receipt_rejected,
+            "offline_cleanup_rejected": offline_cleanup_rejected
+        }),
+    );
+    if !replacement_cleared_ok {
+        oracle.record_violation(
+            "replacement_heal_absent_stuck",
+            "bkt-replace-race",
+            "replacement drive absent settlement or receipt/cleanup verification invariant failed",
+        );
+    }
+
     trace.push(format!(
-        "replace_hashes a={} repl={} quarantined={}",
+        "replace_hashes a={} repl={} race={} quarantined={} absent_settled={}",
         hex_prefix(&site_a.all_durable_state_hash()),
         hex_prefix(&repl_target.all_durable_state_hash()),
+        hex_prefix(&race_cluster.all_durable_state_hash()),
         scanner.summary.unrecoverable_quarantined,
+        repl_heal.absent_settled,
     ));
     ops
+}
+
+/// Identity bound to a storage repair receipt (`crates/heal-contracts/src/outcome.rs`,
+/// `#9918` / `#9996`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealObjectIdentity {
+    pub bucket: String,
+    pub key: String,
+    pub version_id: Option<String>,
+    pub bucket_incarnation_id: Option<String>,
+    pub pool_index: Option<usize>,
+    pub set_index: Option<usize>,
+}
+
+/// Storage-level repair disposition carried by [`HealObjectReceipt`] (`#9918` / `#9996`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HealObjectDisposition {
+    Unknown,
+    Repaired,
+    VerifiedHealthy,
+    MetadataHealthy,
+    AuthoritativelyAbsent,
+    Failed,
+}
+
+/// Authoritative storage repair receipt verified by auto-replacement heal
+/// (`crates/heal/src/heal/outcome.rs:38-57`, `erasure_healer.rs:2218-2235`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealObjectReceipt {
+    pub identity: HealObjectIdentity,
+    pub disposition: HealObjectDisposition,
+}
+
+impl HealObjectReceipt {
+    pub fn verified_for(&self, expected: &HealObjectIdentity) -> bool {
+        let disposition_verifies = matches!(
+            self.disposition,
+            HealObjectDisposition::Repaired
+                | HealObjectDisposition::VerifiedHealthy
+                | HealObjectDisposition::MetadataHealthy
+                | HealObjectDisposition::AuthoritativelyAbsent
+        );
+        disposition_verifies
+            && self.identity.bucket == expected.bucket
+            && self.identity.key == expected.key
+            && self.identity.version_id == expected.version_id
+            && self.identity.pool_index == expected.pool_index
+            && self.identity.set_index == expected.set_index
+            && self.identity.bucket_incarnation_id == expected.bucket_incarnation_id
+            && expected.bucket_incarnation_id.is_some()
+    }
+}
+
+/// Disposition of a single object during auto-replacement drive healing (`#9918`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplacementHealDisposition {
+    /// Target replacement drive holds a verified committed shard matching quorum.
+    TargetOk,
+    /// Object (or listed version) was authoritatively deleted between heal listing
+    /// and per-object repair with a verified [`HealObjectReceipt`]; settled without
+    /// transient skip or retry exhaustion.
+    AuthoritativelyAbsent,
+    /// Live object repair verified without the target replacement drive committed (`!ok`),
+    /// or absent receipt / target residue cleanup could not be verified; remains retryable
+    /// up to the bounded retry limit.
+    TargetUncommitted,
+}
+
+/// Per-object repair receipt produced by [`SimReplacementDriveHeal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacementRepairReceipt {
+    pub bucket: String,
+    pub key: String,
+    pub version_id: Option<String>,
+    pub disposition: ReplacementHealDisposition,
+    pub removed: bool,
+    pub error: Option<String>,
+}
+
+/// Entry captured during heal listing before per-object repair runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedReplacementEntry {
+    pub bucket: String,
+    pub key: String,
+    /// `None` for unversioned objects; `Some(version_id)` for versioned objects.
+    pub version_id: Option<String>,
+}
+
+/// Models RustFS auto-replacement drive heal state transitions (`#9918` & `#9996`).
+///
+/// Tracks `healing: true` while rebuilding a replacement drive, clearing it once
+/// all listed entries resolve as `TargetOk` or verified `AuthoritativelyAbsent`
+/// (zero transient skips, no 3-attempt retry exhaustion), while unverified/mismatched
+/// receipts, target residue cleanup errors, and genuinely uncommitted live targets
+/// (`TargetUncommitted`) continue retrying up to `max_retries`.
+#[derive(Clone, Debug)]
+pub struct SimReplacementDriveHeal {
+    pub node_id: String,
+    pub drive_idx: usize,
+    pub pool_index: usize,
+    pub set_index: usize,
+    pub healing: bool,
+    pub transient_skips: u32,
+    pub attempts: u32,
+    pub max_retries: u32,
+    pub retry_exhausted: bool,
+    pub healed_objects: u64,
+    pub absent_settled: u64,
+    pub pending_entries: Vec<ListedReplacementEntry>,
+    pub receipts: Vec<ReplacementRepairReceipt>,
+    expected_bucket_incarnations: BTreeMap<String, Option<String>>,
+    receipt_overrides: BTreeMap<(String, String, Option<String>), Option<HealObjectReceipt>>,
+}
+
+impl SimReplacementDriveHeal {
+    pub const DEFAULT_MAX_RETRIES: u32 = 3;
+
+    pub fn new(
+        node_id: impl Into<String>,
+        drive_idx: usize,
+        listed: Vec<ListedReplacementEntry>,
+    ) -> Self {
+        Self {
+            node_id: node_id.into(),
+            drive_idx,
+            pool_index: 0,
+            set_index: 0,
+            healing: true,
+            transient_skips: 0,
+            attempts: 0,
+            max_retries: Self::DEFAULT_MAX_RETRIES,
+            retry_exhausted: false,
+            healed_objects: 0,
+            absent_settled: 0,
+            pending_entries: listed,
+            receipts: Vec::new(),
+            expected_bucket_incarnations: BTreeMap::new(),
+            receipt_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_expected_bucket_incarnation(
+        &mut self,
+        bucket: impl Into<String>,
+        incarnation_id: Option<String>,
+    ) {
+        self.expected_bucket_incarnations
+            .insert(bucket.into(), incarnation_id);
+    }
+
+    pub fn inject_receipt_override(
+        &mut self,
+        bucket: impl Into<String>,
+        key: impl Into<String>,
+        version_id: Option<String>,
+        receipt: Option<HealObjectReceipt>,
+    ) {
+        self.receipt_overrides
+            .insert((bucket.into(), key.into(), version_id), receipt);
+    }
+
+    fn expected_incarnation_for(&self, bucket: &str) -> Option<String> {
+        self.expected_bucket_incarnations
+            .get(bucket)
+            .cloned()
+            .unwrap_or_else(|| Some(format!("incarn-{bucket}")))
+    }
+
+    fn storage_receipt_for(
+        &self,
+        entry: &ListedReplacementEntry,
+        disposition: HealObjectDisposition,
+    ) -> Option<HealObjectReceipt> {
+        let lookup = (
+            entry.bucket.clone(),
+            entry.key.clone(),
+            entry.version_id.clone(),
+        );
+        if let Some(overridden) = self.receipt_overrides.get(&lookup) {
+            return overridden.clone();
+        }
+        Some(HealObjectReceipt {
+            identity: HealObjectIdentity {
+                bucket: entry.bucket.clone(),
+                key: entry.key.clone(),
+                version_id: entry.version_id.clone(),
+                bucket_incarnation_id: Some(format!("incarn-{}", entry.bucket)),
+                pool_index: Some(self.pool_index),
+                set_index: Some(self.set_index),
+            },
+            disposition,
+        })
+    }
+
+    async fn target_has_committed_live_shard(
+        &self,
+        cluster: &SimCluster,
+        bucket: &str,
+        key: &str,
+        quorum_meta: &XlMeta,
+    ) -> bool {
+        let Some(disk) = cluster
+            .nodes
+            .get(&self.node_id)
+            .and_then(|env| env.disks.get(self.drive_idx))
+        else {
+            return false;
+        };
+        if disk.is_offline() {
+            return false;
+        }
+        let meta_path = format!("{bucket}/{key}/xl.meta");
+        let Ok(bytes) = disk.read_file(&meta_path).await else {
+            return false;
+        };
+        let Ok(disk_meta) = serde_json::from_slice::<XlMeta>(&bytes) else {
+            return false;
+        };
+        if disk_meta.generation != quorum_meta.generation
+            || disk_meta.version_id != quorum_meta.version_id
+            || disk_meta.is_delete_marker
+        {
+            return false;
+        }
+        let part_path = format!("{bucket}/{key}/{}/part.1", disk_meta.version_id);
+        disk.read_file(&part_path)
+            .await
+            .is_ok_and(|part| sha256_hex(&part) == disk_meta.shard_sha256)
+    }
+
+    /// Clean stale residue on the replacement target drive for an authoritatively absent
+    /// object or version. Returns `Ok(true)` if one or more residue files were removed,
+    /// `Ok(false)` if the online target drive already had zero residue files, or `Err`
+    /// if the target node/drive is missing, offline, or `remove_file` fails.
+    pub async fn cleanup_absent_target_residue(
+        &self,
+        cluster: &SimCluster,
+        entry: &ListedReplacementEntry,
+        fully_absent: bool,
+        quorum_meta: Option<&XlMeta>,
+    ) -> Result<bool, String> {
+        let Some(disk) = cluster
+            .nodes
+            .get(&self.node_id)
+            .and_then(|env| env.disks.get(self.drive_idx))
+        else {
+            return Err(format!(
+                "replacement target drive {}:{} missing",
+                self.node_id, self.drive_idx
+            ));
+        };
+        if disk.is_offline() {
+            return Err(format!(
+                "replacement target drive {}:{} is offline",
+                self.node_id, self.drive_idx
+            ));
+        }
+
+        let prefix = format!("{}/{}/", entry.bucket, entry.key);
+        let meta_path = format!("{prefix}xl.meta");
+        let paths: Vec<String> = disk
+            .all_files()
+            .into_iter()
+            .filter(|p| {
+                if !p.starts_with(&prefix) {
+                    return false;
+                }
+                if fully_absent {
+                    return true;
+                }
+                if p == &meta_path {
+                    // Keep `xl.meta` only if it matches the authoritative quorum metadata
+                    // (e.g. a committed delete marker or superseding live generation); remove
+                    // stale/corrupt `xl.meta` residue otherwise.
+                    let matches_quorum = quorum_meta.is_some_and(|qm| {
+                        disk.read_durable_file_sync(&meta_path)
+                            .and_then(|raw| serde_json::from_slice::<XlMeta>(&raw).ok())
+                            .is_some_and(|dm| {
+                                dm.generation == qm.generation
+                                    && dm.version_id == qm.version_id
+                                    && dm.is_delete_marker == qm.is_delete_marker
+                            })
+                    });
+                    return !matches_quorum;
+                }
+                if let Some(vid) = &entry.version_id {
+                    p.starts_with(&format!("{prefix}{vid}/"))
+                } else {
+                    // Unversioned (`version_id: None`) entry superseded by a delete marker on
+                    // quorum: every data/version shard file under `{bucket}/{key}/` is stale residue.
+                    true
+                }
+            })
+            .collect();
+
+        let mut removed_any = false;
+        for p in paths {
+            match disk.remove_file(&p).await {
+                Ok(()) => removed_any = true,
+                Err(DiskError::NotFound(_)) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed removing absent target residue '{p}' on {}:{}: {e}",
+                        self.node_id, self.drive_idx
+                    ));
+                }
+            }
+        }
+        Ok(removed_any)
+    }
+
+    fn record_uncommitted(
+        &mut self,
+        entry: ListedReplacementEntry,
+        err_msg: String,
+        remaining: &mut Vec<ListedReplacementEntry>,
+        pass_receipts: &mut Vec<ReplacementRepairReceipt>,
+    ) {
+        self.transient_skips += 1;
+        let receipt = ReplacementRepairReceipt {
+            bucket: entry.bucket.clone(),
+            key: entry.key.clone(),
+            version_id: entry.version_id.clone(),
+            disposition: ReplacementHealDisposition::TargetUncommitted,
+            removed: false,
+            error: Some(err_msg),
+        };
+        pass_receipts.push(receipt.clone());
+        self.receipts.push(receipt);
+        remaining.push(entry);
+    }
+
+    /// Execute one per-object repair pass over `pending_entries`.
+    pub async fn run_rebuild_pass(
+        &mut self,
+        cluster: &SimCluster,
+        coord: &str,
+    ) -> Vec<ReplacementRepairReceipt> {
+        if !self.healing || self.retry_exhausted {
+            return Vec::new();
+        }
+        self.attempts += 1;
+        let entries = std::mem::take(&mut self.pending_entries);
+        let mut remaining = Vec::new();
+        let mut pass_receipts = Vec::new();
+
+        for entry in entries {
+            let expected_identity = HealObjectIdentity {
+                bucket: entry.bucket.clone(),
+                key: entry.key.clone(),
+                version_id: entry.version_id.clone(),
+                bucket_incarnation_id: self.expected_incarnation_for(&entry.bucket),
+                pool_index: Some(self.pool_index),
+                set_index: Some(self.set_index),
+            };
+
+            let heal_res = cluster
+                .heal_object_locked(coord, &entry.bucket, &entry.key)
+                .await;
+            if let Err(err) = heal_res {
+                self.record_uncommitted(entry, err.to_string(), &mut remaining, &mut pass_receipts);
+                continue;
+            }
+
+            let inspect_res = cluster
+                .inspect_object_state(coord, &entry.bucket, &entry.key)
+                .await;
+
+            match inspect_res {
+                Ok(None) => {
+                    let storage_receipt = self
+                        .storage_receipt_for(&entry, HealObjectDisposition::AuthoritativelyAbsent);
+                    let verified_absent = storage_receipt.as_ref().is_some_and(|r| {
+                        r.disposition == HealObjectDisposition::AuthoritativelyAbsent
+                            && r.verified_for(&expected_identity)
+                    });
+                    if !verified_absent {
+                        self.record_uncommitted(
+                            entry,
+                            "unverified or mismatched AuthoritativelyAbsent heal receipt"
+                                .to_string(),
+                            &mut remaining,
+                            &mut pass_receipts,
+                        );
+                        continue;
+                    }
+                    match self
+                        .cleanup_absent_target_residue(cluster, &entry, true, None)
+                        .await
+                    {
+                        Ok(removed) => {
+                            self.absent_settled += 1;
+                            let receipt = ReplacementRepairReceipt {
+                                bucket: entry.bucket,
+                                key: entry.key,
+                                version_id: entry.version_id,
+                                disposition: ReplacementHealDisposition::AuthoritativelyAbsent,
+                                removed,
+                                error: None,
+                            };
+                            pass_receipts.push(receipt.clone());
+                            self.receipts.push(receipt);
+                        }
+                        Err(err) => {
+                            self.record_uncommitted(entry, err, &mut remaining, &mut pass_receipts);
+                        }
+                    }
+                }
+                Ok(Some(quorum_meta))
+                    if quorum_meta.is_delete_marker
+                        || entry
+                            .version_id
+                            .as_ref()
+                            .is_some_and(|listed_vid| listed_vid != &quorum_meta.version_id) =>
+                {
+                    let storage_receipt = self
+                        .storage_receipt_for(&entry, HealObjectDisposition::AuthoritativelyAbsent);
+                    let verified_absent = storage_receipt.as_ref().is_some_and(|r| {
+                        r.disposition == HealObjectDisposition::AuthoritativelyAbsent
+                            && r.verified_for(&expected_identity)
+                    });
+                    if !verified_absent {
+                        self.record_uncommitted(
+                            entry,
+                            "unverified or mismatched AuthoritativelyAbsent heal receipt"
+                                .to_string(),
+                            &mut remaining,
+                            &mut pass_receipts,
+                        );
+                        continue;
+                    }
+                    match self
+                        .cleanup_absent_target_residue(cluster, &entry, false, Some(&quorum_meta))
+                        .await
+                    {
+                        Ok(removed) => {
+                            self.absent_settled += 1;
+                            let receipt = ReplacementRepairReceipt {
+                                bucket: entry.bucket,
+                                key: entry.key,
+                                version_id: entry.version_id,
+                                disposition: ReplacementHealDisposition::AuthoritativelyAbsent,
+                                removed,
+                                error: None,
+                            };
+                            pass_receipts.push(receipt.clone());
+                            self.receipts.push(receipt);
+                        }
+                        Err(err) => {
+                            self.record_uncommitted(entry, err, &mut remaining, &mut pass_receipts);
+                        }
+                    }
+                }
+                Ok(Some(quorum_meta)) => {
+                    let storage_receipt =
+                        self.storage_receipt_for(&entry, HealObjectDisposition::Repaired);
+                    let receipt_ok = storage_receipt
+                        .as_ref()
+                        .is_some_and(|r| r.verified_for(&expected_identity));
+                    let target_ok = receipt_ok
+                        && self
+                            .target_has_committed_live_shard(
+                                cluster,
+                                &entry.bucket,
+                                &entry.key,
+                                &quorum_meta,
+                            )
+                            .await;
+                    if target_ok {
+                        self.healed_objects += 1;
+                        let receipt = ReplacementRepairReceipt {
+                            bucket: entry.bucket,
+                            key: entry.key,
+                            version_id: entry.version_id,
+                            disposition: ReplacementHealDisposition::TargetOk,
+                            removed: false,
+                            error: None,
+                        };
+                        pass_receipts.push(receipt.clone());
+                        self.receipts.push(receipt);
+                    } else {
+                        self.record_uncommitted(
+                            entry,
+                            "repair verified without target shard ok".to_string(),
+                            &mut remaining,
+                            &mut pass_receipts,
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.record_uncommitted(
+                        entry,
+                        e.to_string(),
+                        &mut remaining,
+                        &mut pass_receipts,
+                    );
+                }
+            }
+        }
+
+        self.pending_entries = remaining;
+        if self.pending_entries.is_empty() {
+            self.healing = false;
+        } else if self.attempts >= self.max_retries {
+            self.retry_exhausted = true;
+        }
+        pass_receipts
+    }
 }
 
 fn hex_prefix(bytes: &[u8; 32]) -> String {
@@ -3705,5 +4842,1128 @@ mod tests {
                 .any(|v| v.invariant == "inv6_anti_vacuity"),
             "idle scanner MUST trip inv6_anti_vacuity"
         );
+    }
+
+    fn build_unit_test_scanner(seed: u64) -> (SimClock, Arc<SimCluster>, SimDataScanner) {
+        let clock = SimClock::new().with_auto_advance(true);
+        let topo = TopologyKind::ThreeByTwo.spec();
+        let cfg = ClusterSimConfig {
+            auto_advance_clock: true,
+            disk_perf: None,
+            buggify_prob: 0.0,
+        };
+        let site_a = Arc::new(SimCluster::new_with_shared_clock(
+            topo,
+            seed,
+            clock.clone(),
+            cfg.clone(),
+        ));
+        let site_b = Arc::new(SimCluster::new_with_shared_clock(
+            topo,
+            seed + 1,
+            clock.clone(),
+            cfg,
+        ));
+        let mut remote_tiers = BTreeMap::new();
+        remote_tiers.insert(
+            "COLD".to_string(),
+            SimRemoteTier::new("COLD", SimRng::from_seed(seed + 2)),
+        );
+        remote_tiers.insert(
+            "COLD-2".to_string(),
+            SimRemoteTier::new("COLD-2", SimRng::from_seed(seed + 3)),
+        );
+        let probes = ProbeRegistry::new();
+        let pacing = SimPacingController::new(
+            clock.clone(),
+            SimScannerSpeed::Fast,
+            true,
+            None,
+            SimWorkloadAdmission::default(),
+        );
+        let scanner = SimDataScanner::new(
+            Arc::clone(&site_a),
+            site_b,
+            BTreeMap::new(),
+            remote_tiers,
+            clock.clone(),
+            SimRng::from_seed(seed + 4),
+            pacing,
+            probes,
+        );
+        (clock, site_a, scanner)
+    }
+
+    #[tokio::test]
+    async fn settled_cold_tier_stub_fast_skips_under_transition_only_and_disabled_exp_rules() {
+        let (clock, _site_a, mut scanner) = build_unit_test_scanner(9932);
+        scanner.ilm_rules.insert(
+            "bkt-trans-only".to_string(),
+            vec![
+                IlmRule {
+                    id: "to-cold".to_string(),
+                    prefix: "arch/".to_string(),
+                    required_tags: BTreeMap::new(),
+                    expire_after_secs: None,
+                    transition_after_secs: Some(5),
+                    transition_tier: Some("COLD".to_string()),
+                    min_size_bytes: None,
+                },
+                // A Disabled expiration rule must be ignored by `has_only_transition_actions`
+                // (`crates/lifecycle/src/evaluator.rs:915-920`).
+                IlmRule {
+                    id: "disabled-exp".to_string(),
+                    prefix: "arch/".to_string(),
+                    required_tags: BTreeMap::new(),
+                    expire_after_secs: Some(1),
+                    transition_after_secs: None,
+                    transition_tier: None,
+                    min_size_bytes: None,
+                },
+            ],
+        );
+        scanner.ilm_rule_options.insert(
+            ("bkt-trans-only".to_string(), "disabled-exp".to_string()),
+            IlmRuleOptions {
+                disabled: true,
+                ..Default::default()
+            },
+        );
+        scanner
+            .ilm_rules
+            .insert("bkt-empty-rules".to_string(), Vec::new());
+
+        scanner
+            .fg_put_object(
+                false,
+                "bkt-trans-only",
+                "arch/settled",
+                b"cold-tier-payload",
+                BTreeMap::new(),
+                None,
+                0,
+                false,
+            )
+            .await
+            .expect("seed transitioned object");
+        scanner
+            .fg_put_object(
+                false,
+                "bkt-unconfigured",
+                "plain/obj",
+                b"unconfigured-payload",
+                BTreeMap::new(),
+                None,
+                0,
+                false,
+            )
+            .await
+            .expect("seed unconfigured bucket object");
+        scanner
+            .fg_put_object(
+                false,
+                "bkt-empty-rules",
+                "plain/empty",
+                b"empty-rules-payload",
+                BTreeMap::new(),
+                None,
+                0,
+                false,
+            )
+            .await
+            .expect("seed empty-rules bucket object");
+
+        // Cycle 1: transitions `arch/settled` to `TransitionStatus::Complete` cold-tier stub.
+        clock.advance(Duration::from_secs(10));
+        let mut trace = Vec::new();
+        scanner.run_cycle(&mut trace).await;
+
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 1);
+        assert_eq!(scanner.summary.sources["lifecycle"].executed, 1);
+        assert_eq!(scanner.summary.sources["lifecycle"].skipped, 0);
+        let obj = &scanner.objects_a["bkt-trans-only/arch/settled"];
+        assert!(!obj.deleted, "disabled expiration rule must not expire");
+        assert_eq!(
+            obj.tier_stub.as_ref().map(|s| s.transition_status),
+            Some(TransitionStatus::Complete)
+        );
+        assert!(scanner.skips_already_transitioned("bkt-trans-only", obj));
+
+        // Repeated cycles on the settled Complete stub exhibit zero `lifecycle.checked` growth.
+        for expected_skips in 1..=3u64 {
+            clock.advance(Duration::from_secs(10));
+            scanner.run_cycle(&mut trace).await;
+            assert_eq!(
+                scanner.summary.sources["lifecycle"].checked, 1,
+                "repeated cycle {expected_skips} must not increment lifecycle.checked"
+            );
+            assert_eq!(
+                scanner.summary.sources["lifecycle"].skipped, expected_skips,
+                "repeated cycle {expected_skips} must increment lifecycle.skipped"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_stub_re_evaluates_on_pending_restore_hourly_and_expiry_without_unelapsed_stamping()
+     {
+        let (clock, _site_a, mut scanner) = build_unit_test_scanner(19932);
+        // Start with an unelapsed transition rule (120s) + missing tier to prove we NEVER
+        // stamp or permanently fast-skip unelapsed / missing-tier transitions.
+        scanner.ilm_rules.insert(
+            "bkt-inval".to_string(),
+            vec![IlmRule {
+                id: "to-missing-later".to_string(),
+                prefix: "arch/".to_string(),
+                required_tags: BTreeMap::new(),
+                expire_after_secs: None,
+                transition_after_secs: Some(120),
+                transition_tier: Some("LATE-TIER".to_string()),
+                min_size_bytes: None,
+            }],
+        );
+        scanner
+            .fg_put_object(
+                false,
+                "bkt-inval",
+                "arch/item",
+                b"cold-invalidation-payload",
+                BTreeMap::new(),
+                None,
+                0,
+                false,
+            )
+            .await
+            .expect("seed");
+
+        let mut trace = Vec::new();
+        // Cycle 1: age=10s < 120s -> evaluated, not transitioned, NOT fast-skipped next cycle.
+        clock.advance(Duration::from_secs(10));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 1);
+        assert_eq!(scanner.summary.sources["lifecycle"].skipped, 0);
+        assert!(scanner.objects_a["bkt-inval/arch/item"].tier_stub.is_none());
+
+        // Cycle 2: age=130s >= 120s, but `LATE-TIER` is not yet registered -> still evaluated
+        // (not prematurely fast-skipped).
+        clock.advance(Duration::from_secs(120));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 2);
+        assert_eq!(scanner.summary.sources["lifecycle"].skipped, 0);
+        assert!(scanner.objects_a["bkt-inval/arch/item"].tier_stub.is_none());
+
+        // Register `LATE-TIER` -> Cycle 3 transitions cleanly to `TransitionStatus::Complete`.
+        scanner.remote_tiers.insert(
+            "LATE-TIER".to_string(),
+            SimRemoteTier::new("LATE-TIER", SimRng::from_seed(19933)),
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 3);
+        assert_eq!(
+            scanner.objects_a["bkt-inval/arch/item"]
+                .tier_stub
+                .as_ref()
+                .map(|s| (s.tier_name.as_str(), s.transition_status)),
+            Some(("LATE-TIER", TransitionStatus::Complete))
+        );
+
+        // Cycle 4: settled Complete stub fast-skips cleanly (`checked` stays 3, `skipped` -> 1).
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 3);
+        assert_eq!(scanner.summary.sources["lifecycle"].skipped, 1);
+
+        // 1. `TransitionStatus::Pending` must NOT fast-skip (and transitions back to `Complete`).
+        scanner
+            .objects_a
+            .get_mut("bkt-inval/arch/item")
+            .unwrap()
+            .tier_stub
+            .as_mut()
+            .unwrap()
+            .transition_status = TransitionStatus::Pending;
+        assert!(
+            !scanner
+                .skips_already_transitioned("bkt-inval", &scanner.objects_a["bkt-inval/arch/item"])
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 4);
+        assert_eq!(
+            scanner.objects_a["bkt-inval/arch/item"]
+                .tier_stub
+                .as_ref()
+                .map(|s| s.transition_status),
+            Some(TransitionStatus::Complete)
+        );
+
+        // 2. Changing transition tier on an already-Complete object under transition-only rules
+        //    still fast-skips and never re-transitions (`evaluator.rs:217-222`).
+        scanner.ilm_rules.insert(
+            "bkt-inval".to_string(),
+            vec![IlmRule {
+                id: "to-cold-2".to_string(),
+                prefix: "arch/".to_string(),
+                required_tags: BTreeMap::new(),
+                expire_after_secs: None,
+                transition_after_secs: Some(5),
+                transition_tier: Some("COLD-2".to_string()),
+                min_size_bytes: None,
+            }],
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 4);
+        assert_eq!(scanner.summary.sources["lifecycle"].skipped, 2);
+        assert_eq!(
+            scanner.objects_a["bkt-inval/arch/item"]
+                .tier_stub
+                .as_ref()
+                .map(|s| s.tier_name.as_str()),
+            Some("LATE-TIER")
+        );
+
+        // 3. `restore_ongoing` and `restore_expires_ns` disable fast-skip until restore expires.
+        scanner
+            .objects_a
+            .get_mut("bkt-inval/arch/item")
+            .unwrap()
+            .restore_ongoing = true;
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 5);
+
+        let now_ns = clock.now_instant().0;
+        {
+            let obj = scanner.objects_a.get_mut("bkt-inval/arch/item").unwrap();
+            obj.restore_ongoing = false;
+            obj.restore_expires_ns = Some(now_ns + 10_000_000_000);
+        }
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 6);
+
+        // Restore expires -> cleaned up on evaluation (`restore_expires_ns = None`), then fast-skips!
+        clock.advance(Duration::from_secs(10));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 7);
+        assert!(
+            scanner.objects_a["bkt-inval/arch/item"]
+                .restore_expires_ns
+                .is_none()
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 7);
+        assert_eq!(scanner.summary.sources["lifecycle"].skipped, 3);
+
+        // 4. Active `del_marker_expiration`, `noncurrent_expire_after_secs`, and `hourly_lifecycle`
+        //    all force `skips_already_transitioned == false`.
+        scanner.ilm_rule_options.insert(
+            ("bkt-inval".to_string(), "to-cold-2".to_string()),
+            IlmRuleOptions {
+                del_marker_expiration: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !scanner
+                .skips_already_transitioned("bkt-inval", &scanner.objects_a["bkt-inval/arch/item"])
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 8);
+
+        scanner.ilm_rule_options.insert(
+            ("bkt-inval".to_string(), "to-cold-2".to_string()),
+            IlmRuleOptions {
+                noncurrent_expire_after_secs: Some(30),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !scanner
+                .skips_already_transitioned("bkt-inval", &scanner.objects_a["bkt-inval/arch/item"])
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 9);
+        scanner.ilm_rule_options.clear();
+
+        // Hourly lifecycle (`hourly_lifecycle.is_some()`) disables fast-skip and expires when due.
+        scanner.hourly_lifecycle.insert(
+            "bkt-inval".to_string(),
+            HourlyLifecyclePolicy {
+                revision: 1,
+                expire_after_secs: Some(10_000),
+            },
+        );
+        assert!(
+            !scanner
+                .skips_already_transitioned("bkt-inval", &scanner.objects_a["bkt-inval/arch/item"])
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 10);
+        assert!(!scanner.objects_a["bkt-inval/arch/item"].deleted);
+        scanner.hourly_lifecycle.clear();
+
+        // 5. Active expiration rule disables fast-skip and expires the settled transitioned object.
+        scanner.ilm_rules.insert(
+            "bkt-inval".to_string(),
+            vec![IlmRule {
+                id: "exp-now".to_string(),
+                prefix: "arch/".to_string(),
+                required_tags: BTreeMap::new(),
+                expire_after_secs: Some(10),
+                transition_after_secs: None,
+                transition_tier: None,
+                min_size_bytes: None,
+            }],
+        );
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(scanner.summary.sources["lifecycle"].checked, 11);
+        assert!(scanner.objects_a["bkt-inval/arch/item"].deleted);
+    }
+
+    #[tokio::test]
+    async fn settled_noncurrent_stub_fast_skips_while_counting_newer_noncurrent_versions_with_negative_control()
+     {
+        let (clock, _site_a, mut scanner) = build_unit_test_scanner(29932);
+        scanner.ilm_rules.insert(
+            "bkt-nc".to_string(),
+            vec![IlmRule {
+                id: "nc-trans".to_string(),
+                prefix: "logs/".to_string(),
+                required_tags: BTreeMap::new(),
+                expire_after_secs: None,
+                transition_after_secs: Some(5),
+                transition_tier: Some("COLD".to_string()),
+                min_size_bytes: None,
+            }],
+        );
+        scanner.ilm_rule_options.insert(
+            ("bkt-nc".to_string(), "nc-trans".to_string()),
+            IlmRuleOptions {
+                noncurrent_transition_after_secs: Some(5),
+                noncurrent_transition_tier: Some("COLD".to_string()),
+                newer_noncurrent_versions: Some(1),
+                ..Default::default()
+            },
+        );
+
+        let latest = scanner
+            .fg_put_object(
+                false,
+                "bkt-nc",
+                "logs/object",
+                b"latest-payload",
+                BTreeMap::new(),
+                None,
+                0,
+                false,
+            )
+            .await
+            .expect("seed latest");
+        // Mark `latest` already `TransitionStatus::Complete` and attach two noncurrent versions:
+        // `skipped_newer` (already `Complete`) and `older` (not yet transitioned).
+        let full = "bkt-nc/logs/object".to_string();
+        scanner.objects_a.get_mut(&full).unwrap().tier_stub = Some(TierStub {
+            tier_name: "COLD".to_string(),
+            remote_key: format!("bkt-nc/logs/object/{}", latest.version_id),
+            payload_sha256: latest.payload_sha256.clone(),
+            generation: latest.generation,
+            transition_status: TransitionStatus::Complete,
+        });
+        scanner
+            .remote_tiers
+            .get("COLD")
+            .unwrap()
+            .put_remote(
+                &format!("bkt-nc/logs/object/{}", latest.version_id),
+                Bytes::from_static(b"latest-payload"),
+            )
+            .await
+            .unwrap();
+
+        let mut skipped_newer = latest.clone();
+        skipped_newer.version_id = "ver-nc-newer".to_string();
+        skipped_newer.is_noncurrent = true;
+        skipped_newer.tier_stub = Some(TierStub {
+            tier_name: "COLD".to_string(),
+            remote_key: "bkt-nc/logs/object/ver-nc-newer".to_string(),
+            payload_sha256: latest.payload_sha256.clone(),
+            generation: 1,
+            transition_status: TransitionStatus::Complete,
+        });
+        let mut older = latest.clone();
+        older.version_id = "ver-nc-older".to_string();
+        older.is_noncurrent = true;
+        older.tier_stub = None;
+
+        // Negative control first: if the newer noncurrent version is absent/deleted (not counted
+        // toward `newer_noncurrent_versions`), `older` sees `0 < 1` and MUST NOT transition.
+        let mut deleted_newer = skipped_newer.clone();
+        deleted_newer.deleted = true;
+        scanner
+            .noncurrent_versions_a
+            .insert(full.clone(), vec![deleted_newer, older.clone()]);
+
+        clock.advance(Duration::from_secs(10));
+        let mut trace = Vec::new();
+        scanner.run_cycle(&mut trace).await;
+        assert!(
+            scanner.noncurrent_versions_a[&full][1].tier_stub.is_none(),
+            "negative control: without a counted newer noncurrent version, older version must not transition"
+        );
+
+        // Positive proof (`evaluator_counts_a_skipped_transitioned_version_as_a_newer_version`):
+        // `latest` and `skipped_newer` BOTH fast-skip, AND `skipped_newer` increments
+        // `newer_noncurrent_versions` to 1 so `older` transitions to `COLD`!
+        assert!(scanner.skips_already_transitioned("bkt-nc", &scanner.objects_a[&full]));
+        assert!(scanner.skips_already_transitioned("bkt-nc", &skipped_newer));
+        assert!(!scanner.skips_already_transitioned("bkt-nc", &older));
+        scanner
+            .noncurrent_versions_a
+            .insert(full.clone(), vec![skipped_newer, older]);
+
+        let checked_before = scanner.summary.sources["lifecycle"].checked;
+        let skipped_before = scanner.summary.sources["lifecycle"].skipped;
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+
+        assert_eq!(
+            scanner.summary.sources["lifecycle"].checked - checked_before,
+            1,
+            "only `older` should be evaluated; `latest` and `skipped_newer` must fast-skip"
+        );
+        assert_eq!(
+            scanner.summary.sources["lifecycle"].skipped - skipped_before,
+            2,
+            "`latest` and `skipped_newer` must both record fast-skips"
+        );
+        assert_eq!(
+            scanner.noncurrent_versions_a[&full][1]
+                .tier_stub
+                .as_ref()
+                .map(|s| (s.tier_name.as_str(), s.transition_status)),
+            Some(("COLD", TransitionStatus::Complete)),
+            "fast-skipped newer noncurrent version must still satisfy NewerNoncurrentVersions=1"
+        );
+
+        // Next cycle: all 3 versions (`latest`, `skipped_newer`, `older`) are settled and fast-skip!
+        let checked_settled = scanner.summary.sources["lifecycle"].checked;
+        let skipped_settled = scanner.summary.sources["lifecycle"].skipped;
+        clock.advance(Duration::from_secs(5));
+        scanner.run_cycle(&mut trace).await;
+        assert_eq!(
+            scanner.summary.sources["lifecycle"].checked,
+            checked_settled
+        );
+        assert_eq!(
+            scanner.summary.sources["lifecycle"].skipped - skipped_settled,
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_heal_deleted_unversioned_delete_marker_and_versioned_objects_settle_once()
+    {
+        let clock = SimClock::new().with_auto_advance(true);
+        let topo = TopologyKind::FourByFour.spec();
+        let cluster = SimCluster::new_with_shared_clock(
+            topo,
+            9918,
+            clock,
+            ClusterSimConfig {
+                auto_advance_clock: true,
+                disk_perf: None,
+                buggify_prob: 0.0,
+            },
+        );
+        let nodes = topo.node_ids();
+        let coord = nodes[0].clone();
+
+        let _unv = cluster
+            .put_object(
+                &coord,
+                "bkt-9918",
+                "unv/item",
+                b"unversioned-payload",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put unversioned");
+        let unv_dm = cluster
+            .put_object(
+                &coord,
+                "bkt-9918",
+                "unv-dm/item",
+                b"unversioned-dm-payload",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put unversioned dm");
+        let ver = cluster
+            .put_object(
+                &coord,
+                "bkt-9918",
+                "ver/item",
+                b"versioned-payload",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put versioned");
+        let _live = cluster
+            .put_object(
+                &coord,
+                "bkt-9918",
+                "live/item",
+                b"live-payload",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put live");
+
+        // Wipe replacement drive (last slot) and record heal listing prior to deletes.
+        let slots = cluster.drive_slots();
+        let (wipe_node, wipe_drive, _) = slots[slots.len() - 1].clone();
+        cluster.wipe_drive(&wipe_node, wipe_drive);
+
+        // Plant stale target residue for both `unv-dm/item` (`version_id: None` + delete marker)
+        // and `ver/item` (`version_id: Some(vid)`) while leaving `unv/item` empty on disk.
+        let stale_unv_dm_path = format!("bkt-9918/unv-dm/item/{}/part.1", unv_dm.version_id);
+        let stale_ver_path = format!("bkt-9918/ver/item/{}/part.1", ver.version_id);
+        cluster.nodes[&wipe_node].disks[wipe_drive]
+            .write_file(
+                &stale_unv_dm_path,
+                Bytes::from_static(b"stale-unv-dm-shard"),
+            )
+            .await
+            .expect("seed stale unv-dm shard");
+        cluster.nodes[&wipe_node].disks[wipe_drive]
+            .write_file(&stale_ver_path, Bytes::from_static(b"stale-version-shard"))
+            .await
+            .expect("seed stale version shard");
+
+        let listed = vec![
+            ListedReplacementEntry {
+                bucket: "bkt-9918".to_string(),
+                key: "unv/item".to_string(),
+                version_id: None,
+            },
+            ListedReplacementEntry {
+                bucket: "bkt-9918".to_string(),
+                key: "unv-dm/item".to_string(),
+                version_id: None,
+            },
+            ListedReplacementEntry {
+                bucket: "bkt-9918".to_string(),
+                key: "ver/item".to_string(),
+                version_id: Some(ver.version_id.clone()),
+            },
+            ListedReplacementEntry {
+                bucket: "bkt-9918".to_string(),
+                key: "live/item".to_string(),
+                version_id: None,
+            },
+        ];
+
+        // Delete unversioned (absence + delete marker) and versioned objects on quorum while
+        // the replacement drive is temporarily offline so stale target residue genuinely
+        // survives until `run_rebuild_pass` cleans it up!
+        cluster.set_drive_offline(&wipe_node, wipe_drive, true);
+        cluster
+            .delete_object_unversioned_absence(&coord, "bkt-9918", "unv/item")
+            .await
+            .expect("delete unversioned");
+        cluster
+            .delete_object(&coord, "bkt-9918", "unv-dm/item")
+            .await
+            .expect("delete unversioned with marker");
+        cluster
+            .delete_object(&coord, "bkt-9918", "ver/item")
+            .await
+            .expect("delete versioned");
+        cluster.set_drive_offline(&wipe_node, wipe_drive, false);
+        assert!(
+            cluster.nodes[&wipe_node].disks[wipe_drive]
+                .read_file(&stale_unv_dm_path)
+                .await
+                .is_ok()
+        );
+        assert!(
+            cluster.nodes[&wipe_node].disks[wipe_drive]
+                .read_file(&stale_ver_path)
+                .await
+                .is_ok()
+        );
+
+        let mut heal = SimReplacementDriveHeal::new(&wipe_node, wipe_drive, listed);
+        assert!(heal.healing);
+
+        let receipts = heal.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(receipts.len(), 4);
+        assert_eq!(
+            receipts[0].disposition,
+            ReplacementHealDisposition::AuthoritativelyAbsent
+        );
+        assert!(
+            !receipts[0].removed,
+            "freshly wiped drive with zero residue must report removed=false"
+        );
+        assert_eq!(receipts[0].error, None);
+
+        assert_eq!(
+            receipts[1].disposition,
+            ReplacementHealDisposition::AuthoritativelyAbsent
+        );
+        assert!(
+            receipts[1].removed,
+            "unversioned delete-marker entry with stale shard residue must clean up and report removed=true"
+        );
+        assert_eq!(receipts[1].error, None);
+        assert!(
+            cluster.nodes[&wipe_node].disks[wipe_drive]
+                .read_file(&stale_unv_dm_path)
+                .await
+                .is_err()
+        );
+        assert!(
+            cluster.nodes[&wipe_node].disks[wipe_drive]
+                .read_file("bkt-9918/unv-dm/item/xl.meta")
+                .await
+                .is_ok(),
+            "authoritative delete-marker xl.meta must remain intact"
+        );
+
+        assert_eq!(
+            receipts[2].disposition,
+            ReplacementHealDisposition::AuthoritativelyAbsent
+        );
+        assert!(receipts[2].removed);
+        assert_eq!(receipts[2].error, None);
+        assert!(
+            cluster.nodes[&wipe_node].disks[wipe_drive]
+                .read_file(&stale_ver_path)
+                .await
+                .is_err(),
+            "post-cleanup must remove stale version residue on replacement drive"
+        );
+
+        assert_eq!(
+            receipts[3].disposition,
+            ReplacementHealDisposition::TargetOk
+        );
+        assert_eq!(receipts[3].error, None);
+
+        assert_eq!(heal.transient_skips, 0);
+        assert!(!heal.retry_exhausted);
+        assert_eq!(heal.attempts, 1);
+        assert_eq!(heal.absent_settled, 3);
+        assert_eq!(heal.healed_objects, 1);
+        assert!(
+            !heal.healing,
+            "replacement drive must clear healing=true once absent and live entries settle"
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_control_replacement_heal_rejects_unverified_and_mismatched_absence_receipts()
+    {
+        let clock = SimClock::new().with_auto_advance(true);
+        let topo = TopologyKind::FourByFour.spec();
+        let cluster = SimCluster::new_with_shared_clock(
+            topo,
+            29918,
+            clock,
+            ClusterSimConfig {
+                auto_advance_clock: true,
+                disk_perf: None,
+                buggify_prob: 0.0,
+            },
+        );
+        let coord = topo.node_ids()[0].clone();
+        let put = cluster
+            .put_object(
+                &coord,
+                "bkt-9996",
+                "deleted-after-listing",
+                b"payload",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put");
+        let slots = cluster.drive_slots();
+        let (wipe_node, wipe_drive, _) = slots[slots.len() - 1].clone();
+        cluster.wipe_drive(&wipe_node, wipe_drive);
+        cluster
+            .delete_object(&coord, "bkt-9996", "deleted-after-listing")
+            .await
+            .expect("delete");
+
+        let valid_id = HealObjectIdentity {
+            bucket: "bkt-9996".to_string(),
+            key: "deleted-after-listing".to_string(),
+            version_id: Some(put.version_id.clone()),
+            bucket_incarnation_id: Some("incarn-bkt-9996".to_string()),
+            pool_index: Some(0),
+            set_index: Some(0),
+        };
+        let cases: Vec<(&str, Option<HealObjectReceipt>, Option<String>)> = vec![
+            ("missing receipt", None, Some("incarn-bkt-9996".to_string())),
+            (
+                "non-absent Repaired disposition",
+                Some(HealObjectReceipt {
+                    identity: valid_id.clone(),
+                    disposition: HealObjectDisposition::Repaired,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+            (
+                "Unknown disposition",
+                Some(HealObjectReceipt {
+                    identity: valid_id.clone(),
+                    disposition: HealObjectDisposition::Unknown,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+            (
+                "mismatched bucket",
+                Some(HealObjectReceipt {
+                    identity: HealObjectIdentity {
+                        bucket: "other-bucket".to_string(),
+                        ..valid_id.clone()
+                    },
+                    disposition: HealObjectDisposition::AuthoritativelyAbsent,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+            (
+                "mismatched key",
+                Some(HealObjectReceipt {
+                    identity: HealObjectIdentity {
+                        key: "other-key".to_string(),
+                        ..valid_id.clone()
+                    },
+                    disposition: HealObjectDisposition::AuthoritativelyAbsent,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+            (
+                "mismatched version_id",
+                Some(HealObjectReceipt {
+                    identity: HealObjectIdentity {
+                        version_id: Some("other-version".to_string()),
+                        ..valid_id.clone()
+                    },
+                    disposition: HealObjectDisposition::AuthoritativelyAbsent,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+            (
+                "mismatched bucket_incarnation_id",
+                Some(HealObjectReceipt {
+                    identity: HealObjectIdentity {
+                        bucket_incarnation_id: Some("recreated-bucket-incarn".to_string()),
+                        ..valid_id.clone()
+                    },
+                    disposition: HealObjectDisposition::AuthoritativelyAbsent,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+            (
+                "unresolved None bucket_incarnation_id",
+                Some(HealObjectReceipt {
+                    identity: HealObjectIdentity {
+                        bucket_incarnation_id: None,
+                        ..valid_id.clone()
+                    },
+                    disposition: HealObjectDisposition::AuthoritativelyAbsent,
+                }),
+                None,
+            ),
+            (
+                "mismatched pool_index",
+                Some(HealObjectReceipt {
+                    identity: HealObjectIdentity {
+                        pool_index: Some(1),
+                        ..valid_id.clone()
+                    },
+                    disposition: HealObjectDisposition::AuthoritativelyAbsent,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+            (
+                "mismatched set_index",
+                Some(HealObjectReceipt {
+                    identity: HealObjectIdentity {
+                        set_index: Some(2),
+                        ..valid_id
+                    },
+                    disposition: HealObjectDisposition::AuthoritativelyAbsent,
+                }),
+                Some("incarn-bkt-9996".to_string()),
+            ),
+        ];
+
+        for (case_label, bad_receipt, expected_incarn) in cases {
+            let mut heal = SimReplacementDriveHeal::new(
+                &wipe_node,
+                wipe_drive,
+                vec![ListedReplacementEntry {
+                    bucket: "bkt-9996".to_string(),
+                    key: "deleted-after-listing".to_string(),
+                    version_id: Some(put.version_id.clone()),
+                }],
+            );
+            heal.set_expected_bucket_incarnation("bkt-9996", expected_incarn);
+            heal.inject_receipt_override(
+                "bkt-9996",
+                "deleted-after-listing",
+                Some(put.version_id.clone()),
+                bad_receipt,
+            );
+            for attempt in 1..=3u32 {
+                let receipts = heal.run_rebuild_pass(&cluster, &coord).await;
+                assert_eq!(receipts.len(), 1, "{case_label}");
+                assert_eq!(
+                    receipts[0].disposition,
+                    ReplacementHealDisposition::TargetUncommitted,
+                    "{case_label} must record TargetUncommitted"
+                );
+                assert!(!receipts[0].removed, "{case_label} must emit removed=false");
+                assert!(receipts[0].error.is_some(), "{case_label} must emit error");
+                assert_eq!(heal.transient_skips, attempt, "{case_label}");
+                assert_eq!(heal.absent_settled, 0, "{case_label}");
+                assert!(heal.healing, "{case_label} must keep healing=true");
+            }
+            assert!(
+                heal.retry_exhausted,
+                "{case_label} must exhaust retries after 3 unverified passes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_control_replacement_heal_absent_cleanup_failures_keep_healing_true_until_recovered()
+     {
+        use rustfs_dst_runtime::disk::DiskFaultConfig;
+
+        let clock = SimClock::new().with_auto_advance(true);
+        let topo = TopologyKind::FourByFour.spec();
+        let cluster = SimCluster::new_with_shared_clock(
+            topo,
+            39918,
+            clock,
+            ClusterSimConfig {
+                auto_advance_clock: true,
+                disk_perf: None,
+                buggify_prob: 0.0,
+            },
+        );
+        let coord = topo.node_ids()[0].clone();
+        cluster
+            .put_object(
+                &coord,
+                "bkt-clean-err",
+                "gone/item",
+                b"payload-before-absence",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put");
+        let slots = cluster.drive_slots();
+        let (wipe_node, wipe_drive, _) = slots[slots.len() - 1].clone();
+        cluster.wipe_drive(&wipe_node, wipe_drive);
+        cluster
+            .delete_object_unversioned_absence(&coord, "bkt-clean-err", "gone/item")
+            .await
+            .expect("delete absence");
+
+        // Plant stale residue on target drive after absence delete to exercise remove_file error.
+        let residue_path = "bkt-clean-err/gone/item/stale-ver/part.1";
+        cluster.nodes[&wipe_node].disks[wipe_drive]
+            .write_file(residue_path, Bytes::from_static(b"stale-residue"))
+            .await
+            .expect("plant residue");
+
+        // 1. Missing node/disk returns Err, removed=false, error=Some, healing=true.
+        let mut missing_disk_heal = SimReplacementDriveHeal::new(
+            "nonexistent-node",
+            99,
+            vec![ListedReplacementEntry {
+                bucket: "bkt-clean-err".to_string(),
+                key: "gone/item".to_string(),
+                version_id: None,
+            }],
+        );
+        let r_missing = missing_disk_heal.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(
+            r_missing[0].disposition,
+            ReplacementHealDisposition::TargetUncommitted
+        );
+        assert!(!r_missing[0].removed);
+        assert!(r_missing[0].error.is_some());
+        assert!(missing_disk_heal.healing);
+
+        // 2. Offline target drive on Attempt 1 -> TargetUncommitted, removed=false, healing=true.
+        cluster.set_drive_offline(&wipe_node, wipe_drive, true);
+        let mut heal = SimReplacementDriveHeal::new(
+            &wipe_node,
+            wipe_drive,
+            vec![ListedReplacementEntry {
+                bucket: "bkt-clean-err".to_string(),
+                key: "gone/item".to_string(),
+                version_id: None,
+            }],
+        );
+        let r1 = heal.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(
+            r1[0].disposition,
+            ReplacementHealDisposition::TargetUncommitted
+        );
+        assert!(!r1[0].removed);
+        assert!(r1[0].error.is_some());
+        assert_eq!(heal.transient_skips, 1);
+        assert!(heal.healing);
+        assert!(!heal.retry_exhausted);
+
+        // 3. Drive online on Attempt 2, but `remove_file` fails with injected I/O error ->
+        //    TargetUncommitted, removed=false, error=Some, healing=true, residue still present.
+        cluster.set_drive_offline(&wipe_node, wipe_drive, false);
+        cluster.nodes[&wipe_node].disks[wipe_drive].set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        let r2 = heal.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(
+            r2[0].disposition,
+            ReplacementHealDisposition::TargetUncommitted
+        );
+        assert!(!r2[0].removed);
+        assert!(r2[0].error.is_some());
+        assert_eq!(heal.transient_skips, 2);
+        assert!(heal.healing);
+        assert!(
+            cluster.nodes[&wipe_node].disks[wipe_drive]
+                .read_file(residue_path)
+                .await
+                .is_ok()
+        );
+
+        // 4. Clear disk fault -> Attempt 3 succeeds, removes residue, emits removed=true,
+        //    error=None, and clears healing=false!
+        cluster.nodes[&wipe_node].disks[wipe_drive].set_faults(DiskFaultConfig::default());
+        let r3 = heal.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(
+            r3[0].disposition,
+            ReplacementHealDisposition::AuthoritativelyAbsent
+        );
+        assert!(r3[0].removed);
+        assert_eq!(r3[0].error, None);
+        assert!(!heal.healing);
+        assert!(!heal.retry_exhausted);
+        assert_eq!(heal.absent_settled, 1);
+        assert!(
+            cluster.nodes[&wipe_node].disks[wipe_drive]
+                .read_file(residue_path)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn replacement_heal_genuinely_uncommitted_target_still_retries_and_exhausts_at_three() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let topo = TopologyKind::FourByFour.spec();
+        let cluster = SimCluster::new_with_shared_clock(
+            topo,
+            19918,
+            clock,
+            ClusterSimConfig {
+                auto_advance_clock: true,
+                disk_perf: None,
+                buggify_prob: 0.0,
+            },
+        );
+        let nodes = topo.node_ids();
+        let coord = nodes[0].clone();
+
+        cluster
+            .put_object(
+                &coord,
+                "bkt-uncommitted",
+                "live/stuck",
+                b"must-commit-to-target",
+                PutConditions::default(),
+            )
+            .await
+            .expect("put live object");
+
+        let slots = cluster.drive_slots();
+        let (wipe_node, wipe_drive, _) = slots[slots.len() - 1].clone();
+        cluster.wipe_drive(&wipe_node, wipe_drive);
+        // Take the target replacement drive offline so repair runs without target `ok`!
+        cluster.set_drive_offline(&wipe_node, wipe_drive, true);
+
+        let listed = vec![ListedReplacementEntry {
+            bucket: "bkt-uncommitted".to_string(),
+            key: "live/stuck".to_string(),
+            version_id: None,
+        }];
+        let mut heal = SimReplacementDriveHeal::new(&wipe_node, wipe_drive, listed);
+
+        // Attempts 1 and 2 see TargetUncommitted and keep healing=true without exhaustion yet.
+        for expected_attempt in 1..=2u32 {
+            let receipts = heal.run_rebuild_pass(&cluster, &coord).await;
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(
+                receipts[0].disposition,
+                ReplacementHealDisposition::TargetUncommitted
+            );
+            assert!(!receipts[0].removed);
+            assert!(receipts[0].error.is_some());
+            assert_eq!(heal.attempts, expected_attempt);
+            assert_eq!(heal.transient_skips, expected_attempt);
+            assert!(heal.healing);
+            assert!(!heal.retry_exhausted);
+        }
+
+        // Attempt 3 still uncommitted -> hits 3-attempt retry exhaustion and keeps healing=true.
+        let receipts_3 = heal.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(
+            receipts_3[0].disposition,
+            ReplacementHealDisposition::TargetUncommitted
+        );
+        assert_eq!(heal.attempts, 3);
+        assert_eq!(heal.transient_skips, 3);
+        assert!(heal.retry_exhausted);
+        assert!(heal.healing);
+
+        // Also verify recovery if the target drive returns online before the 3-attempt cap.
+        let mut heal_recover = SimReplacementDriveHeal::new(
+            &wipe_node,
+            wipe_drive,
+            vec![ListedReplacementEntry {
+                bucket: "bkt-uncommitted".to_string(),
+                key: "live/stuck".to_string(),
+                version_id: None,
+            }],
+        );
+        let r1 = heal_recover.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(
+            r1[0].disposition,
+            ReplacementHealDisposition::TargetUncommitted
+        );
+        assert!(heal_recover.healing);
+        cluster.set_drive_offline(&wipe_node, wipe_drive, false);
+        let r2 = heal_recover.run_rebuild_pass(&cluster, &coord).await;
+        assert_eq!(r2[0].disposition, ReplacementHealDisposition::TargetOk);
+        assert!(!heal_recover.healing);
+        assert!(!heal_recover.retry_exhausted);
+        assert_eq!(heal_recover.transient_skips, 1);
     }
 }
