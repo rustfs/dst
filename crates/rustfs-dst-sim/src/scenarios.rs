@@ -37,7 +37,8 @@ use crate::gaps::{
     run_format_bootstrap_scenario, run_list_objects_v1_marker_scenario,
     run_lock_congestion_scenario, run_mrf_startup_checkpoint_retry_scenario,
     run_peer_dns_bootstrap_scenario, run_scanner_continuous_write_observation_scenario,
-    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
+    run_sse_key_routing_scenario, run_startup_transient_latch_recovery_scenario,
+    run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -244,6 +245,8 @@ pub enum ScenarioKind {
     ListObjectsV1Marker,
     /// Fleet Capability Protocol schema v1 ledger, provenance & watermark validation, TriStateOverride precedence, fence-hardened seqlock runtime, and observe-only RPC proof exchange (rustfs/rustfs#9973, #10050, backlog#3444).
     FleetCapabilityProtocol,
+    /// Sibling startup and transition transient-error latch recovery across guarded MRF 2-slot CAS fencing (`A1-10990-01`), `HealManager` root-heal replay & cancel safety (`A2-10990-04`), `QuorumLockClient` bucket resync & `force-delete.bin` replay, scanner dirty-journal deferred replay (`A2-10990-05`), scanner `cleanup-pending` (`enabled=true` & `enabled=false`), Audit/KMS `config_revision` admin-override yielding, and fail-closed pool reload `cutover_write_fence` (`A1-10990-02`).
+    StartupTransientLatchRecovery,
 }
 
 impl ScenarioKind {
@@ -325,6 +328,21 @@ impl ScenarioKind {
             "fleet_cap.stale_boot_epoch_and_pre_cutover_fenced",
             AssertionKind::Reachable,
         ),
+        (
+            Self::StartupTransientLatchRecovery,
+            "startup_transient_latch_recovery.delayed_old_owner_mrf_cas_rejected",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::StartupTransientLatchRecovery,
+            "startup_transient_latch_recovery.quorum_lock_already_locked_vs_transient_classified",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::StartupTransientLatchRecovery,
+            "startup_transient_latch_recovery.cutover_fence_http_503_write_rejected",
+            AssertionKind::Reachable,
+        ),
     ];
 
     pub const CORE: [ScenarioKind; 9] = [
@@ -385,7 +403,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 22] = [
+    pub const GAPS: [ScenarioKind; 23] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -408,6 +426,7 @@ impl ScenarioKind {
         ScenarioKind::DegradedEmptyListParts,
         ScenarioKind::ListObjectsV1Marker,
         ScenarioKind::FleetCapabilityProtocol,
+        ScenarioKind::StartupTransientLatchRecovery,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -417,7 +436,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 69] = [
+    pub const ALL: [ScenarioKind; 70] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -487,6 +506,7 @@ impl ScenarioKind {
         ScenarioKind::DegradedEmptyListParts,
         ScenarioKind::ListObjectsV1Marker,
         ScenarioKind::FleetCapabilityProtocol,
+        ScenarioKind::StartupTransientLatchRecovery,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -564,6 +584,7 @@ impl ScenarioKind {
             Self::DegradedEmptyListParts => "degraded-empty-list-parts",
             Self::ListObjectsV1Marker => "list-objects-v1-marker",
             Self::FleetCapabilityProtocol => "fleet-capability-protocol",
+            Self::StartupTransientLatchRecovery => "startup-transient-latch-recovery",
         }
     }
 
@@ -775,6 +796,9 @@ impl ScenarioKind {
             }
             Self::FleetCapabilityProtocol => {
                 "[G34] Fleet capability ledger v1 (#9973/#10050) fail-closed provenance/watermark decoding, crash-atomic SimDiskIo persistence, TriStateOverride precedence, fence-hardened seqlock reloads, and authenticated #3201 boot-epoch observe-only RPC proof exchange"
+            }
+            Self::StartupTransientLatchRecovery => {
+                "[G31/#10990] Sibling startup/transition transient errors across guarded MRF 2-slot CAS fencing, root heal, QuorumLockClient bucket resync & force-delete, dirty-journal deferred replay, cleanup-pending (enabled & disabled), Audit/KMS admin-override yielding, and fail-closed cutover_write_fence self-heal without restart"
             }
         }
     }
@@ -1493,6 +1517,16 @@ async fn run_scenario_async(
         ScenarioKind::FleetCapabilityProtocol => {
             ops = run_fleet_capability_scenario(
                 topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::StartupTransientLatchRecovery => {
+            ops = run_startup_transient_latch_recovery_scenario(
+                &cluster,
                 seed,
                 cluster.probes.clone(),
                 &mut oracle,

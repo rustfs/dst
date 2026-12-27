@@ -334,6 +334,15 @@
       "seed": 2026,
       "description": "Fleet capability ledger v1 (#9973/#10050) fail-closed provenance/watermark/reader-floor validation, TriStateOverride precedence, fence-hardened seqlock runtime, authenticated #3201 boot-epoch & lowercase-hex observe-only RPC proof exchange, stale-epoch/cutover fencing, mutating RenameData isolation, SimNetwork faults, and negative controls on 4x4",
       "required": true
+    },
+    {
+      "id": "reg-startup-transient-latch-recovery-4x4",
+      "backlog_issue": "rustfs/rustfs#10990",
+      "scenario": "startup-transient-latch-recovery",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Fault-injected SimCluster verification of all 7 sibling startup/transition transient-error latch families and #10990 fencing/cancellation/generation defects (A1-10990-01, A2-10990-04, A2-10990-05, A1-10990-02) on 4x4",
+      "required": true
     }
   ]
 }

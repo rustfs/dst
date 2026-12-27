@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 69);
-    assert_eq!(ScenarioKind::GAPS.len(), 22);
+    assert_eq!(ScenarioKind::ALL.len(), 70);
+    assert_eq!(ScenarioKind::GAPS.len(), 23);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 14);
@@ -1134,6 +1134,69 @@ fn fleet_capability_protocol_pr9973_and_10050_probes_are_deterministic() {
     }
     assert_eq!(
         traces.len(),
+        6,
+        "each of 1x1, 1x4, 3x1, 3x2, 4x2, and 4x4 must drive a distinct cluster execution trace"
+    );
+}
+
+#[test]
+fn startup_transient_latch_recovery_verifies_all_seven_sibling_families_deterministically() {
+    let required = [
+        "startup_transient_latch_recovery.guarded_mrf_recovers_and_fences",
+        "startup_transient_latch_recovery.root_heal_retries_and_recovers",
+        "startup_transient_latch_recovery.replication_resync_and_force_delete_recover",
+        "startup_transient_latch_recovery.scanner_dirty_journal_deferred_replay_recovers",
+        "startup_transient_latch_recovery.scanner_cleanup_pending_enabled_and_disabled_recover",
+        "startup_transient_latch_recovery.audit_and_kms_recover_and_yield_to_admin",
+        "startup_transient_latch_recovery.pool_cutover_fence_fails_closed_and_recovers",
+        "startup_transient_latch_recovery.negative_controls_catch_all_sibling_and_10990_defects",
+        "startup_transient_latch_recovery.delayed_old_owner_mrf_cas_rejected",
+        "startup_transient_latch_recovery.quorum_lock_already_locked_vs_transient_classified",
+        "startup_transient_latch_recovery.cutover_fence_http_503_write_rejected",
+    ];
+    let mut traces_by_topo = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        let mut traces_by_seed = std::collections::BTreeSet::new();
+        for seed in 1..=5u64 {
+            let first = run_scenario(ScenarioKind::StartupTransientLatchRecovery, topo, seed);
+            let second = run_scenario(ScenarioKind::StartupTransientLatchRecovery, topo, seed);
+            assert!(
+                first.passed,
+                "StartupTransientLatchRecovery failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in StartupTransientLatchRecovery ({topo} seed={seed})"
+            );
+            traces_by_seed.insert(first.trace_sha256.clone());
+            if seed == 1 {
+                traces_by_topo.insert(first.trace_sha256.clone());
+            }
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+        assert_eq!(
+            traces_by_seed.len(),
+            5,
+            "each seed must drive a genuinely distinct execution trace on {topo}"
+        );
+    }
+    assert_eq!(
+        traces_by_topo.len(),
         6,
         "each of 1x1, 1x4, 3x1, 3x2, 4x2, and 4x4 must drive a distinct cluster execution trace"
     );

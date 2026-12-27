@@ -26,6 +26,7 @@ mod mrf_startup_checkpoint_retry;
 mod peer_dns;
 mod scanner_continuous_write;
 mod sse_key_routing;
+mod startup_transient_latch_recovery;
 pub(crate) use delete_legacy_ambiguous::run_delete_legacy_ambiguous_scenario;
 pub(crate) use fleet_capability::run_fleet_capability_scenario;
 pub(crate) use list_objects_v1_marker::run_list_objects_v1_marker_scenario;
@@ -33,6 +34,7 @@ pub(crate) use mrf_startup_checkpoint_retry::run_mrf_startup_checkpoint_retry_sc
 pub(crate) use peer_dns::run_peer_dns_bootstrap_scenario;
 pub(crate) use scanner_continuous_write::run_scanner_continuous_write_observation_scenario;
 pub(crate) use sse_key_routing::run_sse_key_routing_scenario;
+pub(crate) use startup_transient_latch_recovery::run_startup_transient_latch_recovery_scenario;
 
 use crate::ecstore::{
     ConditionalRead, InlineObjectMeta, PutConditions, SimCluster, StoreError, conditional_read,
