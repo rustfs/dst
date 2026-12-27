@@ -1,0 +1,64 @@
+name: Production S3 Express One Zone commit and recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      rustfs_ref:
+        description: RustFS commit SHA or ref containing S3 Express One Zone (rustfs/rustfs#10340)
+        required: false
+        default: '1e51020a9bf1ef3ed4f0d8c6ee162b7f7463d0ce'
+        type: string
+  workflow_call:
+    inputs:
+      rustfs_ref:
+        description: RustFS commit SHA or ref containing S3 Express One Zone (rustfs/rustfs#10340)
+        required: false
+        default: '1e51020a9bf1ef3ed4f0d8c6ee162b7f7463d0ce'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  RUST_MIN_STACK: '4194304'
+  RUSTFS_CANDIDATE_REF: ${{ inputs.rustfs_ref || '1e51020a9bf1ef3ed4f0d8c6ee162b7f7463d0ce' }}
+
+jobs:
+  s3-express-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Require a non-empty candidate ref
+        shell: bash
+        run: test -n "$RUSTFS_CANDIDATE_REF"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: rustfs/rustfs
+          ref: ${{ env.RUSTFS_CANDIDATE_REF }}
+          path: rustfs-under-test
+          persist-credentials: false
+      - name: Record RustFS candidate commit
+        shell: bash
+        run: |
+          checked_out=$(git -C rustfs-under-test rev-parse HEAD)
+          printf '### RustFS S3 Express candidate\n\n`%s` (requested `%s`)\n' "$checked_out" "$RUSTFS_CANDIDATE_REF" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./rustfs-under-test/.github/actions/setup
+        with:
+          install-build-packaging-tools: 'false'
+          install-test-tools: 'false'
+          cache-save-if: 'false'
+      - name: Verify production S3 Express ECStore checkpoint and recovery cases
+        shell: bash
+        run: |
+          scripts/check-s3-express-recovery.sh rustfs-under-test | tee "$RUNNER_TEMP/s3-express-recovery.log"
+          {
+            printf '\n### Native RustFS S3 Express recovery cases\n\n```text\n'
+            grep -E '^test (state::tests|session::tests|disk::local::express_checkpoint::tests|set_disk::express::tests|store::rebalance::support::tests|app::express_usecase)::[a-z0-9_:]+ \.\.\. ok$' "$RUNNER_TEMP/s3-express-recovery.log"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
