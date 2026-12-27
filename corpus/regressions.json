@@ -271,6 +271,15 @@
       "seed": 10678,
       "description": "Degraded empty ListParts read-quorum absence, 8-vs-8 split-brain data_dir tie rejection, trailing-slash txn fail-closed ambiguity, non-vacuous Phase-2 error reduction, and partition/crash-reboot durability on 4x4",
       "required": true
+    },
+    {
+      "id": "reg-scanner-continuous-write-usage-convergence-10810-4x4",
+      "backlog_issue": "rustfs/rustfs#10810",
+      "scenario": "scanner-continuous-write-usage-convergence",
+      "topology": "4x4",
+      "seed": 10810,
+      "description": "Non-quiescent continuous-write usage convergence (Observed vs Carried/Certified), #10961 transient metadata retry with 25ms*attempt backoff, surviving-quorum leader handoff, and incarnation fencing on 4x4",
+      "required": true
     }
   ]
 }
