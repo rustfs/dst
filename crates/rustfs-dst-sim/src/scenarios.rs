@@ -115,7 +115,7 @@ pub enum ScenarioKind {
     /// AWS S3 ShardStore-style executable reference model refinement (`RefS3Oracle`) with crash-refinement and delta-debugging shrinker.
     RefinementOracle,
 
-    // --- Enterprise Domain Scenarios (19) ---
+    // --- Enterprise Domain Scenarios (21) ---
     /// #1 Multi-site active-active IAM/policy/bucket/object replication under partitions & skew.
     SiteReplication,
     /// #2 Async cross-cluster bucket version & delete-marker replication with out-of-order & loop guards.
@@ -154,6 +154,10 @@ pub enum ScenarioKind {
     CapacityQuota,
     /// #19 On-demand lazy pull-through migration with local overwrite & tombstone shadowing.
     OnDemandMigration,
+    /// #20 Encrypted object publication, crash recovery, and version-specific decryption.
+    EncryptedObjectCommit,
+    /// #21 Encrypted cold-tier lifecycle transition across key rotation, KMS outage, and power loss.
+    EncryptedLifecycleTransition,
 
     // --- Scanner-Centric Issue-Driven Chaos Scenarios (12) ---
     // --- Scanner-Centric Issue-Driven Chaos Scenarios (13) ---
@@ -365,6 +369,16 @@ impl ScenarioKind {
             "peer_health.degradation_ttl_expired_cleanly",
             AssertionKind::Reachable,
         ),
+        (
+            Self::EncryptedLifecycleTransition,
+            "encrypted_ilm.mid_move_rotation_outage_exercised",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::EncryptedLifecycleTransition,
+            "encrypted_ilm.superseded_publish_fenced",
+            AssertionKind::Reachable,
+        ),
     ];
 
     pub const CORE: [ScenarioKind; 9] = [
@@ -379,7 +393,7 @@ impl ScenarioKind {
         ScenarioKind::RefinementOracle,
     ];
 
-    pub const ENTERPRISE: [ScenarioKind; 19] = [
+    pub const ENTERPRISE: [ScenarioKind; 21] = [
         ScenarioKind::SiteReplication,
         ScenarioKind::BucketReplication,
         ScenarioKind::WormObjectLock,
@@ -399,6 +413,8 @@ impl ScenarioKind {
         ScenarioKind::S3Tables,
         ScenarioKind::CapacityQuota,
         ScenarioKind::OnDemandMigration,
+        ScenarioKind::EncryptedObjectCommit,
+        ScenarioKind::EncryptedLifecycleTransition,
     ];
 
     pub const SCANNER: [ScenarioKind; 14] = [
@@ -459,7 +475,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 71] = [
+    pub const ALL: [ScenarioKind; 73] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -488,6 +504,8 @@ impl ScenarioKind {
         ScenarioKind::S3Tables,
         ScenarioKind::CapacityQuota,
         ScenarioKind::OnDemandMigration,
+        ScenarioKind::EncryptedObjectCommit,
+        ScenarioKind::EncryptedLifecycleTransition,
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -563,6 +581,8 @@ impl ScenarioKind {
             Self::S3Tables => "s3-tables",
             Self::CapacityQuota => "capacity-quota",
             Self::OnDemandMigration => "on-demand-migration",
+            Self::EncryptedObjectCommit => "encrypted-object-commit",
+            Self::EncryptedLifecycleTransition => "encrypted-lifecycle-transition",
             Self::ScannerCheckpointFailover => "scanner-checkpoint-failover",
             Self::ScannerUsageCensusDurability => "scanner-usage-census-durability",
             Self::ScannerMrfHealStarvation => "scanner-mrf-heal-starvation",
@@ -698,6 +718,12 @@ impl ScenarioKind {
             }
             Self::OnDemandMigration => {
                 "[#19] Lazy pull-through migration from legacy S3/MinIO with strict overwrite & tombstone shadowing"
+            }
+            Self::EncryptedObjectCommit => {
+                "[#20] SSE-KMS publication, historical version reads, and cold-cache decryption after restart"
+            }
+            Self::EncryptedLifecycleTransition => {
+                "[#21] Encrypted ILM tier migration across key rotation, KMS outage, and crash recovery"
             }
             Self::ScannerCheckpointFailover => {
                 "[S1] Scanner SATB convergence under continuous writes, checkpoint failover, lock-timeout resilience, and cycle_mismatch recovery"
@@ -1156,6 +1182,26 @@ async fn run_scenario_async(
             ops = run_on_demand_migration_scenario(
                 seed,
                 cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::EncryptedObjectCommit => {
+            ops = crate::encrypted_objects::run_encrypted_object_commit_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::EncryptedLifecycleTransition => {
+            ops = crate::encrypted_lifecycle::run(
+                topology,
+                seed,
+                &cluster.probes,
                 &mut oracle,
                 &mut trace,
             )

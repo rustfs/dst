@@ -18,6 +18,8 @@ pub mod backlog_regressions;
 pub mod bulk_delete;
 pub mod cancel_safety;
 pub mod ecstore;
+pub mod encrypted_lifecycle;
+pub mod encrypted_objects;
 pub mod enterprise_data;
 pub mod ephyra_harness;
 pub mod erasure;
