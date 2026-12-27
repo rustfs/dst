@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 70);
-    assert_eq!(ScenarioKind::GAPS.len(), 23);
+    assert_eq!(ScenarioKind::ALL.len(), 71);
+    assert_eq!(ScenarioKind::GAPS.len(), 24);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 14);
@@ -1199,5 +1199,69 @@ fn startup_transient_latch_recovery_verifies_all_seven_sibling_families_determin
         traces_by_topo.len(),
         6,
         "each of 1x1, 1x4, 3x1, 3x2, 4x2, and 4x4 must drive a distinct cluster execution trace"
+    );
+}
+
+#[test]
+fn peer_health_progress_exercises_quorum_boundaries_clock_and_controls_across_topologies() {
+    use rustfs_dst_sim::peer_health::{PEER_HEALTH_ALWAYS_PROBES, PEER_HEALTH_REACHABLE_PROBES};
+
+    assert!(ScenarioKind::GAPS.contains(&ScenarioKind::PeerHealthProgress));
+    assert!(!ScenarioKind::CORE.contains(&ScenarioKind::PeerHealthProgress));
+
+    let mut topology_traces = std::collections::BTreeSet::new();
+    for topology in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        let mut seed_traces = std::collections::BTreeSet::new();
+        for seed in [2026u64, 9857, 42, 77] {
+            let first = run_scenario(ScenarioKind::PeerHealthProgress, topology, seed);
+            let second = run_scenario(ScenarioKind::PeerHealthProgress, topology, seed);
+            assert!(
+                first.passed,
+                "{topology} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in PeerHealthProgress on {topology} seed={seed}"
+            );
+            seed_traces.insert(first.trace_sha256.clone());
+            if seed == 2026 {
+                topology_traces.insert(first.trace_sha256.clone());
+            }
+            for invariant in PEER_HEALTH_ALWAYS_PROBES
+                .iter()
+                .chain(PEER_HEALTH_REACHABLE_PROBES.iter())
+            {
+                let stats = first
+                    .probes
+                    .get(*invariant)
+                    .unwrap_or_else(|| panic!("missing probe {invariant} on {topology}"));
+                assert!(
+                    stats.pass_count >= 1,
+                    "{topology} seed={seed}: {invariant} was not hit"
+                );
+                assert_eq!(
+                    stats.fail_count, 0,
+                    "{topology} seed={seed}: {invariant} failed"
+                );
+            }
+        }
+        assert_eq!(
+            seed_traces.len(),
+            4,
+            "multi-seed runs on {topology} must explore distinct schedules"
+        );
+    }
+    assert_eq!(
+        topology_traces.len(),
+        6,
+        "each topology must drive a distinct cluster execution trace"
     );
 }

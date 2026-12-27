@@ -343,6 +343,15 @@
       "seed": 2026,
       "description": "Fault-injected SimCluster verification of all 7 sibling startup/transition transient-error latch families and #10990 fencing/cancellation/generation defects (A1-10990-01, A2-10990-04, A2-10990-05, A1-10990-02) on 4x4",
       "required": true
+    },
+    {
+      "id": "reg-peer-health-progress-9857-4x4",
+      "backlog_issue": "rustfs/rustfs#9857",
+      "scenario": "peer-health-progress",
+      "topology": "4x4",
+      "seed": 9857,
+      "description": "4-state drive health (Suspect=2, Returning=3), #9862 host-only vs drive RPC progress, SimClock 15s/10s/2s peer timeout correlation/TTL/re-probe windows, negative controls, and SimECStore quorum boundaries on 4x4",
+      "required": true
     }
   ]
 }

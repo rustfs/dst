@@ -27,6 +27,7 @@ pub mod governance;
 pub mod lock;
 pub mod oracle;
 pub mod overwrite_recovery;
+pub mod peer_health;
 pub mod pools;
 pub mod refinement_oracle;
 pub mod replication;

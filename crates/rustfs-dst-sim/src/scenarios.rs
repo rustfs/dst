@@ -247,6 +247,8 @@ pub enum ScenarioKind {
     FleetCapabilityProtocol,
     /// Sibling startup and transition transient-error latch recovery across guarded MRF 2-slot CAS fencing (`A1-10990-01`), `HealManager` root-heal replay & cancel safety (`A2-10990-04`), `QuorumLockClient` bucket resync & `force-delete.bin` replay, scanner dirty-journal deferred replay (`A2-10990-05`), scanner `cleanup-pending` (`enabled=true` & `enabled=false`), Audit/KMS `config_revision` admin-override yielding, and fail-closed pool reload `cutover_write_fence` (`A1-10990-02`).
     StartupTransientLatchRecovery,
+    /// 4-state drive health, `#9862` host-only vs drive RPC progress, virtual-clock peer timeout correlation/TTL/re-probe windows, negative controls, and quorum recovery (rustfs/rustfs#9857, #9862).
+    PeerHealthProgress,
 }
 
 impl ScenarioKind {
@@ -343,6 +345,26 @@ impl ScenarioKind {
             "startup_transient_latch_recovery.cutover_fence_http_503_write_rejected",
             AssertionKind::Reachable,
         ),
+        (
+            Self::PeerHealthProgress,
+            "peer_health.suspect_drive_routed_at_quorum",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::PeerHealthProgress,
+            "peer_health.returning_probation_resisted_late_timeout",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::PeerHealthProgress,
+            "peer_health.reprobe_window_admitted_single_probe",
+            AssertionKind::Reachable,
+        ),
+        (
+            Self::PeerHealthProgress,
+            "peer_health.degradation_ttl_expired_cleanly",
+            AssertionKind::Reachable,
+        ),
     ];
 
     pub const CORE: [ScenarioKind; 9] = [
@@ -403,7 +425,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 23] = [
+    pub const GAPS: [ScenarioKind; 24] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -427,6 +449,7 @@ impl ScenarioKind {
         ScenarioKind::ListObjectsV1Marker,
         ScenarioKind::FleetCapabilityProtocol,
         ScenarioKind::StartupTransientLatchRecovery,
+        ScenarioKind::PeerHealthProgress,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -436,7 +459,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 70] = [
+    pub const ALL: [ScenarioKind; 71] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -507,6 +530,7 @@ impl ScenarioKind {
         ScenarioKind::ListObjectsV1Marker,
         ScenarioKind::FleetCapabilityProtocol,
         ScenarioKind::StartupTransientLatchRecovery,
+        ScenarioKind::PeerHealthProgress,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -585,6 +609,7 @@ impl ScenarioKind {
             Self::ListObjectsV1Marker => "list-objects-v1-marker",
             Self::FleetCapabilityProtocol => "fleet-capability-protocol",
             Self::StartupTransientLatchRecovery => "startup-transient-latch-recovery",
+            Self::PeerHealthProgress => "peer-health-progress",
         }
     }
 
@@ -799,6 +824,9 @@ impl ScenarioKind {
             }
             Self::StartupTransientLatchRecovery => {
                 "[G31/#10990] Sibling startup/transition transient errors across guarded MRF 2-slot CAS fencing, root heal, QuorumLockClient bucket resync & force-delete, dirty-journal deferred replay, cleanup-pending (enabled & disabled), Audit/KMS admin-override yielding, and fail-closed cutover_write_fence self-heal without restart"
+            }
+            Self::PeerHealthProgress => {
+                "[G34] 4-state drive health (Online/Suspect/Offline/Returning), #9862 host-only vs drive RPC progress, SimClock 15s/10s/2s peer timeout windows, negative controls, and SimECStore quorum boundaries (intent: rustfs#9857, #9862)"
             }
         }
     }
@@ -1533,6 +1561,9 @@ async fn run_scenario_async(
                 &mut trace,
             )
             .await;
+        }
+        ScenarioKind::PeerHealthProgress => {
+            ops = crate::peer_health::run(&cluster, &mut oracle, &workload_rng, &mut trace).await;
         }
         ScenarioKind::TurmoilTcpCluster => {}
     }
