@@ -17,8 +17,10 @@
 //! alias marker coalescing with deduplicated per-spelling cache invalidation,
 //! per-row preconditions and degraded WORM `AccessDenied` preservation, shared
 //! per-set bulk-delete I/O budgets (`16` source reads / `32` journal
-//! publications), and S3C-1307 deadline + Suspended older-null replacement +
-//! post-restart inventory reconciliation (`rustfs/rustfs#9707`, `#9893`, `#9892`).
+//! publications), S3C-1307 deadline + Suspended older-null replacement +
+//! post-restart inventory reconciliation, and per-disk `DiskBlockingQueue`
+//! `LeasedMutation` worker isolation + `NamespaceMutationLease` cancellation
+//! retention (`rustfs/rustfs#9707`, `#9893`, `#9892`, `#10775`, `#10809`).
 
 use crate::ecstore::fsync_dir_chain;
 use crate::erasure::sha256_hex;
@@ -47,6 +49,10 @@ pub const BULK_DELETE_MAX_WINDOWS: usize = 4;
 pub const BULK_DELETE_SOURCE_READS: usize = 16;
 /// Per-(pool, set) journal publication concurrency limit shared across windows (`#9893`).
 pub const BULK_DELETE_JOURNAL_PUBLICATIONS: usize = 32;
+/// Per-disk unleased foreground blocking worker limit (`crates/ecstore/src/disk/os.rs`).
+pub const FOREGROUND_WORKERS_PER_DISK: usize = 1;
+/// Per-disk concurrent leased namespace worker limit (`crates/ecstore/src/disk/os.rs`, `#10809`).
+pub const MAX_NAMESPACE_WORKERS_PER_DISK: usize = 4;
 /// Directory-object on-disk encoding suffix (`rustfs_utils::path::GLOBAL_DIR_SUFFIX`).
 pub const GLOBAL_DIR_SUFFIX: &str = "__XLDIR__";
 
@@ -518,20 +524,257 @@ impl ObjectVersionHistory {
     }
 }
 
-/// Deterministic slow-unlink pause hook for testing early window lock release.
+/// Abort a spawned child async task if its awaiting parent future is cancelled.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+fn poll_once_ready<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.poll(&mut cx) {
+        std::task::Poll::Ready(out) => Some(out),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// Simulated per-disk `DiskBlockingQueue` lane (`crates/ecstore/src/disk/os.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimDiskBlockingLane {
+    /// Raw unleased foreground / isolated operations: strictly 1 worker per disk.
+    Foreground,
+    /// Path-leased namespace mutations (`#10809`): `leased_mutation_workers_per_disk`
+    /// workers per disk (`MAX_NAMESPACE_WORKERS_PER_DISK = 4` by default; `1` pre-`#10809`).
+    LeasedMutation,
+}
+
+type DiskPathLockMap = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
+/// Per-disk blocking worker queue identified by `(node_id, local_disk_idx)`.
+struct SimDiskBlockingQueue {
+    node_id: String,
+    local_disk_idx: usize,
+    foreground: Arc<Semaphore>,
+    leased_mutation: Arc<Semaphore>,
+    leased_mutation_workers_per_disk: usize,
+    /// Per-disk `(bucket, physical_key)` path serialization locks (`lookup_namespace_mutation_lock`).
+    path_locks: Mutex<DiskPathLockMap>,
+    queued_foreground_waiters: AtomicUsize,
+    active_foreground_workers: AtomicUsize,
+    peak_foreground_workers: AtomicUsize,
+    queued_leased_waiters: AtomicUsize,
+    active_leased_workers: AtomicUsize,
+    peak_leased_workers: AtomicUsize,
+}
+
+impl SimDiskBlockingQueue {
+    fn new(
+        node_id: String,
+        local_disk_idx: usize,
+        leased_mutation_workers_per_disk: usize,
+    ) -> Arc<Self> {
+        assert!(
+            leased_mutation_workers_per_disk >= 1,
+            "leased_mutation_workers_per_disk must be >= 1"
+        );
+        Arc::new(Self {
+            node_id,
+            local_disk_idx,
+            foreground: Arc::new(Semaphore::new(FOREGROUND_WORKERS_PER_DISK)),
+            leased_mutation: Arc::new(Semaphore::new(leased_mutation_workers_per_disk)),
+            leased_mutation_workers_per_disk,
+            path_locks: Mutex::new(BTreeMap::new()),
+            queued_foreground_waiters: AtomicUsize::new(0),
+            active_foreground_workers: AtomicUsize::new(0),
+            peak_foreground_workers: AtomicUsize::new(0),
+            queued_leased_waiters: AtomicUsize::new(0),
+            active_leased_workers: AtomicUsize::new(0),
+            peak_leased_workers: AtomicUsize::new(0),
+        })
+    }
+
+    fn identity(&self) -> (&str, usize) {
+        (&self.node_id, self.local_disk_idx)
+    }
+
+    fn max_workers(&self, lane: SimDiskBlockingLane) -> usize {
+        match lane {
+            SimDiskBlockingLane::Foreground => FOREGROUND_WORKERS_PER_DISK,
+            SimDiskBlockingLane::LeasedMutation => self.leased_mutation_workers_per_disk,
+        }
+    }
+
+    fn lookup_path_lock(&self, bucket: &str, physical_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.path_locks
+                .lock()
+                .expect("SimDiskBlockingQueue path_locks")
+                .entry((bucket.to_string(), physical_key.to_string()))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn is_path_locked(&self, bucket: &str, physical_key: &str) -> bool {
+        let lock = self
+            .path_locks
+            .lock()
+            .expect("SimDiskBlockingQueue path_locks")
+            .get(&(bucket.to_string(), physical_key.to_string()))
+            .cloned();
+        lock.is_some_and(|mutex| mutex.try_lock().is_err())
+    }
+
+    fn inc_queued(&self, lane: SimDiskBlockingLane) {
+        match lane {
+            SimDiskBlockingLane::Foreground => {
+                self.queued_foreground_waiters
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            SimDiskBlockingLane::LeasedMutation => {
+                self.queued_leased_waiters.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn enter_worker(&self, lane: SimDiskBlockingLane) {
+        match lane {
+            SimDiskBlockingLane::Foreground => {
+                self.queued_foreground_waiters
+                    .fetch_sub(1, Ordering::SeqCst);
+                let active = self
+                    .active_foreground_workers
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1;
+                self.peak_foreground_workers
+                    .fetch_max(active, Ordering::SeqCst);
+            }
+            SimDiskBlockingLane::LeasedMutation => {
+                self.queued_leased_waiters.fetch_sub(1, Ordering::SeqCst);
+                let active = self.active_leased_workers.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_leased_workers.fetch_max(active, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn exit_worker(&self, lane: SimDiskBlockingLane) {
+        match lane {
+            SimDiskBlockingLane::Foreground => {
+                self.active_foreground_workers
+                    .fetch_sub(1, Ordering::SeqCst);
+            }
+            SimDiskBlockingLane::LeasedMutation => {
+                self.active_leased_workers.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn enqueue_on_lane<T, F, Fut>(
+        self: &Arc<Self>,
+        lane: SimDiskBlockingLane,
+        lease: Option<Arc<SimNamespaceMutationLease>>,
+        op: F,
+    ) -> tokio::sync::oneshot::Receiver<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let queue = Arc::clone(self);
+        queue.inc_queued(lane);
+        // Spawn a non-aborted blocking worker job matching `os.rs:6305-6325`:
+        // cancelling/aborting the async caller drops `rx`, while `_lease` and
+        // the per-disk worker permit remain held until `op()` completes.
+        tokio::spawn(async move {
+            let _lease = lease;
+            let sem = match lane {
+                SimDiskBlockingLane::Foreground => Arc::clone(&queue.foreground),
+                SimDiskBlockingLane::LeasedMutation => Arc::clone(&queue.leased_mutation),
+            };
+            let permit = sem
+                .acquire_owned()
+                .await
+                .expect("SimDiskBlockingQueue lane semaphore closed");
+            queue.enter_worker(lane);
+            let out = op().await;
+            queue.exit_worker(lane);
+            drop(permit);
+            drop(_lease);
+            let _ = tx.send(out);
+        });
+        rx
+    }
+}
+
+/// Set-wide `(bucket, physical_key)` namespace lock guard (`_namespace_owner` in `os.rs`).
+///
+/// Released only when both the outer bulk-delete window and every in-flight
+/// per-disk blocking worker holding a clone of this lease have finished.
+struct SimNamespaceKeyLease {
+    store: Arc<SimBulkDeleteStore>,
+    bucket: String,
+    physical_key: String,
+}
+
+impl Drop for SimNamespaceKeyLease {
+    fn drop(&mut self) {
+        self.store
+            .release_locks(&self.bucket, std::slice::from_ref(&self.physical_key));
+    }
+}
+
+/// Per-disk path mutation lease (`NamespaceMutationLease` in `crates/ecstore/src/disk/os.rs:3819`).
+struct SimNamespaceMutationLease {
+    _path_guard: tokio::sync::OwnedMutexGuard<()>,
+    _namespace_owner: Option<Arc<SimNamespaceKeyLease>>,
+    blocking_queue: Arc<SimDiskBlockingQueue>,
+}
+
+fn enqueue_cancellable_blocking_namespace_operation<T, F, Fut>(
+    lease: Arc<SimNamespaceMutationLease>,
+    op: F,
+) -> tokio::sync::oneshot::Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let queue = Arc::clone(&lease.blocking_queue);
+    queue.enqueue_on_lane(SimDiskBlockingLane::LeasedMutation, Some(lease), op)
+}
+
+/// Deterministic slow-unlink pause hook for testing early window lock release
+/// and per-disk `DiskBlockingQueue` worker contention (`#9707`, `#10775`, `#10809`).
 struct SlowUnlinkHook {
+    target_bucket: Option<String>,
     target_physical_key: String,
+    target_disk_idx: Option<usize>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
     armed: Mutex<bool>,
 }
 
-/// Simulated distributed erasure store modeling PR `#9707`, `#9893`, and `#9892-B4`.
+/// Simulated distributed erasure store modeling PR `#9707`, `#9893`, `#9892-B4`, and `#10809`.
 struct SimBulkDeleteStore {
     topology: TopologySpec,
     clock: SimClock,
     rng: SimRng,
     disks: Vec<SimDiskIo>,
+    disk_queues: Vec<Arc<SimDiskBlockingQueue>>,
     online_mask: Mutex<Vec<bool>>,
     bucket_versioning: Mutex<BTreeMap<String, BucketVersioningMode>>,
     bucket_incarnations: Mutex<BTreeMap<String, Uuid>>,
@@ -540,7 +783,7 @@ struct SimBulkDeleteStore {
     peak_held_locks: AtomicUsize,
     /// Per-spelling metadata cache invalidation counts per `(bucket, wire_spelling)`.
     cache_invalidations: Mutex<BTreeMap<(String, String), usize>>,
-    slow_unlink: Mutex<Option<Arc<SlowUnlinkHook>>>,
+    slow_unlinks: Mutex<Vec<Arc<SlowUnlinkHook>>>,
     /// Deterministic per-op virtual I/O latencies in milliseconds.
     read_latency_ms: u64,
     journal_latency_ms: u64,
@@ -587,6 +830,25 @@ impl SimBulkDeleteStore {
         read_latency_ms: u64,
         journal_latency_ms: u64,
     ) -> Arc<Self> {
+        Self::new_with_leased_workers(
+            topology,
+            clock,
+            rng,
+            read_latency_ms,
+            journal_latency_ms,
+            MAX_NAMESPACE_WORKERS_PER_DISK,
+        )
+    }
+
+    fn new_with_leased_workers(
+        topology: TopologySpec,
+        clock: SimClock,
+        rng: SimRng,
+        read_latency_ms: u64,
+        journal_latency_ms: u64,
+        leased_mutation_workers_per_disk: usize,
+    ) -> Arc<Self> {
+        let drives_per_node = topology.drives_per_node.max(1);
         let disks: Vec<SimDiskIo> = (0..topology.total_drives)
             .map(|i| {
                 SimDiskIo::new(
@@ -595,19 +857,27 @@ impl SimBulkDeleteStore {
                 )
             })
             .collect();
+        let disk_queues: Vec<Arc<SimDiskBlockingQueue>> = (0..topology.total_drives)
+            .map(|i| {
+                let node_id = format!("n{}", i / drives_per_node + 1);
+                let local_disk_idx = i % drives_per_node;
+                SimDiskBlockingQueue::new(node_id, local_disk_idx, leased_mutation_workers_per_disk)
+            })
+            .collect();
         let online_mask = vec![true; topology.total_drives];
         Arc::new(Self {
             topology,
             clock,
             rng,
             disks,
+            disk_queues,
             online_mask: Mutex::new(online_mask),
             bucket_versioning: Mutex::new(BTreeMap::new()),
             bucket_incarnations: Mutex::new(BTreeMap::new()),
             active_locks: Mutex::new(BTreeSet::new()),
             peak_held_locks: AtomicUsize::new(0),
             cache_invalidations: Mutex::new(BTreeMap::new()),
-            slow_unlink: Mutex::new(None),
+            slow_unlinks: Mutex::new(Vec::new()),
             read_latency_ms,
             journal_latency_ms,
         })
@@ -667,6 +937,81 @@ impl SimBulkDeleteStore {
         }
     }
 
+    fn try_acquire_key_lease(
+        self: &Arc<Self>,
+        bucket: &str,
+        physical_key: &str,
+    ) -> Option<Arc<SimNamespaceKeyLease>> {
+        self.try_acquire_lock(bucket, physical_key).then(|| {
+            Arc::new(SimNamespaceKeyLease {
+                store: Arc::clone(self),
+                bucket: bucket.to_string(),
+                physical_key: physical_key.to_string(),
+            })
+        })
+    }
+
+    async fn acquire_disk_namespace_mutation_lease(
+        &self,
+        disk_idx: usize,
+        bucket: &str,
+        physical_key: &str,
+        namespace_owner: Option<Arc<SimNamespaceKeyLease>>,
+    ) -> Arc<SimNamespaceMutationLease> {
+        let queue = Arc::clone(&self.disk_queues[disk_idx]);
+        let path_mutex = queue.lookup_path_lock(bucket, physical_key);
+        let path_guard = path_mutex.lock_owned().await;
+        Arc::new(SimNamespaceMutationLease {
+            _path_guard: path_guard,
+            _namespace_owner: namespace_owner,
+            blocking_queue: queue,
+        })
+    }
+
+    fn is_disk_path_locked(&self, disk_idx: usize, bucket: &str, physical_key: &str) -> bool {
+        self.disk_queues[disk_idx].is_path_locked(bucket, physical_key)
+    }
+
+    fn active_lock_count(&self) -> usize {
+        self.active_locks.lock().expect("active locks").len()
+    }
+
+    fn active_leased_workers(&self, disk_idx: usize) -> usize {
+        self.disk_queues[disk_idx]
+            .active_leased_workers
+            .load(Ordering::SeqCst)
+    }
+
+    fn peak_leased_workers(&self, disk_idx: usize) -> usize {
+        self.disk_queues[disk_idx]
+            .peak_leased_workers
+            .load(Ordering::SeqCst)
+    }
+
+    fn queued_leased_waiters(&self, disk_idx: usize) -> usize {
+        self.disk_queues[disk_idx]
+            .queued_leased_waiters
+            .load(Ordering::SeqCst)
+    }
+
+    fn active_foreground_workers(&self, disk_idx: usize) -> usize {
+        self.disk_queues[disk_idx]
+            .active_foreground_workers
+            .load(Ordering::SeqCst)
+    }
+
+    fn peak_foreground_workers(&self, disk_idx: usize) -> usize {
+        self.disk_queues[disk_idx]
+            .peak_foreground_workers
+            .load(Ordering::SeqCst)
+    }
+
+    fn queued_foreground_waiters(&self, disk_idx: usize) -> usize {
+        self.disk_queues[disk_idx]
+            .queued_foreground_waiters
+            .load(Ordering::SeqCst)
+    }
+
     fn is_locked(&self, bucket: &str, physical_key: &str) -> bool {
         self.active_locks
             .lock()
@@ -700,15 +1045,59 @@ impl SimBulkDeleteStore {
     }
 
     fn install_slow_unlink(&self, physical_key: &str) -> (Arc<Notify>, Arc<Notify>) {
+        self.install_slow_unlink_scoped(None, physical_key, None)
+    }
+
+    fn install_slow_unlink_for_bucket_on_disk(
+        &self,
+        bucket: &str,
+        physical_key: &str,
+        disk_idx: usize,
+    ) -> (Arc<Notify>, Arc<Notify>) {
+        self.install_slow_unlink_scoped(Some(bucket.to_string()), physical_key, Some(disk_idx))
+    }
+
+    fn install_slow_unlink_scoped(
+        &self,
+        target_bucket: Option<String>,
+        physical_key: &str,
+        target_disk_idx: Option<usize>,
+    ) -> (Arc<Notify>, Arc<Notify>) {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        *self.slow_unlink.lock().expect("slow unlink") = Some(Arc::new(SlowUnlinkHook {
-            target_physical_key: physical_key.to_string(),
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-            armed: Mutex::new(true),
-        }));
+        self.slow_unlinks
+            .lock()
+            .expect("slow unlinks")
+            .push(Arc::new(SlowUnlinkHook {
+                target_bucket,
+                target_physical_key: physical_key.to_string(),
+                target_disk_idx,
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                armed: Mutex::new(true),
+            }));
         (entered, release)
+    }
+
+    fn take_matching_slow_unlink(
+        &self,
+        bucket: &str,
+        physical_key: &str,
+        disk_idx: usize,
+    ) -> Option<Arc<SlowUnlinkHook>> {
+        let hooks = self.slow_unlinks.lock().expect("slow unlinks").clone();
+        for hook in hooks {
+            let bucket_ok = hook.target_bucket.as_deref().is_none_or(|b| b == bucket);
+            let disk_ok = hook.target_disk_idx.is_none_or(|d| d == disk_idx);
+            if bucket_ok && disk_ok && hook.target_physical_key == physical_key {
+                let mut armed = hook.armed.lock().expect("slow unlink armed");
+                if *armed {
+                    *armed = false;
+                    return Some(Arc::clone(&hook));
+                }
+            }
+        }
+        None
     }
 
     async fn read_quorum_history(
@@ -919,7 +1308,7 @@ impl SimBulkDeleteStore {
             let store = Arc::clone(self);
             let bucket_owned = bucket.to_string();
             let win_opts = opts.clone();
-            join_handles.push(tokio::spawn(async move {
+            join_handles.push(AbortOnDrop(tokio::spawn(async move {
                 let _permit = permit;
                 let (indices, entries): (Vec<usize>, Vec<SimObjectToDelete>) =
                     window.into_iter().unzip();
@@ -927,7 +1316,7 @@ impl SimBulkDeleteStore {
                     .delete_window_inner(&bucket_owned, entries, win_opts, win_idx)
                     .await;
                 (indices, res)
-            }));
+            })));
         }
 
         for handle in join_handles {
@@ -993,13 +1382,16 @@ impl SimBulkDeleteStore {
             .collect();
 
         // 1. Acquire deduplicated physical write locks (sorted order, no deadlock).
-        let mut acquired_locks = Vec::new();
+        //    Each acquired lock is wrapped in an RAII `Arc<SimNamespaceKeyLease>` so
+        //    normal completion releases at window exit while an aborted caller leaves
+        //    any in-flight physical unlink's lease retained in its blocking worker.
+        let mut window_leases: BTreeMap<String, Arc<SimNamespaceKeyLease>> = BTreeMap::new();
         let mut failed_locks: BTreeSet<String> = BTreeSet::new();
         if !opts.no_lock {
             let unique_locks: BTreeSet<String> = lock_names.iter().cloned().collect();
             for key in unique_locks {
-                if self.try_acquire_lock(bucket, &key) {
-                    acquired_locks.push(key);
+                if let Some(lease) = self.try_acquire_key_lease(bucket, &key) {
+                    window_leases.insert(key, lease);
                 } else {
                     failed_locks.insert(key);
                 }
@@ -1087,7 +1479,7 @@ impl SimBulkDeleteStore {
                 let bucket_owned = bucket.to_string();
                 let phys_key = lock_names[idx].clone();
                 let set_io_ref = set_io.clone();
-                handles.push(tokio::spawn(async move {
+                handles.push(AbortOnDrop(tokio::spawn(async move {
                     let _permit = match &set_io_ref {
                         Some(io) => {
                             let p = io.source_reads.acquire().await.expect("source_reads sem");
@@ -1107,7 +1499,7 @@ impl SimBulkDeleteStore {
                         io.record_read_exit();
                     }
                     (idx, res)
-                }));
+                })));
             }
             for h in handles {
                 let (idx, res) = h.await.expect("source read join");
@@ -1227,13 +1619,15 @@ impl SimBulkDeleteStore {
         }
 
         let mut pub_handles = Vec::with_capacity(groups.len());
+        let opts_no_lock = opts.no_lock;
         for (g_idx, (phys_key, mutations)) in groups.into_iter().enumerate() {
             let store = Arc::clone(self);
             let bucket_owned = bucket.to_string();
             let set_io_ref = set_io.clone();
             let online_snapshot = online.clone();
             let first_wire_name = objects[mutations[0].idx].object_name.clone();
-            pub_handles.push(tokio::spawn(async move {
+            let key_owner = window_leases.get(&phys_key).cloned();
+            pub_handles.push(AbortOnDrop(tokio::spawn(async move {
                 let _permit = match &set_io_ref {
                     Some(io) => {
                         let p = io
@@ -1252,30 +1646,6 @@ impl SimBulkDeleteStore {
                         .advance(Duration::from_millis(store.journal_latency_ms));
                 }
                 tokio::task::yield_now().await;
-
-                // Optional slow-unlink hook pauses physical cleanup of a single targeted key.
-                let pause_hook = {
-                    let guard = store.slow_unlink.lock().expect("slow unlink");
-                    guard
-                        .as_ref()
-                        .filter(|h| h.target_physical_key == phys_key)
-                        .cloned()
-                };
-                if let Some(hook) = pause_hook {
-                    let should_pause = {
-                        let mut armed = hook.armed.lock().expect("armed");
-                        if *armed {
-                            *armed = false;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_pause {
-                        hook.entered.notify_one();
-                        hook.release.notified().await;
-                    }
-                }
 
                 let mut slot_outcomes: Vec<(usize, SimDeletedObject, Option<SimDeleteAccounting>)> =
                     Vec::new();
@@ -1384,12 +1754,64 @@ impl SimBulkDeleteStore {
                         }
                     }
 
-                    let mut write_failed = false;
+                    // Dispatch physical per-disk unlink/journal mutation through each online
+                    // drive's `SimDiskBlockingQueue`:
+                    // - Leased mutations (`!opts_no_lock`) acquire a per-disk `SimNamespaceMutationLease`
+                    //   owning `key_owner` and run on `SimDiskBlockingLane::LeasedMutation`
+                    //   (`leased_mutation_workers_per_disk`, default `4`).
+                    // - Unleased operations (`opts_no_lock`) run on `SimDiskBlockingLane::Foreground`
+                    //   (`1` worker per disk).
+                    let hist = Arc::new(hist);
+                    let mut disk_receivers = Vec::with_capacity(online_snapshot.len());
                     for idx in online_snapshot {
-                        if write_history_durable(&store.disks[idx], &bucket_owned, &phys_key, &hist)
+                        let store_for_disk = Arc::clone(&store);
+                        let bucket_for_disk = bucket_owned.clone();
+                        let key_for_disk = phys_key.clone();
+                        let hist_for_disk = Arc::clone(&hist);
+                        let disk_op = move || async move {
+                            if let Some(hook) = store_for_disk.take_matching_slow_unlink(
+                                &bucket_for_disk,
+                                &key_for_disk,
+                                idx,
+                            ) {
+                                hook.entered.notify_one();
+                                hook.release.notified().await;
+                            }
+                            write_history_durable(
+                                &store_for_disk.disks[idx],
+                                &bucket_for_disk,
+                                &key_for_disk,
+                                &hist_for_disk,
+                            )
                             .await
-                            .is_err()
-                        {
+                        };
+                        let rx = if opts_no_lock {
+                            store.disk_queues[idx].enqueue_on_lane(
+                                SimDiskBlockingLane::Foreground,
+                                None,
+                                disk_op,
+                            )
+                        } else {
+                            let lease = store
+                                .acquire_disk_namespace_mutation_lease(
+                                    idx,
+                                    &bucket_owned,
+                                    &phys_key,
+                                    key_owner.clone(),
+                                )
+                                .await;
+                            enqueue_cancellable_blocking_namespace_operation(lease, disk_op)
+                        };
+                        disk_receivers.push(rx);
+                    }
+                    // Drop our local `key_owner` clone before awaiting `disk_receivers` so that
+                    // if this outer task is aborted, ONLY the in-flight `SimDiskBlockingQueue`
+                    // worker jobs retain `SimNamespaceKeyLease`.
+                    drop(key_owner);
+
+                    let mut write_failed = false;
+                    for rx in disk_receivers {
+                        if rx.await.map_or(true, |res| res.is_err()) {
                             write_failed = true;
                         }
                     }
@@ -1400,7 +1822,7 @@ impl SimBulkDeleteStore {
                     io.record_journal_exit();
                 }
                 (g_idx, group_err, slot_outcomes)
-            }));
+            })));
         }
 
         for h in pub_handles {
@@ -1453,10 +1875,9 @@ impl SimBulkDeleteStore {
             }
         }
 
-        // 11. Release THIS window's physical locks immediately so concurrent PUTs can proceed.
-        if !opts.no_lock {
-            self.release_locks(bucket, &acquired_locks);
-        }
+        // 11. Drop THIS window's physical lock leases immediately so concurrent PUTs
+        //     on completed windows can proceed without waiting for sibling windows.
+        drop(window_leases);
 
         (del_objects, del_errs, accounting)
     }
@@ -1485,6 +1906,10 @@ pub async fn run_bulk_delete_windowed_io_scenario(
     probes.register_must_hit(
         "bulk_delete.s3c1307_post_restart_reconciled",
         AssertionKind::Reachable,
+    );
+    probes.register_must_hit(
+        "bulk_delete.disjoint_leased_delete_progresses_during_stalled_unlink",
+        AssertionKind::Always,
     );
 
     let root_rng = SimRng::from_seed(seed).fork("bulk-delete-windowed-io");
@@ -2667,6 +3092,449 @@ pub async fn run_bulk_delete_windowed_io_scenario(
         ops += 180;
     }
 
+    // =========================================================================
+    // Phase 7: Per-disk `DiskBlockingQueue` lanes (`Foreground` = 1 worker vs
+    //          `LeasedMutation` = 4 workers) + `NamespaceMutationLease`
+    //          retention across async waiter cancellation (`#10775` / `#10809`).
+    // =========================================================================
+    {
+        let rng = root_rng.fork("phase7-disjoint-leased-namespace-workers");
+        let opts = BulkDeleteOptions {
+            single_pool: true,
+            bulk_delete_io_budget: Some(Arc::default()),
+            ..Default::default()
+        };
+
+        // 7a. Negative control (`leased_mutation_workers_per_disk = 1`, pre-#10809):
+        //     a single stalled unlink on drive 0 blocks disjoint `DeleteObjects` on `"peer"`.
+        let neg_store = SimBulkDeleteStore::new_with_leased_workers(
+            topology,
+            clock.clone(),
+            rng.fork("neg-1-worker"),
+            0,
+            0,
+            1,
+        );
+        let neg_queue_meta_ok = neg_store.disk_queues[0].identity() == ("n1", 0)
+            && neg_store.disk_queues[0].max_workers(SimDiskBlockingLane::Foreground) == 1
+            && neg_store.disk_queues[0].max_workers(SimDiskBlockingLane::LeasedMutation) == 1;
+        for bucket in ["slow", "peer"] {
+            neg_store.create_bucket(bucket, BucketVersioningMode::Unversioned);
+            for key in ["first", "second"] {
+                neg_store
+                    .put_object(bucket, key, b"neg-value", false, false)
+                    .await
+                    .expect("seed neg object");
+            }
+        }
+        let (neg_entered, neg_release) =
+            neg_store.install_slow_unlink_for_bucket_on_disk("slow", "first", 0);
+        let neg_slow = tokio::spawn({
+            let store = Arc::clone(&neg_store);
+            let opts = opts.clone();
+            async move {
+                store
+                    .delete_objects(
+                        "slow",
+                        vec![SimObjectToDelete {
+                            object_name: "first".to_string(),
+                            ..Default::default()
+                        }],
+                        opts,
+                    )
+                    .await
+            }
+        });
+        neg_entered.notified().await;
+        let neg_peer = tokio::spawn({
+            let store = Arc::clone(&neg_store);
+            let opts = opts.clone();
+            async move {
+                store
+                    .delete_objects(
+                        "peer",
+                        vec![
+                            SimObjectToDelete {
+                                object_name: "first".to_string(),
+                                ..Default::default()
+                            },
+                            SimObjectToDelete {
+                                object_name: "second".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        opts,
+                    )
+                    .await
+            }
+        });
+        let max_enqueue_yields = topology.total_drives * 8 + 64;
+        for _ in 0..max_enqueue_yields {
+            if neg_store.queued_leased_waiters(0) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let neg_peer_stalled = !neg_peer.is_finished()
+            && neg_store.active_leased_workers(0) == 1
+            && neg_store.queued_leased_waiters(0) >= 1;
+        neg_release.notify_one();
+        let (_, neg_slow_errs, _) = neg_slow.await.expect("join neg_slow");
+        let (_, neg_peer_errs, _) = neg_peer.await.expect("join neg_peer");
+        let neg_settled_ok = neg_slow_errs == vec![None]
+            && neg_peer_errs == vec![None, None]
+            && neg_store.peak_leased_workers(0) == 1
+            && neg_store.active_lock_count() == 0;
+
+        // 7b. Patched `LeasedMutation` (`MAX_NAMESPACE_WORKERS_PER_DISK = 4`):
+        //     - abort `"slow"`'s caller while `"first"` is stalled in unlink;
+        //     - verify `("slow", "first")` lease & 1 worker remain held;
+        //     - verify `"peer"`'s disjoint `DeleteObjects` (`["first", "second"]`) completes;
+        //     - verify saturating all 4 workers stalls a 5th mutation until release;
+        //     - verify unleased `Foreground` (`no_lock: true`) retains 1-worker serialization;
+        //     - release all + `crash_and_reboot_all()` and reconcile exact surviving inventory.
+        let store = SimBulkDeleteStore::new(topology, clock.clone(), rng.fork("patched-4"), 0, 0);
+        let queue_meta_ok = store.disk_queues[0].identity() == ("n1", 0)
+            && store.disk_queues[0].max_workers(SimDiskBlockingLane::Foreground)
+                == FOREGROUND_WORKERS_PER_DISK
+            && store.disk_queues[0].max_workers(SimDiskBlockingLane::LeasedMutation)
+                == MAX_NAMESPACE_WORKERS_PER_DISK;
+
+        for bucket in ["slow", "peer"] {
+            store.create_bucket(bucket, BucketVersioningMode::Unversioned);
+            for key in ["first", "second", "survivor"] {
+                store
+                    .put_object(
+                        bucket,
+                        key,
+                        format!("{bucket}:{key}:s{seed}").as_bytes(),
+                        false,
+                        false,
+                    )
+                    .await
+                    .expect("seed slow/peer");
+            }
+        }
+        for sat_idx in 1..=3 {
+            let bucket = format!("sat-{sat_idx}");
+            store.create_bucket(&bucket, BucketVersioningMode::Unversioned);
+            store
+                .put_object(&bucket, "hold", b"sat-hold", false, false)
+                .await
+                .expect("seed sat");
+        }
+        store.create_bucket("fifth", BucketVersioningMode::Unversioned);
+        for key in ["target", "survivor"] {
+            store
+                .put_object(
+                    "fifth",
+                    key,
+                    format!("fifth:{key}:s{seed}").as_bytes(),
+                    false,
+                    false,
+                )
+                .await
+                .expect("seed fifth");
+        }
+        store.create_bucket("fg-raw", BucketVersioningMode::Unversioned);
+        for key in ["fg-1", "fg-2"] {
+            store
+                .put_object("fg-raw", key, b"fg-body", false, false)
+                .await
+                .expect("seed fg");
+        }
+
+        let (entered, release) = store.install_slow_unlink_for_bucket_on_disk("slow", "first", 0);
+        let slow_task = tokio::spawn({
+            let store = Arc::clone(&store);
+            let opts = opts.clone();
+            async move {
+                store
+                    .delete_objects(
+                        "slow",
+                        vec![SimObjectToDelete {
+                            object_name: "first".to_string(),
+                            ..Default::default()
+                        }],
+                        opts,
+                    )
+                    .await
+            }
+        });
+        entered.notified().await;
+
+        // Abort the async waiter while physical unlink is stalled in the worker.
+        slow_task.abort();
+        let slow_cancelled = slow_task.await.is_err_and(|e| e.is_cancelled());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let lease_retained_after_abort = store.is_locked("slow", "first")
+            && store.is_disk_path_locked(0, "slow", "first")
+            && store.active_leased_workers(0) == 1;
+
+        let retry_put_blocked = store
+            .put_object("slow", "first", b"must-not-race", false, false)
+            .await
+            == Err(BulkDeleteError::LockUnavailable);
+        let (_, retry_del_errs, _) = store
+            .delete_objects(
+                "slow",
+                vec![SimObjectToDelete {
+                    object_name: "first".to_string(),
+                    ..Default::default()
+                }],
+                opts.clone(),
+            )
+            .await;
+        let retry_del_blocked = retry_del_errs == vec![Some(BulkDeleteError::LockUnavailable)];
+        let mut retry_path_lease =
+            std::pin::pin!(store.acquire_disk_namespace_mutation_lease(0, "slow", "first", None));
+        let retry_path_pending = poll_once_ready(retry_path_lease.as_mut()).is_none();
+
+        // Disjoint `"peer"` DeleteObjects(["first", "second"]) must finish promptly on the remaining 3 workers.
+        let (peer_del, peer_errs, _) = store
+            .delete_objects(
+                "peer",
+                vec![
+                    SimObjectToDelete {
+                        object_name: "first".to_string(),
+                        ..Default::default()
+                    },
+                    SimObjectToDelete {
+                        object_name: "second".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                opts.clone(),
+            )
+            .await;
+        let peer_progressed_ok = peer_errs == vec![None, None]
+            && peer_del.len() == 2
+            && peer_del.iter().all(|row| row.found)
+            && store.is_locked("slow", "first")
+            && poll_once_ready(retry_path_lease.as_mut()).is_none();
+
+        // Saturate the remaining 3 `LeasedMutation` workers on drive 0 (total 4/4 active)
+        // and verify a 5th concurrent leased mutation stalls until a worker frees up.
+        let mut sat_releases = Vec::with_capacity(3);
+        let mut sat_tasks = Vec::with_capacity(3);
+        for sat_idx in 1..=3 {
+            let bucket = format!("sat-{sat_idx}");
+            let (sat_ent, sat_rel) =
+                store.install_slow_unlink_for_bucket_on_disk(&bucket, "hold", 0);
+            let st = Arc::clone(&store);
+            let op = opts.clone();
+            sat_tasks.push(tokio::spawn(async move {
+                st.delete_objects(
+                    &bucket,
+                    vec![SimObjectToDelete {
+                        object_name: "hold".to_string(),
+                        ..Default::default()
+                    }],
+                    op,
+                )
+                .await
+            }));
+            sat_ent.notified().await;
+            sat_releases.push(sat_rel);
+        }
+        let four_workers_saturated =
+            store.active_leased_workers(0) == MAX_NAMESPACE_WORKERS_PER_DISK;
+
+        let fifth_task = tokio::spawn({
+            let store = Arc::clone(&store);
+            let opts = opts.clone();
+            async move {
+                store
+                    .delete_objects(
+                        "fifth",
+                        vec![SimObjectToDelete {
+                            object_name: "target".to_string(),
+                            ..Default::default()
+                        }],
+                        opts,
+                    )
+                    .await
+            }
+        });
+        for _ in 0..max_enqueue_yields {
+            if store.queued_leased_waiters(0) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let fifth_stalled_at_cap = !fifth_task.is_finished()
+            && store.active_leased_workers(0) == MAX_NAMESPACE_WORKERS_PER_DISK
+            && store.queued_leased_waiters(0) == 1;
+
+        // Release 1 saturation worker -> 5th mutation unblocks immediately.
+        sat_releases[0].notify_one();
+        let (_, fifth_errs, _) = fifth_task.await.expect("join fifth_task");
+        let fifth_resumed_ok = fifth_errs == vec![None];
+        for rel in &sat_releases[1..] {
+            rel.notify_one();
+        }
+        for task in sat_tasks {
+            let (_, sat_errs, _) = task.await.expect("join sat task");
+            assert_eq!(sat_errs, vec![None]);
+        }
+
+        // Verify unleased `Foreground` (`no_lock: true`) retains 1-worker serialization per disk.
+        let (fg_ent, fg_rel) = store.install_slow_unlink_for_bucket_on_disk("fg-raw", "fg-1", 0);
+        let fg_opts = BulkDeleteOptions {
+            no_lock: true,
+            single_pool: true,
+            ..Default::default()
+        };
+        let fg_first = tokio::spawn({
+            let store = Arc::clone(&store);
+            let fg_opts = fg_opts.clone();
+            async move {
+                store
+                    .delete_objects(
+                        "fg-raw",
+                        vec![SimObjectToDelete {
+                            object_name: "fg-1".to_string(),
+                            ..Default::default()
+                        }],
+                        fg_opts,
+                    )
+                    .await
+            }
+        });
+        fg_ent.notified().await;
+        let fg_second = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .delete_objects(
+                        "fg-raw",
+                        vec![SimObjectToDelete {
+                            object_name: "fg-2".to_string(),
+                            ..Default::default()
+                        }],
+                        fg_opts,
+                    )
+                    .await
+            }
+        });
+        for _ in 0..max_enqueue_yields {
+            if store.queued_foreground_waiters(0) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let fg_single_worker_ok = !fg_second.is_finished()
+            && store.active_foreground_workers(0) == 1
+            && store.queued_foreground_waiters(0) == 1;
+        fg_rel.notify_one();
+        let (_, fg1_errs, _) = fg_first.await.expect("join fg_first");
+        let (_, fg2_errs, _) = fg_second.await.expect("join fg_second");
+        let fg_settled_ok = fg1_errs == vec![None]
+            && fg2_errs == vec![None]
+            && store.peak_foreground_workers(0) == FOREGROUND_WORKERS_PER_DISK;
+
+        // Release `("slow", "first")`'s stalled unlink and confirm same-path lease releases.
+        release.notify_one();
+        let acquired_after_release = retry_path_lease.await;
+        drop(acquired_after_release);
+        for _ in 0..32 {
+            if store.active_lock_count() == 0 && store.active_leased_workers(0) == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        // Crash & reboot all drives and reconcile durable surviving objects across every drive.
+        store.crash_and_reboot_all();
+
+        let locks_clean = store.active_lock_count() == 0
+            && store.peak_leased_workers(0) == MAX_NAMESPACE_WORKERS_PER_DISK
+            && (0..topology.total_drives).all(|d| {
+                store.active_leased_workers(d) == 0
+                    && store.queued_leased_waiters(d) == 0
+                    && store.active_foreground_workers(d) == 0
+                    && !store.is_disk_path_locked(d, "slow", "first")
+            });
+
+        let mut durable_survivors_ok = true;
+        for drive_idx in 0..topology.total_drives {
+            let slow_inv = store.list_all_versions_from_disk(drive_idx, "slow").await;
+            let peer_inv = store.list_all_versions_from_disk(drive_idx, "peer").await;
+            let fifth_inv = store.list_all_versions_from_disk(drive_idx, "fifth").await;
+            let slow_keys: Vec<&str> = slow_inv.keys().map(String::as_str).collect();
+            let peer_keys: Vec<&str> = peer_inv.keys().map(String::as_str).collect();
+            let fifth_keys: Vec<&str> = fifth_inv.keys().map(String::as_str).collect();
+            if slow_keys != ["second", "survivor"]
+                || peer_keys != ["survivor"]
+                || fifth_keys != ["survivor"]
+            {
+                durable_survivors_ok = false;
+            }
+        }
+
+        let ok = neg_queue_meta_ok
+            && neg_peer_stalled
+            && neg_settled_ok
+            && queue_meta_ok
+            && slow_cancelled
+            && lease_retained_after_abort
+            && retry_put_blocked
+            && retry_del_blocked
+            && retry_path_pending
+            && peer_progressed_ok
+            && four_workers_saturated
+            && fifth_stalled_at_cap
+            && fifth_resumed_ok
+            && fg_single_worker_ok
+            && fg_settled_ok
+            && locks_clean
+            && durable_survivors_ok;
+
+        probes.always(
+            "bulk_delete.disjoint_leased_delete_progresses_during_stalled_unlink",
+            ok,
+            json!({
+                "topology": topology.name,
+                "neg_peer_stalled": neg_peer_stalled,
+                "neg_settled_ok": neg_settled_ok,
+                "lease_retained_after_abort": lease_retained_after_abort,
+                "retry_put_blocked": retry_put_blocked,
+                "retry_del_blocked": retry_del_blocked,
+                "retry_path_pending": retry_path_pending,
+                "peer_progressed_ok": peer_progressed_ok,
+                "fifth_stalled_at_cap": fifth_stalled_at_cap,
+                "fifth_resumed_ok": fifth_resumed_ok,
+                "fg_single_worker_ok": fg_single_worker_ok,
+                "locks_clean": locks_clean,
+                "durable_survivors_ok": durable_survivors_ok,
+            }),
+        );
+        if !ok {
+            oracle.record_violation(
+                "bulk_delete_disjoint_leased_workers",
+                "slow/peer",
+                "per-disk LeasedMutation worker isolation or NamespaceMutationLease cancellation retention failed (#10775/#10809)",
+            );
+        }
+        trace.push(format!(
+            "bd_p7:ok={ok}:neg_stall={neg_peer_stalled}:fifth_stall={fifth_stalled_at_cap}:fp={}",
+            sha256_hex(&store.disks[0].durable_state_hash())
+        ));
+        ops += 24;
+    }
+
     ops
 }
 
@@ -2675,13 +3543,18 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn single_drive_disjoint_delete_finishes_while_an_unlink_is_stalled() {
-        let store = SimBulkDeleteStore::new(
+    async fn single_worker_foreground_queue_stalls_disjoint_delete_issue_10775_negative_control() {
+        // Negative control reproducing pre-#10809 (`leased_mutation_workers_per_disk = 1`)
+        // on 1x1: when `"slow"` stalls inside physical unlink on `"first"`, the single
+        // per-disk worker is occupied (even after aborting `"slow"`'s caller task), causing
+        // `"peer"`'s disjoint `DeleteObjects` (`["first", "second"]`) to time out!
+        let store = SimBulkDeleteStore::new_with_leased_workers(
             TopologyKind::OneByOne.spec(),
             SimClock::new(),
             SimRng::from_seed(10775),
             0,
             0,
+            1,
         );
         let opts = BulkDeleteOptions {
             single_pool: true,
@@ -2702,43 +3575,318 @@ mod tests {
             }
         }
 
-        // Identical key names in different buckets must have independent locks.
-        let (entered, release) = store.install_slow_unlink("first");
+        let (entered, release) = store.install_slow_unlink_for_bucket_on_disk("slow", "first", 0);
         let slow = tokio::spawn({
             let store = Arc::clone(&store);
             let opts = opts.clone();
-            let objects = batch.to_vec();
-            async move { store.delete_objects("slow", objects, opts).await }
+            async move {
+                store
+                    .delete_objects(
+                        "slow",
+                        vec![SimObjectToDelete {
+                            object_name: "first".into(),
+                            ..Default::default()
+                        }],
+                        opts,
+                    )
+                    .await
+            }
         });
         let deadline = Duration::from_secs(1);
         tokio::time::timeout(deadline, entered.notified())
             .await
             .expect("slow unlink never started");
-        let peer =
-            tokio::time::timeout(deadline, store.delete_objects("peer", batch.to_vec(), opts))
+        assert_eq!(store.active_leased_workers(0), 1);
+
+        let mut peer_task = tokio::spawn({
+            let store = Arc::clone(&store);
+            let objects = batch.to_vec();
+            async move { store.delete_objects("peer", objects, opts).await }
+        });
+        assert!(
+            tokio::time::timeout(deadline, &mut peer_task)
                 .await
-                .expect("unrelated bucket queued behind stalled unlink");
-        assert!(!slow.is_finished());
+                .is_err(),
+            "1-worker pre-#10809 queue must stall disjoint DeleteObjects behind slow unlink"
+        );
+        assert!(!peer_task.is_finished());
+        assert!(store.queued_leased_waiters(0) >= 1);
+
+        // Even after aborting `"slow"`'s caller task, the retained worker permit keeps `"peer"` stalled.
+        slow.abort();
+        assert!(slow.await.expect_err("slow cancelled").is_cancelled());
         assert!(store.is_locked("slow", "first"));
+        assert!(
+            tokio::time::timeout(deadline, &mut peer_task)
+                .await
+                .is_err(),
+            "disjoint DeleteObjects must remain stalled until the physical unlink releases the 1 worker"
+        );
+
         release.notify_one();
-        let slow = tokio::time::timeout(deadline, slow)
+        let (peer_deleted, peer_errors, _) = tokio::time::timeout(deadline, peer_task)
             .await
-            .expect("slow delete did not resume")
-            .expect("join slow delete");
-        for (bucket, (deleted, errors, _)) in [("peer", peer), ("slow", slow)] {
-            assert_eq!(errors, [None, None]);
-            assert_eq!(deleted.len(), batch.len());
-            for (row, object) in deleted.iter().zip(&batch) {
+            .expect("peer delete unblocks once stalled unlink finishes")
+            .expect("join peer delete");
+        assert_eq!(peer_errors, [None, None]);
+        assert_eq!(peer_deleted.len(), batch.len());
+        for _ in 0..32 {
+            if store.active_lock_count() == 0 && store.active_leased_workers(0) == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.active_lock_count(), 0);
+        assert!(!store.is_locked("slow", "first"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_drive_disjoint_delete_finishes_while_an_unlink_is_stalled() {
+        for topo_kind in [TopologyKind::OneByOne, TopologyKind::OneByFour] {
+            let topology = topo_kind.spec();
+            let store =
+                SimBulkDeleteStore::new(topology, SimClock::new(), SimRng::from_seed(10775), 0, 0);
+            let opts = BulkDeleteOptions {
+                single_pool: true,
+                bulk_delete_io_budget: Some(Arc::default()),
+                ..Default::default()
+            };
+            let batch = ["first", "second"].map(|key| SimObjectToDelete {
+                object_name: key.into(),
+                ..Default::default()
+            });
+            for bucket in ["slow", "peer"] {
+                store.create_bucket(bucket, BucketVersioningMode::Unversioned);
+                for key in ["first", "second", "survivor"] {
+                    store
+                        .put_object(
+                            bucket,
+                            key,
+                            format!("{bucket}:{key}").as_bytes(),
+                            false,
+                            false,
+                        )
+                        .await
+                        .expect("seed object");
+                }
+            }
+            for sat_idx in 1..=3 {
+                let bucket = format!("sat-{sat_idx}");
+                store.create_bucket(&bucket, BucketVersioningMode::Unversioned);
+                store
+                    .put_object(&bucket, "hold", b"sat-hold", false, false)
+                    .await
+                    .expect("seed saturation object");
+            }
+            store.create_bucket("fifth", BucketVersioningMode::Unversioned);
+            for key in ["target", "survivor"] {
+                store
+                    .put_object(
+                        "fifth",
+                        key,
+                        format!("fifth:{key}").as_bytes(),
+                        false,
+                        false,
+                    )
+                    .await
+                    .expect("seed fifth object");
+            }
+
+            let (entered, release) =
+                store.install_slow_unlink_for_bucket_on_disk("slow", "first", 0);
+            let slow = tokio::spawn({
+                let store = Arc::clone(&store);
+                let opts = opts.clone();
+                async move {
+                    store
+                        .delete_objects(
+                            "slow",
+                            vec![SimObjectToDelete {
+                                object_name: "first".into(),
+                                ..Default::default()
+                            }],
+                            opts,
+                        )
+                        .await
+                }
+            });
+            let deadline = Duration::from_secs(1);
+            tokio::time::timeout(deadline, entered.notified())
+                .await
+                .expect("slow unlink never started");
+
+            // Abort `"slow"`'s caller task while `"first"` is stalled in physical unlink:
+            // both the `("slow", "first")` namespace key lease and 1 per-disk worker permit
+            // MUST remain held (`os.rs:6305-6325`).
+            slow.abort();
+            assert!(slow.await.expect_err("slow cancelled").is_cancelled());
+            assert!(store.is_locked("slow", "first"));
+            assert!(store.is_disk_path_locked(0, "slow", "first"));
+            assert_eq!(store.active_leased_workers(0), 1);
+
+            // Concurrent retries on `("slow", "first")` must stay blocked on the retained key lease.
+            assert_eq!(
+                store
+                    .put_object("slow", "first", b"retry", false, false)
+                    .await,
+                Err(BulkDeleteError::LockUnavailable)
+            );
+            let (_, retry_errs, _) = store
+                .delete_objects(
+                    "slow",
+                    vec![SimObjectToDelete {
+                        object_name: "first".into(),
+                        ..Default::default()
+                    }],
+                    opts.clone(),
+                )
+                .await;
+            assert_eq!(retry_errs, [Some(BulkDeleteError::LockUnavailable)]);
+            let mut retry_lease = std::pin::pin!(
+                store.acquire_disk_namespace_mutation_lease(0, "slow", "first", None)
+            );
+            assert!(poll_once_ready(retry_lease.as_mut()).is_none());
+
+            // Disjoint `"peer"` DeleteObjects(["first", "second"]) must finish promptly
+            // on the remaining `LeasedMutation` workers (`MAX_NAMESPACE_WORKERS_PER_DISK = 4`).
+            let (peer_deleted, peer_errors, _) = tokio::time::timeout(
+                deadline,
+                store.delete_objects("peer", batch.to_vec(), opts.clone()),
+            )
+            .await
+            .expect("unrelated bucket queued behind stalled unlink");
+            assert_eq!(peer_errors, [None, None]);
+            assert_eq!(peer_deleted.len(), batch.len());
+            for (row, object) in peer_deleted.iter().zip(&batch) {
                 assert!(row.found);
                 assert_eq!(row.object_name, object.object_name);
-                assert!(!store.is_locked(bucket, &row.object_name));
-                assert!(
+                assert!(!store.is_locked("peer", &row.object_name));
+            }
+            assert!(store.is_locked("slow", "first"));
+            assert!(poll_once_ready(retry_lease.as_mut()).is_none());
+
+            // Saturating all 4 `LeasedMutation` workers on drive 0 (1 retained + 3 active)
+            // must stall a 5th concurrent mutation until a worker slot is released.
+            let mut sat_releases = Vec::with_capacity(3);
+            let mut sat_tasks = Vec::with_capacity(3);
+            for sat_idx in 1..=3 {
+                let bucket = format!("sat-{sat_idx}");
+                let (sat_ent, sat_rel) =
+                    store.install_slow_unlink_for_bucket_on_disk(&bucket, "hold", 0);
+                let st = Arc::clone(&store);
+                let op = opts.clone();
+                sat_tasks.push(tokio::spawn(async move {
+                    st.delete_objects(
+                        &bucket,
+                        vec![SimObjectToDelete {
+                            object_name: "hold".into(),
+                            ..Default::default()
+                        }],
+                        op,
+                    )
+                    .await
+                }));
+                tokio::time::timeout(deadline, sat_ent.notified())
+                    .await
+                    .expect("saturation unlink entered");
+                sat_releases.push(sat_rel);
+            }
+            assert_eq!(
+                store.active_leased_workers(0),
+                MAX_NAMESPACE_WORKERS_PER_DISK
+            );
+
+            let mut fifth_task = tokio::spawn({
+                let store = Arc::clone(&store);
+                let opts = opts.clone();
+                async move {
                     store
-                        .read_quorum_history(bucket, &row.object_name)
+                        .delete_objects(
+                            "fifth",
+                            vec![SimObjectToDelete {
+                                object_name: "target".into(),
+                                ..Default::default()
+                            }],
+                            opts,
+                        )
                         .await
-                        .expect("read after delete")
-                        .is_none_or(|history| history.versions.is_empty())
+                }
+            });
+            assert!(
+                tokio::time::timeout(deadline, &mut fifth_task)
+                    .await
+                    .is_err(),
+                "5th concurrent leased mutation must stall when all 4 workers on drive 0 are busy"
+            );
+            assert!(!fifth_task.is_finished());
+            assert_eq!(store.queued_leased_waiters(0), 1);
+
+            // Freeing 1 worker slot immediately unblocks the 5th mutation.
+            sat_releases[0].notify_one();
+            let (_, fifth_errors, _) = tokio::time::timeout(deadline, fifth_task)
+                .await
+                .expect("5th mutation unblocks after worker slot released")
+                .expect("join fifth");
+            assert_eq!(fifth_errors, [None]);
+
+            for rel in &sat_releases[1..] {
+                rel.notify_one();
+            }
+            for task in sat_tasks {
+                let (_, sat_errs, _) = tokio::time::timeout(deadline, task)
+                    .await
+                    .expect("saturation task finishes")
+                    .expect("join saturation task");
+                assert_eq!(sat_errs, [None]);
+            }
+
+            // Release `("slow", "first")`'s stalled unlink, confirm lease release,
+            // crash & reboot all drives, and verify exact surviving durable inventory.
+            release.notify_one();
+            let acquired_retry = tokio::time::timeout(deadline, retry_lease)
+                .await
+                .expect("retained path lease released after physical unlink finished");
+            drop(acquired_retry);
+            for _ in 0..32 {
+                if store.active_lock_count() == 0 && store.active_leased_workers(0) == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+
+            store.crash_and_reboot_all();
+
+            assert_eq!(store.active_lock_count(), 0);
+            assert!(!store.is_locked("slow", "first"));
+            for drive_idx in 0..topology.total_drives {
+                assert_eq!(store.active_leased_workers(drive_idx), 0);
+                assert_eq!(store.queued_leased_waiters(drive_idx), 0);
+                assert!(!store.is_disk_path_locked(drive_idx, "slow", "first"));
+
+                let slow_inv = store.list_all_versions_from_disk(drive_idx, "slow").await;
+                assert_eq!(
+                    slow_inv.keys().map(String::as_str).collect::<Vec<_>>(),
+                    vec!["second", "survivor"],
+                    "topology {topo_kind} drive {drive_idx}"
                 );
+                assert_eq!(slow_inv["second"][0].payload, b"slow:second");
+                assert_eq!(slow_inv["survivor"][0].payload, b"slow:survivor");
+
+                let peer_inv = store.list_all_versions_from_disk(drive_idx, "peer").await;
+                assert_eq!(
+                    peer_inv.keys().map(String::as_str).collect::<Vec<_>>(),
+                    vec!["survivor"],
+                    "topology {topo_kind} drive {drive_idx}"
+                );
+                assert_eq!(peer_inv["survivor"][0].payload, b"peer:survivor");
+
+                let fifth_inv = store.list_all_versions_from_disk(drive_idx, "fifth").await;
+                assert_eq!(
+                    fifth_inv.keys().map(String::as_str).collect::<Vec<_>>(),
+                    vec!["survivor"],
+                    "topology {topo_kind} drive {drive_idx}"
+                );
+                assert_eq!(fifth_inv["survivor"][0].payload, b"fifth:survivor");
             }
         }
     }
