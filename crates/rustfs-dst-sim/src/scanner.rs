@@ -38,6 +38,7 @@
 use crate::ecstore::{PutConditions, SimCluster, StoreError, fsync_dir_chain};
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
+use crate::pools::check_scanner_pool_cleanup;
 use crate::topology::TopologySpec;
 use bytes::Bytes;
 use rustfs_dst_faults::probe::{AssertionKind, ProbeRegistry};
@@ -3168,6 +3169,37 @@ pub async fn run_scanner_ilm_repl_tier_coupling_scenario(
 //     #8564, backlog#2932, backlog#3296, backlog#2147)
 // ---------------------------------------------------------------------------
 
+fn scanner_worker_limit(active_gets: usize, max: usize) -> usize {
+    if active_gets > 0 { 1 } else { max }
+}
+
+async fn probe_staged_parts(
+    disk: &impl DiskIo,
+    dir: &str,
+    batch_size: usize,
+) -> Result<Vec<u32>, DiskError> {
+    if batch_size == 0 {
+        return Err(DiskError::Io("batch_size must be > 0".to_string()));
+    }
+    let mut parts = Vec::new();
+    for batch in disk.list_dir(dir).await?.chunks(batch_size) {
+        for entry in batch {
+            let Some(part_number) = entry
+                .strip_prefix("part.")
+                .and_then(|part| part.parse::<u32>().ok())
+                .filter(|part_number| (1..=10_000).contains(part_number))
+            else {
+                continue;
+            };
+            if !disk.stat(&format!("{dir}/{entry}")).await?.is_dir {
+                parts.push(part_number);
+            }
+        }
+    }
+    parts.sort_unstable();
+    Ok(parts)
+}
+
 pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     topology: TopologySpec,
     seed: u64,
@@ -3206,43 +3238,46 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     let memory_strictly_bounded = peak_cache_entries <= CACHE_CAP;
 
     // 2. Dynamic concurrency re-sampling (#8477):
-    //    A single foreground GetObject at t=0 drops concurrency to 1, then ends;
-    //    scanner MUST re-sample concurrency during the cycle and scale back up!
-    let max_concurrency = topology.drives_per_node.max(2);
-    let mut concurrency_samples = Vec::new();
-    for step in 0..6usize {
-        let inflight_foreground_gets = if step == 0 { 1 } else { 0 };
-        let c = if inflight_foreground_gets > 0 {
-            1
-        } else {
-            max_concurrency
-        };
-        concurrency_samples.push(c);
-        ops += 1;
-    }
-    let concurrency_recovered =
-        concurrency_samples[0] == 1 && *concurrency_samples.last().unwrap() == max_concurrency;
-
-    // 3. Transient drive error recovery (#9469, #9488):
-    //    An online local drive hitting one transient read error MUST probe & recover
-    //    automatically instead of staying marked faulty until process restart!
+    //    Record a pending foreground read, sample its worker limit via biased join,
+    //    and verify the scheduler restores the idle limit after the read completes.
     let drive = SimDiskIo::new("local-drive-0", rng.fork("local-drive"));
     drive
         .write_file("probe/health", Bytes::from_static(b"ok"))
         .await
         .unwrap();
+    let max_concurrency = topology.drives_per_node.max(2);
+    let active_gets = std::cell::Cell::new(0usize);
+    let (finish_get, ready_to_read) = tokio::sync::oneshot::channel();
+    let foreground = async {
+        active_gets.set(1);
+        ready_to_read.await.unwrap();
+        let result = drive.read_file("probe/health").await;
+        active_gets.set(0);
+        result
+    };
+    let scan = async {
+        let limit = scanner_worker_limit(active_gets.get(), max_concurrency);
+        finish_get.send(()).unwrap();
+        limit
+    };
+    let (read, busy_limit) = tokio::join!(biased; foreground, scan);
+    let idle_limit = scanner_worker_limit(active_gets.get(), max_concurrency);
+    let concurrency_recovered =
+        read.as_deref() == Ok(b"ok".as_slice()) && busy_limit == 1 && idle_limit == max_concurrency;
+    ops += 3;
+
+    // 3. Transient drive error recovery (#9469, #9488):
+    //    An online local drive hitting one transient read error MUST probe & recover
+    //    automatically instead of staying marked faulty until process restart!
     drive.set_faults(DiskFaultConfig {
         read_error_prob: 1.0,
         ..Default::default()
     });
-    let mut marked_faulty = drive.read_file("probe/health").await.is_err();
-    // Transient fault clears -> health probe succeeds -> drive leaves faulty state!
+    let fault_observed = matches!(drive.read_file("probe/health").await, Err(DiskError::Io(_)));
     drive.set_faults(DiskFaultConfig::default());
     clock.advance(Duration::from_secs(5));
-    if marked_faulty && drive.read_file("probe/health").await.is_ok() {
-        marked_faulty = false;
-    }
-    let drive_recovered = !marked_faulty;
+    let drive_recovered =
+        fault_observed && drive.read_file("probe/health").await.as_deref() == Ok(b"ok".as_slice());
     ops += 2;
 
     // 4. Periodic status read uses a lock-free snapshot while an exclusive namespace
@@ -3263,18 +3298,25 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     let status_nonblocking = observed_status.0 == 1 && (after_status_ms - before_status_ms) == 0;
 
     // 5. Bounded `part.N` probe > 64 parts (backlog#2932):
-    //    paginated traversal visits all 96 parts recoverably without truncating at 64.
-    let total_parts = 96usize;
-    let page_limit = 64usize;
-    let mut cursor = 0usize;
-    let mut probed_parts = 0usize;
-    while cursor < total_parts {
-        let batch = (total_parts - cursor).min(page_limit);
-        probed_parts += batch;
-        cursor += batch;
-        ops += 1;
+    //    real filesystem metadata probes over multiple batches skip system metadata,
+    //    out-of-range part numbers, and directories named like parts.
+    for part in 1..=96 {
+        drive
+            .write_file(&format!("upload/part.{part}"), Bytes::from_static(b"p"))
+            .await
+            .unwrap();
     }
-    let parts_over_64_ok = probed_parts == total_parts;
+    for ignored in [
+        "upload/.usage-progress.json",
+        "upload/part.0",
+        "upload/part.10001",
+    ] {
+        drive.write_file(ignored, Bytes::new()).await.unwrap();
+    }
+    drive.create_dir_all("upload/part.97").await.unwrap();
+    let probed_parts = probe_staged_parts(&drive, "upload", 64).await.unwrap();
+    let parts_over_64_ok = probed_parts.iter().copied().eq(1..=96);
+    ops += 2;
 
     // 6. Pool decommission / rebalance / on-demand migration scanner pause-backlog
     //    fencing (#7967, #8667, #7968, #8564, backlog#3296, backlog#2147):
@@ -3451,17 +3493,21 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
         .collect();
     let odm_shadow_ok = odm_migrated == ["legacy-a", "legacy-b"];
 
+    let cleanup_retried = check_scanner_pool_cleanup(topology, seed, probes.clone(), trace).await;
+    ops += 8;
+
     let pool_fence_ok = pause_proof_consistent
         && source_remaining.is_empty()
         && dest_pool_objects.len() == 10
         && source_cleanup_retries >= 1
         && !listing_saw_file_corrupt
         && internal_meta_skipped
-        && odm_shadow_ok;
+        && odm_shadow_ok
+        && cleanup_retried;
 
     trace.push(format!(
-        "pacing_fence:peak_cache={peak_cache_entries}:c_end={}:parts={probed_parts}:cleanup_retries={source_cleanup_retries}",
-        concurrency_samples.last().unwrap()
+        "pacing_fence:peak_cache={peak_cache_entries}:busy={busy_limit}:idle={idle_limit}:parts={}:cleanup_retries={source_cleanup_retries}:drive_recovered={drive_recovered}",
+        probed_parts.len()
     ));
 
     probes.always(
@@ -3472,7 +3518,7 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     probes.always(
         "invariant.scanner_concurrency_recovers_after_transient_get",
         concurrency_recovered,
-        json!({"samples": concurrency_samples}),
+        json!({"busy_limit": busy_limit, "idle_limit": idle_limit}),
     );
     probes.always(
         "invariant.scanner_online_drive_recovers_from_transient_fault",
@@ -3487,15 +3533,26 @@ pub async fn run_scanner_pacing_memory_pool_fence_scenario(
     probes.always(
         "invariant.scanner_part_probe_handles_over_64_parts",
         parts_over_64_ok,
-        json!({"probed_parts": probed_parts}),
+        json!({"probed_parts": probed_parts.len()}),
     );
     probes.always(
         "invariant.scanner_pool_pause_backlog_and_cleanup_converge",
         pool_fence_ok,
-        json!({"source_remaining": source_remaining.len(), "dest_count": dest_pool_objects.len(), "retries": source_cleanup_retries}),
+        json!({"source_remaining": source_remaining.len(), "dest_count": dest_pool_objects.len(), "retries": source_cleanup_retries, "cleanup_retried": cleanup_retried}),
+    );
+    probes.always(
+        "invariant.scanner_pool_cleanup_converges_after_lock_contention",
+        cleanup_retried,
+        json!({"cleanup_retried": cleanup_retried}),
     );
 
-    if !memory_strictly_bounded || !concurrency_recovered || !drive_recovered || !pool_fence_ok {
+    if !memory_strictly_bounded
+        || !concurrency_recovered
+        || !drive_recovered
+        || !status_nonblocking
+        || !parts_over_64_ok
+        || !pool_fence_ok
+    {
         oracle.record_violation(
             "scanner_pacing_memory_pool_fence",
             "scanner-pacer",
@@ -6890,5 +6947,31 @@ mod continuous_write_usage_tests {
             assert_eq!(t1, t2);
             assert_eq!(p1.snapshot(), p2.snapshot());
         }
+    }
+
+    #[tokio::test]
+    async fn staged_part_probe_skips_metadata_and_validates_beyond_first_batch() {
+        let disk = SimDiskIo::new("parts", SimRng::from_seed(88));
+        for part in [1, 2, 4, 10_000] {
+            disk.write_file(&format!("upload/part.{part}"), Bytes::new())
+                .await
+                .unwrap();
+        }
+        for invalid in [
+            "upload/.usage-progress.json",
+            "upload/part.0",
+            "upload/part.10001",
+            "upload/part.invalid",
+        ] {
+            disk.write_file(invalid, Bytes::new()).await.unwrap();
+        }
+        disk.create_dir_all("upload/part.3").await.unwrap();
+
+        assert!(matches!(
+            probe_staged_parts(&disk, "upload", 0).await,
+            Err(DiskError::Io(_))
+        ));
+        let parts = probe_staged_parts(&disk, "upload", 2).await.unwrap();
+        assert_eq!(parts, [1, 2, 4, 10_000]);
     }
 }

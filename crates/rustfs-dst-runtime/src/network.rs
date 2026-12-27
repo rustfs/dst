@@ -221,6 +221,20 @@ impl SimNetwork {
         inner.links.insert((from.into(), to.into()), profile);
     }
 
+    /// Add directed link latency and drop faults while preserving any active cut.
+    pub fn clog_link(
+        &self,
+        from: impl Into<NodeId>,
+        to: impl Into<NodeId>,
+        mut profile: LinkFaultProfile,
+    ) {
+        let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let key = (from.into(), to.into());
+        let current = inner.links.get(&key).unwrap_or(&inner.default_profile);
+        profile.partitioned |= current.partitioned;
+        inner.links.insert(key, profile);
+    }
+
     /// Symmetrically partition two groups of nodes (`group_a` cannot talk to `group_b`).
     pub fn partition_groups(&self, group_a: &[String], group_b: &[String]) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
@@ -700,5 +714,39 @@ mod tests {
             net.bytes_sent_snapshot().get("repl.Sync").copied(),
             Some(5_000)
         );
+    }
+
+    #[tokio::test]
+    async fn adding_a_clog_preserves_the_active_partition() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let net = SimNetwork::new(clock, SimRng::from_seed(7));
+        net.register("n2", Arc::new(FailingHandler));
+        net.partition_one_way("n1", "n2");
+        net.clog_link(
+            "n1",
+            "n2",
+            LinkFaultProfile {
+                min_delay_ms: 1,
+                ..Default::default()
+            },
+        );
+        let result = net
+            .call("n1", "n2", RpcFrame::new("test", Vec::new()))
+            .await;
+        assert!(matches!(result, Err(NetError::Partitioned { .. })));
+
+        // Negative control: raw `set_link_profile` with `partitioned: false` clears the cut.
+        net.set_link_profile(
+            "n1",
+            "n2",
+            LinkFaultProfile {
+                min_delay_ms: 1,
+                ..Default::default()
+            },
+        );
+        let cleared = net
+            .call("n1", "n2", RpcFrame::new("test", Vec::new()))
+            .await;
+        assert!(matches!(cleared, Err(NetError::Io(_))));
     }
 }

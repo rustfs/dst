@@ -116,8 +116,7 @@ impl ConsistencyOracle {
             is_deleted: false,
             payload_sha256: Some(payload_sha256),
         };
-        self.acked.insert(full_key.to_string(), state);
-        self.indeterminate.remove(full_key);
+        self.record_ack(full_key, state);
     }
 
     pub fn record_acked_delete(&mut self, full_key: &str, generation: u64, version_id: String) {
@@ -127,8 +126,83 @@ impl ConsistencyOracle {
             is_deleted: true,
             payload_sha256: None,
         };
+        self.record_ack(full_key, state);
+    }
+
+    pub(crate) fn known_generation_floor(&self, full_key: &str) -> u64 {
+        self.acked
+            .get(full_key)
+            .map(|previous| previous.generation)
+            .into_iter()
+            .chain(
+                self.observed
+                    .get(full_key)
+                    .map(|previous| previous.generation),
+            )
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn record_ack(&mut self, full_key: &str, state: CommittedState) {
+        let previous_generation = self.known_generation_floor(full_key);
+        if state.generation <= previous_generation {
+            self.record_violation(
+                "acknowledged_generation_regressed",
+                full_key,
+                format!(
+                    "acknowledged generation {} after generation {previous_generation}",
+                    state.generation
+                ),
+            );
+            return;
+        }
         self.acked.insert(full_key.to_string(), state);
         self.indeterminate.remove(full_key);
+    }
+
+    /// Finalize an acknowledged mutation that executed concurrently in a batch
+    /// whose in-flight reads may already have observed `state` (or a higher
+    /// concurrent indeterminate mutation in the same batch).
+    pub(crate) fn record_concurrent_ack(
+        &mut self,
+        full_key: &str,
+        pre_batch_floor: u64,
+        state: CommittedState,
+    ) {
+        let acked_floor = self
+            .acked
+            .get(full_key)
+            .map_or(0, |previous| previous.generation)
+            .max(pre_batch_floor);
+        if state.generation <= acked_floor {
+            self.record_violation(
+                "acknowledged_generation_regressed",
+                full_key,
+                format!(
+                    "acknowledged generation {} after generation {acked_floor}",
+                    state.generation
+                ),
+            );
+            return;
+        }
+        if let Some(ref hash) = state.payload_sha256 {
+            self.ever_written_hashes
+                .entry(full_key.to_string())
+                .or_default()
+                .insert(hash.clone());
+        }
+        let ack_gen = state.generation;
+        self.acked.insert(full_key.to_string(), state);
+        let clear_all = match self.indeterminate.get_mut(full_key) {
+            Some(entries) => {
+                entries.retain(|entry| entry.generation > ack_gen);
+                entries.is_empty()
+            }
+            None => false,
+        };
+        if clear_all {
+            self.indeterminate.remove(full_key);
+        }
     }
 
     pub fn record_indeterminate_delete(
@@ -550,5 +624,41 @@ mod tests {
         // Post-release re-acquisition with equal or lower fence token must violate!
         oracle.check_lock_acquired("bkt/res", "owner-2", 5);
         assert_eq!(oracle.violations()[0].invariant, "lock_fence_monotonic");
+    }
+
+    #[test]
+    fn acknowledged_generation_cannot_regress_without_an_intervening_read() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.record_acked_put(KEY, 2, "new".into(), sha256_hex(b"new"));
+        oracle.record_acked_delete(KEY, 2, "same-generation".into());
+        oracle.record_acked_put(KEY, 1, "old".into(), sha256_hex(b"old"));
+        assert_eq!(oracle.acked_keys()[KEY].generation, 2);
+        assert!(
+            oracle
+                .violations()
+                .iter()
+                .all(|violation| { violation.invariant == "acknowledged_generation_regressed" })
+        );
+        assert_eq!(oracle.violations().len(), 2);
+        oracle.check_read_present(KEY, 1, b"old");
+        assert_eq!(oracle.violations()[2].invariant, "linearizable_read");
+    }
+
+    #[test]
+    fn acknowledged_generation_cannot_regress_below_observed_indeterminate_mutation() {
+        let mut oracle = ConsistencyOracle::new(ProbeRegistry::new());
+        oracle.record_indeterminate_put(KEY, 3, "v3".into(), sha256_hex(b"v3"));
+        oracle.check_get_result(KEY, &get_result(3, "v3", b"v3"));
+        assert!(oracle.is_valid());
+
+        oracle.record_acked_put(KEY, 3, "v3-dup".into(), sha256_hex(b"v3-dup"));
+        oracle.record_acked_delete(KEY, 2, "v2-stale".into());
+        assert_eq!(oracle.violations().len(), 2);
+        assert!(
+            oracle
+                .violations()
+                .iter()
+                .all(|v| v.invariant == "acknowledged_generation_regressed")
+        );
     }
 }

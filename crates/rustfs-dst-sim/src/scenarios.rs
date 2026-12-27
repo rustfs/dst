@@ -53,7 +53,7 @@ use crate::governance::{
     run_lifecycle_transition_scenario, run_tiered_restore_scenario,
     run_tiering_management_scenario, run_worm_scenario,
 };
-use crate::oracle::{ConsistencyOracle, InvariantViolation};
+use crate::oracle::{CommittedState, ConsistencyOracle, InvariantViolation};
 use crate::overwrite_recovery::run_overwrite_recovery_fencing_scenario;
 use crate::pools::{
     run_decommission_consistency_safety_scenario, run_expansion_decommission_all_features_scenario,
@@ -1289,22 +1289,21 @@ fn run_turmoil_scenario(topology: TopologySpec, seed: u64) -> ScenarioReport {
     }
 }
 
-fn hash_trace(cluster: &SimCluster, extra_events: &[String]) -> String {
+pub(crate) fn hash_trace(cluster: &SimCluster, extra_events: &[String]) -> String {
     let mut hasher = Sha256::new();
     for ev in extra_events {
         hasher.update(b"E:");
+        hasher.update((ev.len() as u64).to_le_bytes());
         hasher.update(ev.as_bytes());
-        hasher.update(b"\n");
     }
     for net_ev in cluster.network.trace_snapshot() {
         hasher.update(b"N:");
         hasher.update(net_ev.seq.to_le_bytes());
         hasher.update(net_ev.at_ms.to_le_bytes());
-        hasher.update(net_ev.from.as_bytes());
-        hasher.update(b"->");
-        hasher.update(net_ev.to.as_bytes());
-        hasher.update(net_ev.method.as_bytes());
-        hasher.update(net_ev.outcome.as_bytes());
+        for field in [&net_ev.from, &net_ev.to, &net_ev.method, &net_ev.outcome] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
     }
     for (node_id, env) in &cluster.nodes {
         for (idx, disk) in env.disks.iter().enumerate() {
@@ -2374,6 +2373,7 @@ async fn scenario_erasure_quorum(
         ),
         cluster.get_object(&nodes[2 % nodes.len()], bucket, cas_key),
     );
+    let cas_pre_floor = oracle.known_generation_floor(&cas_full);
     let cas_winners = usize::from(cas_a.is_ok()) + usize::from(cas_b.is_ok());
     cluster.probes.always(
         "invariant.concurrent_if_match_at_most_one_winner",
@@ -2404,6 +2404,7 @@ async fn scenario_erasure_quorum(
     // A split vote can leave both attempts without a lock. Each failure here
     // precedes any object write. With the contenders finished and the cluster
     // healthy, one serial retry with the original ETag must make progress.
+    let mut cas_retried_serially = false;
     if matches!(
         (&cas_a, &cas_b),
         (
@@ -2418,6 +2419,7 @@ async fn scenario_erasure_quorum(
         cas_a = cluster
             .put_object(&nodes[0], bucket, cas_key, &p_cas_a, cas_conditions.clone())
             .await;
+        cas_retried_serially = true;
         ops += 1;
     }
     cluster.probes.always(
@@ -2431,7 +2433,20 @@ async fn scenario_erasure_quorum(
         _ => None,
     };
     if let Some((res, winner_hash, other_node, other_payload)) = winner {
-        oracle.record_acked_put(&cas_full, res.generation, res.version_id, winner_hash);
+        if cas_retried_serially {
+            oracle.record_acked_put(&cas_full, res.generation, res.version_id, winner_hash);
+        } else {
+            oracle.record_concurrent_ack(
+                &cas_full,
+                cas_pre_floor,
+                CommittedState {
+                    generation: res.generation,
+                    version_id: res.version_id,
+                    is_deleted: false,
+                    payload_sha256: Some(winner_hash),
+                },
+            );
+        }
         let stale = cluster
             .put_object(other_node, bucket, cas_key, other_payload, cas_conditions)
             .await;
@@ -2496,6 +2511,7 @@ async fn scenario_erasure_quorum(
         cluster.delete_object(&nodes[1 % nodes.len()], bucket, race_key),
         cluster.get_object(&nodes[2 % nodes.len()], bucket, race_key),
     );
+    let race_pre_floor = oracle.known_generation_floor(&race_full);
     let mut race_muts: Vec<(u64, String, Option<String>)> = Vec::new();
     if let Ok(res) = race_put {
         oracle.record_indeterminate_put(
@@ -2517,11 +2533,16 @@ async fn scenario_erasure_quorum(
     }
     race_muts.sort_by_key(|(g, _, _)| *g);
     for (g, vid, maybe_hash) in race_muts {
-        if let Some(h) = maybe_hash {
-            oracle.record_acked_put(&race_full, g, vid, h);
-        } else {
-            oracle.record_acked_delete(&race_full, g, vid);
-        }
+        oracle.record_concurrent_ack(
+            &race_full,
+            race_pre_floor,
+            CommittedState {
+                generation: g,
+                version_id: vid,
+                is_deleted: maybe_hash.is_none(),
+                payload_sha256: maybe_hash,
+            },
+        );
     }
     ops += 3;
 
@@ -2886,21 +2907,24 @@ async fn scenario_multipart_commit(
     // Create multipart upload with 3 parts.
     let upload_id = cluster.create_multipart_with_sha256(bucket, key, true);
     let mut full_mp_payload = Vec::new();
+    let mut manifest = Vec::new();
     for part_no in 1..=3u32 {
         let part_data = deterministic_payload(rng, 512, 1536);
         full_mp_payload.extend_from_slice(&part_data);
-        cluster
-            .upload_part_with_checksum(
-                &nodes[part_no as usize % nodes.len()],
-                &upload_id,
-                part_no,
-                &part_data,
-                Some(PartChecksum::Sha256(&crate::erasure::sha256_hex(
+        manifest.push(
+            cluster
+                .upload_part_with_checksum(
+                    &nodes[part_no as usize % nodes.len()],
+                    &upload_id,
+                    part_no,
                     &part_data,
-                ))),
-            )
-            .await
-            .expect("upload_part");
+                    Some(PartChecksum::Sha256(&crate::erasure::sha256_hex(
+                        &part_data,
+                    ))),
+                )
+                .await
+                .expect("upload_part"),
+        );
     }
     for (case, checksum) in [
         ("missing", None),
@@ -2951,16 +2975,32 @@ async fn scenario_multipart_commit(
         v1_node.clone(),
         *v1_drive,
     );
-    let completed = cluster
-        .complete_multipart(&nodes[0], &upload_id)
-        .await
-        .expect("complete_multipart must tolerate 1 crashed drive within write quorum");
+    let completed_res = cluster
+        .complete_multipart_with_parts(&nodes[0], &upload_id, &manifest)
+        .await;
     let v1_after = cluster.nodes[v1_node].disks[*v1_drive].crash_count();
     cluster.probes.always(
         "invariant.multipart_before_commit_crash_fired",
         v1_after == v1_before + 1,
         json!({"node": v1_node, "drive": v1_drive}),
     );
+    let completed = if cluster.topology.total_drives == 1 {
+        assert!(
+            matches!(completed_res, Err(StoreError::WriteQuorumNotMet { .. })),
+            "single-drive pre-commit crash must abort cleanly: {completed_res:?}"
+        );
+        let intact_v1 = cluster
+            .get_object(&nodes[0], bucket, key)
+            .await
+            .expect("v1 intact after single-drive pre-commit crash");
+        oracle.check_get_result(&full, &intact_v1);
+        cluster
+            .complete_multipart_with_parts(&nodes[0], &upload_id, &manifest)
+            .await
+            .expect("retry complete_multipart after single-drive pre-commit crash")
+    } else {
+        completed_res.expect("complete_multipart must tolerate 1 crashed drive within write quorum")
+    };
     oracle.record_acked_put(&full, completed.generation, completed.version_id, mp_hash);
     trace.push(format!(
         "multipart_complete:{full}:g{}",
@@ -2977,19 +3017,46 @@ async fn scenario_multipart_commit(
     // on a rotated seeded drive to verify durability + orphan tmp reclamation after crash!
     let upload_id2 = cluster.create_multipart(bucket, key);
     let mut full_mp_payload2 = Vec::new();
+    let mut manifest2 = Vec::new();
     for part_no in 1..=2u32 {
         let part_data = deterministic_payload(rng, 512, 1024);
         full_mp_payload2.extend_from_slice(&part_data);
-        cluster
-            .upload_part(
-                &nodes[part_no as usize % nodes.len()],
-                &upload_id2,
-                part_no,
-                &part_data,
-            )
-            .await
-            .expect("upload_part round 2");
+        manifest2.push(
+            cluster
+                .upload_part_with_etag(
+                    &nodes[part_no as usize % nodes.len()],
+                    &upload_id2,
+                    part_no,
+                    &part_data,
+                )
+                .await
+                .expect("upload_part round 2"),
+        );
     }
+    let empty_manifest_rejected = matches!(
+        cluster
+            .complete_multipart_with_parts(&nodes[0], &upload_id2, &[])
+            .await,
+        Err(StoreError::EmptyMultipartManifest)
+    );
+    let unordered_manifest_rejected = matches!(
+        cluster
+            .complete_multipart_with_parts(
+                &nodes[0],
+                &upload_id2,
+                &[manifest2[1].clone(), manifest2[0].clone()],
+            )
+            .await,
+        Err(StoreError::InvalidMultipartPartOrder)
+    );
+    cluster.probes.always(
+        "invariant.multipart_manifest_rejects_empty_and_unordered",
+        empty_manifest_rejected && unordered_manifest_rejected,
+        json!({
+            "empty_rejected": empty_manifest_rejected,
+            "unordered_rejected": unordered_manifest_rejected,
+        }),
+    );
     let mp_hash2 = oracle.record_submitted_payload(&full, &full_mp_payload2);
     let (v2_node, v2_drive, _) = &slots[(rng.gen_range_usize(slots.len()) + 1) % slots.len()];
     let v2_before = cluster.nodes[v2_node].disks[*v2_drive].crash_count();
@@ -2999,25 +3066,45 @@ async fn scenario_multipart_commit(
         v2_node.clone(),
         *v2_drive,
     );
-    let completed2 = cluster
-        .complete_multipart(&nodes[0], &upload_id2)
-        .await
-        .expect("complete_multipart tolerates post-commit crash before cleanup");
+    let completed2_res = cluster
+        .complete_multipart_with_parts(&nodes[0], &upload_id2, &manifest2)
+        .await;
     let v2_after = cluster.nodes[v2_node].disks[*v2_drive].crash_count();
     cluster.probes.always(
         "invariant.multipart_after_commit_crash_fired",
         v2_after == v2_before + 1,
         json!({"node": v2_node, "drive": v2_drive}),
     );
-    oracle.record_acked_put(
-        &full,
-        completed2.generation,
-        completed2.version_id,
-        mp_hash2,
-    );
-    trace.push(format!(
-        "multipart_post_commit_crash:{full}:g{}",
+    let completed2_gen = if cluster.topology.total_drives == 1 {
+        assert!(
+            matches!(completed2_res, Err(StoreError::WriteQuorumNotMet { .. })),
+            "single-drive post-commit crash drops RPC ack: {completed2_res:?}"
+        );
+        cluster.abort_multipart(&nodes[0], &upload_id2).await;
+        let committed_on_disk = cluster
+            .get_object(&nodes[0], bucket, key)
+            .await
+            .expect("post-commit crash on 1x1 preserves committed xl.meta");
+        oracle.record_acked_put(
+            &full,
+            committed_on_disk.generation,
+            committed_on_disk.version_id,
+            mp_hash2,
+        );
+        committed_on_disk.generation
+    } else {
+        let completed2 =
+            completed2_res.expect("complete_multipart tolerates post-commit crash before cleanup");
+        oracle.record_acked_put(
+            &full,
+            completed2.generation,
+            completed2.version_id,
+            mp_hash2,
+        );
         completed2.generation
+    };
+    trace.push(format!(
+        "multipart_post_commit_crash:{full}:g{completed2_gen}"
     ));
 
     let post2 = cluster
@@ -3422,6 +3509,7 @@ async fn scenario_swizzle_clog_chaos(
         touched_keys.extend(not_founds_by_key.keys().cloned());
 
         for full in touched_keys {
+            let batch_pre_floor = oracle.known_generation_floor(&full);
             let mut batch_muts = muts_by_key.remove(&full).unwrap_or_default();
             batch_muts.sort_by_key(|(g, _, _, _)| *g);
             for (g, vid, maybe_hash, _) in &batch_muts {
@@ -3471,24 +3559,18 @@ async fn scenario_swizzle_clog_chaos(
                 }
             }
 
-            if let Some((ack_gen, ack_vid, ack_hash, _)) = batch_muts
-                .iter()
-                .rev()
-                .find(|(_, _, _, is_acked)| *is_acked)
-            {
-                if let Some(h) = ack_hash {
-                    oracle.record_acked_put(&full, *ack_gen, ack_vid.clone(), h.clone());
-                } else {
-                    oracle.record_acked_delete(&full, *ack_gen, ack_vid.clone());
-                }
-                for (g, vid, maybe_hash, is_acked) in &batch_muts {
-                    if !is_acked && *g > *ack_gen {
-                        if let Some(h) = maybe_hash {
-                            oracle.record_indeterminate_put(&full, *g, vid.clone(), h.clone());
-                        } else {
-                            oracle.record_indeterminate_delete(&full, *g, vid.clone());
-                        }
-                    }
+            for (ack_gen, ack_vid, ack_hash, is_acked) in &batch_muts {
+                if *is_acked {
+                    oracle.record_concurrent_ack(
+                        &full,
+                        batch_pre_floor,
+                        CommittedState {
+                            generation: *ack_gen,
+                            version_id: ack_vid.clone(),
+                            is_deleted: ack_hash.is_none(),
+                            payload_sha256: ack_hash.clone(),
+                        },
+                    );
                 }
             }
         }
@@ -3541,7 +3623,7 @@ async fn apply_fault(cluster: &SimCluster, bucket: &str, action: &FaultAction) {
             reply_drop_pct,
             max_delay_ms,
         } => {
-            cluster.network.set_link_profile(
+            cluster.network.clog_link(
                 from,
                 to,
                 LinkFaultProfile {
@@ -3637,6 +3719,76 @@ async fn apply_fault(cluster: &SimCluster, bucket: &str, action: &FaultAction) {
         }
         FaultAction::HealAll => {
             cluster.heal_infrastructure();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustfs_dst_runtime::network::{NetError, Network, RpcFrame};
+
+    #[test]
+    fn s3_tables_replay_fingerprints_include_writer_order_and_committed_lineage() {
+        let run = |seed| run_scenario(ScenarioKind::S3Tables, TopologyKind::ThreeByTwo, seed);
+        let first = run(1);
+        let second = run(2);
+        assert!(first.passed && second.passed);
+        assert_eq!(first, run(1));
+        assert_ne!(first.trace_sha256, second.trace_sha256);
+    }
+
+    #[test]
+    fn hash_trace_length_prefixing_prevents_boundary_collisions() {
+        let cluster = SimCluster::new(TopologyKind::OneByOne.spec(), 42);
+        let single_with_embedded_marker = vec!["a\nE:b".to_string()];
+        let two_separate_events = vec!["a".to_string(), "b".to_string()];
+        assert_ne!(
+            hash_trace(&cluster, &single_with_embedded_marker),
+            hash_trace(&cluster, &two_separate_events),
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_fault_clog_link_preserves_existing_partition() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 99);
+        apply_fault(
+            &cluster,
+            "bkt",
+            &FaultAction::AsymmetricCut {
+                from: "n1".to_string(),
+                to: "n2".to_string(),
+            },
+        )
+        .await;
+        apply_fault(
+            &cluster,
+            "bkt",
+            &FaultAction::ClogLink {
+                from: "n1".to_string(),
+                to: "n2".to_string(),
+                drop_pct: 10,
+                reply_drop_pct: 10,
+                max_delay_ms: 5,
+            },
+        )
+        .await;
+        let res = cluster
+            .network
+            .call("n1", "n2", RpcFrame::new("ping", Vec::new()))
+            .await;
+        assert!(matches!(res, Err(NetError::Partitioned { .. })));
+    }
+
+    #[test]
+    fn multipart_commit_runs_cleanly_on_single_node_topologies() {
+        for topo in [TopologyKind::OneByOne, TopologyKind::OneByFour] {
+            let report = run_scenario(ScenarioKind::MultipartCommit, topo, 2026);
+            assert!(
+                report.passed,
+                "{topo} multipart-commit failed: {:?}",
+                report.violations
+            );
         }
     }
 }

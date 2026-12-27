@@ -27,7 +27,7 @@ use rustfs_dst_faults::probe::ProbeRegistry;
 use rustfs_dst_sim::oracle::InvariantViolation;
 use rustfs_dst_sim::scenarios::{ScenarioKind, ScenarioReport, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::panic::{UnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -406,6 +406,7 @@ fn format_expansion_gate_report(
 
 struct CampaignAggregation {
     aggregate_probes: ProbeRegistry,
+    scenario_probes: BTreeMap<String, ProbeRegistry>,
     failures: Vec<ScenarioReport>,
     expansion_gate_reports: Vec<serde_json::Value>,
     total_ops: u64,
@@ -419,12 +420,17 @@ fn aggregate_campaign(
     include_model_trace: bool,
 ) -> CampaignAggregation {
     let aggregate_probes = ProbeRegistry::new();
+    let mut scenario_probes: BTreeMap<String, ProbeRegistry> = BTreeMap::new();
     let mut failures = Vec::new();
     let mut expansion_gate_reports = Vec::new();
     let mut total_ops = 0u64;
     for outcome in outcomes {
         total_ops += outcome.report.operations;
         aggregate_probes.merge_from(&outcome.report.probes);
+        scenario_probes
+            .entry(outcome.report.scenario.slug().to_string())
+            .or_default()
+            .merge_from(&outcome.report.probes);
         if !outcome.report.passed {
             failures.push(outcome.report);
         } else if outcome.report.scenario == ScenarioKind::PoolExpansionGates {
@@ -444,6 +450,7 @@ fn aggregate_campaign(
 
     CampaignAggregation {
         aggregate_probes,
+        scenario_probes,
         failures,
         expansion_gate_reports,
         total_ops,
@@ -508,6 +515,11 @@ fn build_run_json_summary(
         "failed_runs": agg.failures.len(),
         "total_operations": agg.total_ops,
         "probes": agg.aggregate_probes.snapshot(),
+        "probes_by_scenario": agg
+            .scenario_probes
+            .iter()
+            .map(|(slug, probes)| (slug.as_str(), probes.snapshot()))
+            .collect::<BTreeMap<_, _>>(),
         "unhit_must_hit_probes": agg.unhit,
         "expansion_gate_reports": agg.expansion_gate_reports,
         "failures": agg.failures,
@@ -1064,6 +1076,11 @@ mod tests {
         assert_eq!(summary["failed_runs"], 0);
         assert_eq!(
             summary["probes"]["continuous_usage.dirty_sweep_publishes_observed_only_never_certified"]
+                ["pass_count"],
+            3
+        );
+        assert_eq!(
+            summary["probes_by_scenario"]["scanner-continuous-write-usage-convergence"]["continuous_usage.dirty_sweep_publishes_observed_only_never_certified"]
                 ["pass_count"],
             3
         );
