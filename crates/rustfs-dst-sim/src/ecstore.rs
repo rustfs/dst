@@ -804,6 +804,8 @@ struct CommitShardReq {
     #[serde(default)]
     preserve_versions: bool,
     #[serde(default)]
+    reset_versions: bool,
+    #[serde(default)]
     shard_sha256s: Vec<String>,
 }
 
@@ -1430,7 +1432,6 @@ impl NodeRpcServer {
             .map_err(|e| NetError::Io(e.to_string()))?;
         if req.preserve_versions {
             let versions_path = format!("{obj_dir}/versions.json");
-            let mut versions = read_versions_file(disk, &versions_path).await?;
             let rec = ObjectVersionRecord {
                 generation: req.meta.generation,
                 version_id: req.meta.version_id.clone(),
@@ -1439,9 +1440,15 @@ impl NodeRpcServer {
                 payload_sha256: req.meta.payload_sha256.clone(),
                 shard_sha256s: req.shard_sha256s.clone(),
             };
-            if !versions
-                .iter()
-                .any(|v| v.generation == rec.generation && v.version_id == rec.version_id)
+            let mut versions = if req.reset_versions {
+                Vec::new()
+            } else {
+                read_versions_file(disk, &versions_path).await?
+            };
+            if req.reset_versions
+                || !versions
+                    .iter()
+                    .any(|v| v.generation == rec.generation && v.version_id == rec.version_id)
             {
                 versions.push(rec);
                 versions.sort();
@@ -4008,7 +4015,8 @@ impl SimCluster {
             .read_all_metas_detailed(via_node, bucket, key, false, true)
             .await;
         let preserve_versions = self.is_bucket_versioned(bucket);
-        let recover_empty = self.topology.total_drives == 1
+        let recover_empty = preserve_versions
+            && self.topology.total_drives == 1
             && corrupt.has_empty
             && !is_delete_marker
             && !is_multipart_commit
@@ -4016,8 +4024,8 @@ impl SimCluster {
             && !conditions.if_none_match_any
             && conditions.if_none_match_etag.is_none()
             && conditions.if_match_sha256.is_none();
-        let healthy = if preserve_versions && !recover_empty {
-            responded - corrupt.count
+        let healthy = if preserve_versions && corrupt.count > 0 && !recover_empty {
+            found.len()
         } else {
             responded
         };
@@ -4138,6 +4146,7 @@ impl SimCluster {
                 shard_bytes,
                 is_multipart_commit,
                 preserve_versions,
+                reset_versions: recover_empty,
                 shard_sha256s: all_shard_sha256s.clone(),
             };
             req_payloads.push((
