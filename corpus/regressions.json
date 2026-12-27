@@ -442,6 +442,42 @@
       "seed": 2026,
       "description": "S3 Express interleaved append/rename/lifecycle/heal/revoke/recreate cancel safety, generation-bound GC, stale RPC fencing, and zero quiesce orphans on 4x4",
       "required": true
+    },
+    {
+      "id": "core-concurrent-linearizability-4x4",
+      "backlog_issue": "rustfs/dst#17",
+      "scenario": "concurrent-linearizability",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Discrete-event 4-client overlapping PUT/GET/DELETE/CAS + nemesis verified by exact Wing-Gong LinearizabilityChecker on 4x4",
+      "required": true
+    },
+    {
+      "id": "core-fs-crash-matrix-3x2",
+      "backlog_issue": "rustfs/dst#17",
+      "scenario": "fs-crash-matrix",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Multi-drive CrashPoint matrix, ALICE reordered writeback & sector tear, fsyncgate EIO, EROFS, LSE, phantom lost writes, and 3x2 W=4 CorruptMeta quorum-intersection survival",
+      "required": true
+    },
+    {
+      "id": "core-gray-failure-fencing-4x4",
+      "backlog_issue": "rustfs/dst#17",
+      "scenario": "gray-failure-fencing",
+      "topology": "4x4",
+      "seed": 2026,
+      "description": "Fail-slow drives, monotonic clock drift + STW pause zombie stale/zero-fence rejection without fence inflation, RLock/WLock + renewal, and non-transitive bridge partition on 4x4",
+      "required": true
+    },
+    {
+      "id": "ent-s3-versioning-consistency-3x2",
+      "backlog_issue": "rustfs/dst#17",
+      "scenario": "s3-versioning-consistency",
+      "topology": "3x2",
+      "seed": 2026,
+      "description": "Multi-version S3 PUT/GET(versionId)/ListObjectVersions, historical version bitrot RS reconstruction, delete-marker removal resurrection across crash/reboot, and permanent version deletion on 3x2",
+      "required": true
     }
   ]
 }

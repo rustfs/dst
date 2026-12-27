@@ -209,7 +209,29 @@ pub fn reconstruct(
             available: available.len(),
         });
     }
-    let chosen = &available[..data_shards];
+    let total = data_shards + parity_shards;
+    let mut chosen: Vec<&(usize, Vec<u8>)> = Vec::with_capacity(data_shards);
+    let mut seen_indices = std::collections::BTreeSet::new();
+    for entry in available {
+        if entry.0 >= total {
+            return Err(ErasureError::InvalidParams {
+                data: data_shards,
+                parity: parity_shards,
+            });
+        }
+        if seen_indices.insert(entry.0) {
+            chosen.push(entry);
+            if chosen.len() == data_shards {
+                break;
+            }
+        }
+    }
+    if chosen.len() < data_shards {
+        return Err(ErasureError::InsufficientShards {
+            needed: data_shards,
+            available: chosen.len(),
+        });
+    }
     let shard_len = chosen[0].1.len();
     if chosen.iter().any(|(_, b)| b.len() != shard_len) {
         return Err(ErasureError::ShardLengthMismatch);
@@ -574,5 +596,45 @@ mod tests {
         assert!(decode_data(&slots, 2, 1, payload.len()).is_err());
         let ranged = read_range(&slots, 2, 1, payload.len(), 0, 8);
         assert_ne!(range_http_status(&ranged), 206);
+    }
+
+    #[test]
+    fn reconstruct_rejects_out_of_bounds_and_duplicate_shard_indices() {
+        let payload = b"erasure-bounds-and-dedup-check-payload".to_vec();
+        let shards = encode(&payload, 3, 2).unwrap();
+
+        let oob = vec![
+            (0, shards[0].bytes.clone()),
+            (5, shards[1].bytes.clone()),
+            (2, shards[2].bytes.clone()),
+        ];
+        assert_eq!(
+            reconstruct(&oob, 3, 2, payload.len()),
+            Err(ErasureError::InvalidParams { data: 3, parity: 2 })
+        );
+
+        let dup_insufficient = vec![
+            (0, shards[0].bytes.clone()),
+            (0, shards[0].bytes.clone()),
+            (1, shards[1].bytes.clone()),
+        ];
+        assert_eq!(
+            reconstruct(&dup_insufficient, 3, 2, payload.len()),
+            Err(ErasureError::InsufficientShards {
+                needed: 3,
+                available: 2,
+            })
+        );
+
+        let dup_recoverable = vec![
+            (0, shards[0].bytes.clone()),
+            (0, shards[0].bytes.clone()),
+            (3, shards[3].bytes.clone()),
+            (4, shards[4].bytes.clone()),
+        ];
+        assert_eq!(
+            reconstruct(&dup_recoverable, 3, 2, payload.len()).unwrap(),
+            payload
+        );
     }
 }

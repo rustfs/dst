@@ -129,6 +129,15 @@ impl ConsistencyOracle {
         self.record_ack(full_key, state);
     }
 
+    /// Reset tracked generation floor for `full_key` strictly after an intentional
+    /// `> parity_shards` total-metadata-loss disaster test (e.g. `1x1` `EC:0`
+    /// single-drive `xl.meta` destruction followed by corrupt-head recovery PUT).
+    pub(crate) fn reset_key_after_unrecoverable_loss(&mut self, full_key: &str) {
+        self.acked.remove(full_key);
+        self.indeterminate.remove(full_key);
+        self.observed.remove(full_key);
+    }
+
     pub(crate) fn known_generation_floor(&self, full_key: &str) -> u64 {
         self.acked
             .get(full_key)
@@ -511,6 +520,293 @@ impl ConsistencyOracle {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wing-Gong / Porcupine-Style Concurrent Linearizability Checker
+// ---------------------------------------------------------------------------
+
+/// Sequential register operation modeled by [`LinearizabilityChecker`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterOp {
+    Put {
+        payload_sha256: String,
+    },
+    PutIfNoneMatch {
+        payload_sha256: String,
+    },
+    PutIfMatch {
+        expected_sha256: String,
+        payload_sha256: String,
+    },
+    Delete,
+    Get,
+}
+
+/// Observed outcome of a concurrent operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RegisterOutcome {
+    /// Mutation succeeded cleanly.
+    WriteOk,
+    /// Conditional write failed precondition (`If-Match` / `If-None-Match`).
+    PreconditionFailed,
+    /// Mutation definitely failed without taking effect (e.g. lock unavailable / rollback).
+    Failed,
+    /// Mutation returned an indeterminate error (e.g. reply drop / timeout): it may
+    /// linearize at any instant `>= invoke_ns` OR never take effect.
+    Indeterminate,
+    /// Read returned a live payload digest.
+    ReadFound { payload_sha256: String },
+    /// Read observed absence / delete marker.
+    ReadNotFound,
+}
+
+/// Single recorded invocation/completion interval in a concurrent history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryOp {
+    pub id: usize,
+    pub key: String,
+    pub client: String,
+    pub invoke_ns: u64,
+    pub finish_ns: u64,
+    pub op: RegisterOp,
+    pub outcome: RegisterOutcome,
+}
+
+/// Result returned by [`LinearizabilityChecker::check_all`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinearizabilityVerdict {
+    Linearizable {
+        /// Per-key valid linearization order (operation IDs).
+        witnesses: BTreeMap<String, Vec<usize>>,
+    },
+    Violation {
+        key: String,
+        detail: String,
+    },
+}
+
+/// Exact Wing-Gong / Porcupine-style concurrent linearizability verifier for S3
+/// single-key register semantics (`PUT`, `GET`, `DELETE`, `If-Match`, `If-None-Match`).
+#[derive(Clone, Debug, Default)]
+pub struct LinearizabilityChecker {
+    ops: Vec<HistoryOp>,
+}
+
+impl LinearizabilityChecker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, op: HistoryOp) {
+        self.ops.push(op);
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Verify linearizability independently for every key present in the history.
+    pub fn check_all(&self) -> LinearizabilityVerdict {
+        let mut by_key: BTreeMap<String, Vec<HistoryOp>> = BTreeMap::new();
+        for op in &self.ops {
+            by_key.entry(op.key.clone()).or_default().push(op.clone());
+        }
+        let mut witnesses = BTreeMap::new();
+        for (key, mut key_ops) in by_key {
+            key_ops.sort_by_key(|o| (o.invoke_ns, o.finish_ns, o.id));
+            match check_key_linearizable(&key_ops) {
+                Ok(order) => {
+                    witnesses.insert(key, order);
+                }
+                Err(detail) => {
+                    return LinearizabilityVerdict::Violation { key, detail };
+                }
+            }
+        }
+        LinearizabilityVerdict::Linearizable { witnesses }
+    }
+}
+
+/// Apply one register op to current model state `Option<String>` (Some(sha256) or None).
+/// Returns `Some(next_state)` if the observed `outcome` is consistent with `state`.
+fn step_register_model(
+    state: &Option<String>,
+    op: &RegisterOp,
+    outcome: &RegisterOutcome,
+) -> Option<Option<String>> {
+    match (op, outcome) {
+        (RegisterOp::Put { payload_sha256 }, RegisterOutcome::WriteOk) => {
+            Some(Some(payload_sha256.clone()))
+        }
+        (RegisterOp::Put { payload_sha256 }, RegisterOutcome::Indeterminate) => {
+            Some(Some(payload_sha256.clone()))
+        }
+        (RegisterOp::Put { .. }, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (RegisterOp::PutIfNoneMatch { payload_sha256 }, RegisterOutcome::WriteOk)
+        | (RegisterOp::PutIfNoneMatch { payload_sha256 }, RegisterOutcome::Indeterminate) => {
+            if state.is_none() {
+                Some(Some(payload_sha256.clone()))
+            } else {
+                None
+            }
+        }
+        (RegisterOp::PutIfNoneMatch { .. }, RegisterOutcome::PreconditionFailed) => {
+            if state.is_some() {
+                Some(state.clone())
+            } else {
+                None
+            }
+        }
+        (RegisterOp::PutIfNoneMatch { .. }, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (
+            RegisterOp::PutIfMatch {
+                expected_sha256,
+                payload_sha256,
+            },
+            RegisterOutcome::WriteOk,
+        )
+        | (
+            RegisterOp::PutIfMatch {
+                expected_sha256,
+                payload_sha256,
+            },
+            RegisterOutcome::Indeterminate,
+        ) => {
+            if state.as_deref() == Some(expected_sha256.as_str()) {
+                Some(Some(payload_sha256.clone()))
+            } else {
+                None
+            }
+        }
+        (
+            RegisterOp::PutIfMatch {
+                expected_sha256, ..
+            },
+            RegisterOutcome::PreconditionFailed,
+        ) => {
+            if state.as_deref() != Some(expected_sha256.as_str()) {
+                Some(state.clone())
+            } else {
+                None
+            }
+        }
+        (RegisterOp::PutIfMatch { .. }, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (RegisterOp::Delete, RegisterOutcome::WriteOk)
+        | (RegisterOp::Delete, RegisterOutcome::Indeterminate) => Some(None),
+        (RegisterOp::Delete, RegisterOutcome::Failed) => Some(state.clone()),
+
+        (RegisterOp::Get, RegisterOutcome::ReadFound { payload_sha256 }) => {
+            if state.as_deref() == Some(payload_sha256.as_str()) {
+                Some(state.clone())
+            } else {
+                None
+            }
+        }
+        (RegisterOp::Get, RegisterOutcome::ReadNotFound) => {
+            if state.is_none() {
+                Some(None)
+            } else {
+                None
+            }
+        }
+        (RegisterOp::Get, RegisterOutcome::Failed) => Some(state.clone()),
+
+        _ => None,
+    }
+}
+
+fn check_key_linearizable(ops: &[HistoryOp]) -> Result<Vec<usize>, String> {
+    if ops.len() > 128 {
+        return Err(format!(
+            "history length {} exceeds exact 128-op bitmask limit; partition into windows",
+            ops.len()
+        ));
+    }
+    let n = ops.len();
+    let mut required_mask: u128 = 0;
+    for (idx, op) in ops.iter().enumerate() {
+        if op.outcome != RegisterOutcome::Indeterminate {
+            required_mask |= 1u128 << idx;
+        }
+    }
+
+    let mut visited: BTreeSet<(u128, Option<String>)> = BTreeSet::new();
+    let mut witness: Vec<usize> = Vec::with_capacity(n);
+
+    fn dfs(
+        ops: &[HistoryOp],
+        required_mask: u128,
+        done_mask: u128,
+        state: &Option<String>,
+        visited: &mut BTreeSet<(u128, Option<String>)>,
+        witness: &mut Vec<usize>,
+    ) -> bool {
+        if (done_mask & required_mask) == required_mask {
+            return true;
+        }
+        if !visited.insert((done_mask, state.clone())) {
+            return false;
+        }
+
+        let mut min_required_finish = u64::MAX;
+        for (i, op) in ops.iter().enumerate() {
+            if (required_mask & (1u128 << i)) != 0 && (done_mask & (1u128 << i)) == 0 {
+                min_required_finish = min_required_finish.min(op.finish_ns);
+            }
+        }
+
+        for (idx, op) in ops.iter().enumerate() {
+            let bit = 1u128 << idx;
+            if (done_mask & bit) != 0 {
+                continue;
+            }
+            if op.invoke_ns > min_required_finish {
+                continue;
+            }
+            let blocked = ops.iter().enumerate().any(|(other_idx, other)| {
+                let other_bit = 1u128 << other_idx;
+                (required_mask & other_bit) != 0
+                    && (done_mask & other_bit) == 0
+                    && other.finish_ns < op.invoke_ns
+            });
+            if blocked {
+                continue;
+            }
+
+            if let Some(next_state) = step_register_model(state, &op.op, &op.outcome) {
+                witness.push(op.id);
+                if dfs(
+                    ops,
+                    required_mask,
+                    done_mask | bit,
+                    &next_state,
+                    visited,
+                    witness,
+                ) {
+                    return true;
+                }
+                witness.pop();
+            }
+        }
+        false
+    }
+
+    if dfs(ops, required_mask, 0, &None, &mut visited, &mut witness) {
+        Ok(witness)
+    } else {
+        Err(format!(
+            "no valid linearization exists across {} concurrent operations",
+            ops.len()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,5 +956,186 @@ mod tests {
                 .iter()
                 .all(|v| v.invariant == "acknowledged_generation_regressed")
         );
+    }
+
+    #[test]
+    fn linearizability_checker_accepts_valid_concurrent_cas_and_rejects_anomalies() {
+        let mut ok_checker = LinearizabilityChecker::new();
+        ok_checker.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 10,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        ok_checker.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 2,
+            finish_ns: 8,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadNotFound,
+        });
+        ok_checker.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c3".into(),
+            invoke_ns: 5,
+            finish_ns: 15,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadFound {
+                payload_sha256: "v1".into(),
+            },
+        });
+        ok_checker.record(HistoryOp {
+            id: 4,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 20,
+            finish_ns: 30,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2a".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        ok_checker.record(HistoryOp {
+            id: 5,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 22,
+            finish_ns: 32,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2b".into(),
+            },
+            outcome: RegisterOutcome::PreconditionFailed,
+        });
+        assert!(matches!(
+            ok_checker.check_all(),
+            LinearizabilityVerdict::Linearizable { .. }
+        ));
+
+        let mut split_cas = LinearizabilityChecker::new();
+        split_cas.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 5,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        split_cas.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 10,
+            finish_ns: 20,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2a".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        split_cas.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 10,
+            finish_ns: 20,
+            op: RegisterOp::PutIfMatch {
+                expected_sha256: "v1".into(),
+                payload_sha256: "v2b".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        assert!(matches!(
+            split_cas.check_all(),
+            LinearizabilityVerdict::Violation { .. }
+        ));
+
+        let mut stale = LinearizabilityChecker::new();
+        stale.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 10,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        stale.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 15,
+            finish_ns: 25,
+            op: RegisterOp::Put {
+                payload_sha256: "v2".into(),
+            },
+            outcome: RegisterOutcome::WriteOk,
+        });
+        stale.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 30,
+            finish_ns: 40,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadFound {
+                payload_sha256: "v1".into(),
+            },
+        });
+        assert!(matches!(
+            stale.check_all(),
+            LinearizabilityVerdict::Violation { .. }
+        ));
+
+        let mut osc = LinearizabilityChecker::new();
+        osc.record(HistoryOp {
+            id: 1,
+            key: "k".into(),
+            client: "c1".into(),
+            invoke_ns: 0,
+            finish_ns: 10,
+            op: RegisterOp::Put {
+                payload_sha256: "v1".into(),
+            },
+            outcome: RegisterOutcome::Indeterminate,
+        });
+        osc.record(HistoryOp {
+            id: 2,
+            key: "k".into(),
+            client: "c2".into(),
+            invoke_ns: 15,
+            finish_ns: 20,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadFound {
+                payload_sha256: "v1".into(),
+            },
+        });
+        osc.record(HistoryOp {
+            id: 3,
+            key: "k".into(),
+            client: "c3".into(),
+            invoke_ns: 25,
+            finish_ns: 30,
+            op: RegisterOp::Get,
+            outcome: RegisterOutcome::ReadNotFound,
+        });
+        assert!(matches!(
+            osc.check_all(),
+            LinearizabilityVerdict::Violation { .. }
+        ));
     }
 }

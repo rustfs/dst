@@ -24,6 +24,7 @@ use cert_report::{
 use clap::{Args, Parser, Subcommand};
 use rayon::prelude::*;
 use rustfs_dst_faults::probe::ProbeRegistry;
+use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::oracle::InvariantViolation;
 use rustfs_dst_sim::scenarios::{ScenarioKind, ScenarioReport, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
@@ -33,6 +34,7 @@ use std::panic::{UnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Seed specification accepted by `--seeds`: either a sequential count (`20`),
 /// an inclusive range (`1..=20`), or a half-open range (`1..21`).
@@ -158,6 +160,9 @@ enum Command {
         /// Number of sequential seeds (e.g. `20`) or an explicit range (e.g. `1..=20`).
         #[arg(long, default_value = "20")]
         seeds: SeedSpec,
+        /// Stop scheduling remaining runs as soon as a scenario fails.
+        #[arg(long)]
+        fail_fast: bool,
         /// Emit machine-readable JSON summary.
         #[arg(long)]
         json: bool,
@@ -197,6 +202,15 @@ enum Command {
         topology: TopologyKind,
         #[arg(long, default_value_t = 2026)]
         seed: u64,
+        /// Also verify that `seed` and `seed + 1` produce distinct execution traces.
+        #[arg(long)]
+        check_seed_diversity: bool,
+    },
+    /// Run negative mutation self-tests proving oracles, probes, ALICE disk, and ddmin catch real bugs.
+    SelfTest {
+        /// Emit machine-readable JSON summary.
+        #[arg(long)]
+        json: bool,
     },
     /// List all available DST scenarios.
     ListScenarios,
@@ -265,6 +279,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
             ScenarioKind::S3Tables,
             ScenarioKind::CapacityQuota,
             ScenarioKind::OnDemandMigration,
+            ScenarioKind::S3VersioningConsistency,
         ]),
         "overwrite-recovery" => Ok(vec![ScenarioKind::OverwriteRecoveryFencing]),
         "bulk-delete" => Ok(vec![ScenarioKind::BulkDeleteWindowedIoAndCoalescing]),
@@ -418,6 +433,7 @@ fn aggregate_campaign(
     scenarios: &[ScenarioKind],
     seeds: u64,
     include_model_trace: bool,
+    fail_fast: bool,
 ) -> CampaignAggregation {
     let aggregate_probes = ProbeRegistry::new();
     let mut scenario_probes: BTreeMap<String, ProbeRegistry> = BTreeMap::new();
@@ -438,7 +454,7 @@ fn aggregate_campaign(
         }
     }
 
-    let unhit = if seeds >= 5 {
+    let unhit = if seeds >= 5 && (!fail_fast || failures.is_empty()) {
         aggregate_probes
             .unhit_must_hit()
             .into_iter()
@@ -558,10 +574,45 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Command::SelfTest { json } => {
+            ProbeRegistry::new().emit_setup_complete(serde_json::json!({
+                "mode": "self-test",
+            }));
+            let results = run_oracle_mutation_self_tests();
+            let failed = results.iter().filter(|r| !r.passed).count();
+            if json {
+                let summary = serde_json::json!({
+                    "total": results.len(),
+                    "passed": results.len() - failed,
+                    "failed": failed,
+                    "results": results,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).expect("serialize self-test summary")
+                );
+            } else {
+                println!(
+                    "RustFS DST Tester Self-Test (Mutation Oracle Verification): {}/{} passed",
+                    results.len() - failed,
+                    results.len()
+                );
+                for r in &results {
+                    let status = if r.passed { "PASS" } else { "FAIL" };
+                    println!("  [{status}] {:<48} {}", r.name, r.detail);
+                }
+            }
+            if failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Command::VerifyDeterminism {
             scenario,
             topology,
             seed,
+            check_seed_diversity,
         } => {
             let scenarios = match parse_scenarios(&scenario) {
                 Ok(scenarios) => scenarios,
@@ -574,11 +625,13 @@ fn main() -> ExitCode {
                 "mode": "verify-determinism",
                 "topology": topology.to_string(),
                 "seed": seed,
+                "check_seed_diversity": check_seed_diversity,
             }));
             let mut ok = true;
             for scenario in scenarios {
                 let r1 = run_case(scenario, topology, seed, run_scenario);
                 let r2 = run_case(scenario, topology, seed, run_scenario);
+                let trace_short = r1.trace_sha256.get(..16).unwrap_or(&r1.trace_sha256);
                 if !r1.passed || r1 != r2 {
                     eprintln!(
                         "FAIL replay: scenario={scenario} topo={topology} seed={seed} passed_1={} passed_2={} trace_1={} trace_2={}",
@@ -591,14 +644,26 @@ fn main() -> ExitCode {
                         );
                     }
                     ok = false;
-                } else {
-                    println!(
-                        "OK   {:<24} topo={topology} seed={seed} ops={:<4} trace={}",
-                        scenario.slug(),
-                        r1.operations,
-                        &r1.trace_sha256[..16]
-                    );
+                    continue;
                 }
+                if check_seed_diversity {
+                    let other_seed = seed.wrapping_add(1);
+                    let r_other = run_case(scenario, topology, other_seed, run_scenario);
+                    if !r_other.passed || r_other.trace_sha256 == r1.trace_sha256 {
+                        eprintln!(
+                            "FAIL seed-diversity: scenario={scenario} topo={topology} seed={seed} vs {other_seed} passed_other={} trace_same={}",
+                            r_other.passed,
+                            r_other.trace_sha256 == r1.trace_sha256
+                        );
+                        ok = false;
+                        continue;
+                    }
+                }
+                println!(
+                    "OK   {:<36} topo={topology} seed={seed} ops={:<4} trace={trace_short}",
+                    scenario.slug(),
+                    r1.operations,
+                );
             }
             if ok {
                 ExitCode::SUCCESS
@@ -797,6 +862,7 @@ fn main() -> ExitCode {
             topology,
             start_seed,
             seeds,
+            fail_fast,
             json,
             include_model_trace,
             cert,
@@ -834,16 +900,32 @@ fn main() -> ExitCode {
                 "seeds": seeds,
             }));
 
+            let stop_flag = AtomicBool::new(false);
             let outcomes: Vec<_> = (0..total_runs)
                 .into_par_iter()
-                .map(|index| {
+                .filter_map(|index| {
+                    if fail_fast && stop_flag.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     let scenario = scenarios[index / seeds_per_scenario];
                     let seed = range.start() + (index % seeds_per_scenario) as u64;
-                    run_campaign_case(scenario, topology, seed, include_model_trace, run_scenario)
+                    let out = run_campaign_case(
+                        scenario,
+                        topology,
+                        seed,
+                        include_model_trace,
+                        run_scenario,
+                    );
+                    if fail_fast && !out.report.passed {
+                        stop_flag.store(true, Ordering::Relaxed);
+                    }
+                    Some(out)
                 })
                 .collect();
 
-            let agg = aggregate_campaign(outcomes, &scenarios, seeds, include_model_trace);
+            let executed_runs = outcomes.len();
+            let agg =
+                aggregate_campaign(outcomes, &scenarios, seeds, include_model_trace, fail_fast);
 
             let mut determinism_ok = true;
             if let Some(ref cert_path) = cert.cert_report {
@@ -890,7 +972,7 @@ fn main() -> ExitCode {
                     }));
                 }
 
-                let passed_checks = total_runs.saturating_sub(agg.failures.len());
+                let passed_checks = executed_runs.saturating_sub(agg.failures.len());
                 let failed_checks = cert_failures.len();
                 let evidence_refs = vec![format!(
                     "run:topology={topology}:scenarios={}:seeds={}..={}",
@@ -904,11 +986,11 @@ fn main() -> ExitCode {
                         total_checks: passed_checks + failed_checks,
                         passed: passed_checks,
                         failed: failed_checks,
-                        skipped: 0,
+                        skipped: total_runs.saturating_sub(executed_runs),
                     },
                     CertMetrics {
                         scenarios_executed: scenarios.len(),
-                        total_seeds_executed: total_runs,
+                        total_seeds_executed: executed_runs,
                         determinism_verified: determinism_ok,
                     },
                     cert_failures,
@@ -921,8 +1003,14 @@ fn main() -> ExitCode {
             }
 
             if json {
-                let summary =
-                    build_run_json_summary(topology, &scenarios, &range, seeds, total_runs, &agg);
+                let summary = build_run_json_summary(
+                    topology,
+                    &scenarios,
+                    &range,
+                    seeds,
+                    executed_runs,
+                    &agg,
+                );
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&summary).expect("serialize summary")
@@ -930,8 +1018,8 @@ fn main() -> ExitCode {
             } else {
                 println!(
                     "RustFS DST Summary: topology={topology} seeds={range:?} runs={} passed={} failed={} ops={}",
-                    total_runs,
-                    total_runs - agg.failures.len(),
+                    executed_runs,
+                    executed_runs - agg.failures.len(),
                     agg.failures.len(),
                     agg.total_ops,
                 );
@@ -1068,7 +1156,7 @@ mod tests {
                 )
             })
             .collect();
-        let agg = aggregate_campaign(outcomes, &scenarios, 3, false);
+        let agg = aggregate_campaign(outcomes, &scenarios, 3, false, false);
         assert!(agg.failures.is_empty(), "failures: {:?}", agg.failures);
         let summary =
             build_run_json_summary(TopologyKind::FourByFour, &scenarios, &(1..=3), 3, 3, &agg);
@@ -1143,7 +1231,7 @@ mod tests {
                 |_, _, seed| sample_expansion_report(seed, false),
             ),
         ];
-        let agg = aggregate_campaign(outcomes, &scenarios, 2, false);
+        let agg = aggregate_campaign(outcomes, &scenarios, 2, false, false);
         let summary =
             build_run_json_summary(TopologyKind::ThreeByTwo, &scenarios, &(10..=11), 2, 2, &agg);
 
@@ -1193,7 +1281,7 @@ mod tests {
             true,
             |_, _, seed| sample_expansion_report(seed, true),
         )];
-        let agg = aggregate_campaign(outcomes, &scenarios, 1, true);
+        let agg = aggregate_campaign(outcomes, &scenarios, 1, true, false);
         let summary = build_run_json_summary(
             TopologyKind::ThreeByTwo,
             &scenarios,
@@ -1401,5 +1489,85 @@ mod tests {
             let parsed = parse_scenarios(sc.slug()).expect("parse express slug");
             assert_eq!(parsed, vec![sc]);
         }
+    }
+
+    #[test]
+    fn cli_parses_self_test_check_seed_diversity_and_fail_fast_flags() {
+        let st = Cli::try_parse_from(["rustfs-dst", "self-test", "--json"]).expect("self-test");
+        assert!(matches!(st.command, Command::SelfTest { json: true }));
+
+        let vd = Cli::try_parse_from([
+            "rustfs-dst",
+            "verify-determinism",
+            "--scenario",
+            "concurrent-linearizability",
+            "--topology",
+            "3x2",
+            "--seed",
+            "2026",
+            "--check-seed-diversity",
+        ])
+        .expect("verify-determinism --check-seed-diversity");
+        assert!(matches!(
+            vd.command,
+            Command::VerifyDeterminism {
+                check_seed_diversity: true,
+                seed: 2026,
+                ..
+            }
+        ));
+
+        let ff = Cli::try_parse_from([
+            "rustfs-dst",
+            "run",
+            "--scenario",
+            "core",
+            "--seeds",
+            "5",
+            "--fail-fast",
+        ])
+        .expect("run --fail-fast");
+        assert!(matches!(
+            ff.command,
+            Command::Run {
+                fail_fast: true,
+                ..
+            }
+        ));
+
+        // When fail_fast halts early on a failure across >=5 requested seeds, unhit must-hit
+        // probes from unscheduled seeds must not be reported as spurious failures.
+        let scenarios = vec![ScenarioKind::ErasureQuorum];
+        let outcomes = vec![run_campaign_case(
+            ScenarioKind::ErasureQuorum,
+            TopologyKind::FourByFour,
+            1,
+            false,
+            |sc, topo, seed| {
+                let reg = ProbeRegistry::new();
+                reg.register_must_hit(
+                    "ecstore.degraded_quorum_put_succeeded",
+                    rustfs_dst_faults::probe::AssertionKind::Sometimes,
+                );
+                ScenarioReport {
+                    scenario: sc,
+                    topology: topo.to_string(),
+                    seed,
+                    passed: false,
+                    operations: 1,
+                    trace_sha256: "00".repeat(32),
+                    violations: vec![InvariantViolation {
+                        invariant: "synthetic_fail".into(),
+                        key: "k".into(),
+                        detail: "boom".into(),
+                    }],
+                    probes: reg.snapshot(),
+                    model_trace: Vec::new(),
+                }
+            },
+        )];
+        let agg = aggregate_campaign(outcomes, &scenarios, 10, false, true);
+        assert_eq!(agg.failures.len(), 1);
+        assert!(agg.unhit.is_empty());
     }
 }

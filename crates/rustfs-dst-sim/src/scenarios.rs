@@ -21,6 +21,10 @@
 //! Issue numbers cited by a scenario are the upstream `rustfs/rustfs` behavior
 //! the model is intended to pin. A green run is not a product pass.
 
+use crate::advanced::{
+    run_concurrent_linearizability_scenario, run_fs_crash_matrix_scenario,
+    run_gray_failure_fencing_scenario, run_s3_versioning_consistency_scenario,
+};
 use crate::backlog_regressions::{
     run_multipool_repl_lock_reentry_scenario, run_rebalance_mpu_incarnation_scenario,
     run_repl_read_proxy_delete_marker_scenario, run_upgrade_scanner_usage_deadlock_scenario,
@@ -85,7 +89,7 @@ use crate::security_obs::{
     run_post_object_policy_lifetime_scenario, run_post_object_sts_scenario,
 };
 use crate::topology::{TopologyKind, TopologySpec};
-use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim;
+use crate::turmoil_cluster::run_turmoil_tcp_quorum_sim_for_topology;
 use rustfs_dst_faults::crash::CrashPoint;
 use rustfs_dst_faults::probe::{AssertionKind, ProbeStats};
 use rustfs_dst_faults::scheduler::{FaultAction, SwizzleClogScheduler};
@@ -103,7 +107,7 @@ use std::time::Duration;
 /// All supported deterministic simulation scenarios.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScenarioKind {
-    // --- Core Storage & Consensus Scenarios (9) ---
+    // --- Core Storage & Consensus Scenarios (12) ---
     /// Quorum PUT/GET/DELETE/If-Match under node loss & partitions.
     ErasureQuorum,
     /// Exhaustive RustFS `xl.meta` commit crash-point & un-fsynced power-loss matrix.
@@ -122,8 +126,14 @@ pub enum ScenarioKind {
     CancelSafety,
     /// AWS S3 ShardStore-style executable reference model refinement (`RefS3Oracle`) with crash-refinement and delta-debugging shrinker.
     RefinementOracle,
+    /// True discrete-event multi-client concurrent PUT/GET/DELETE/CAS history verified by Wing-Gong `LinearizabilityChecker`.
+    ConcurrentLinearizability,
+    /// Exhaustive commit/multipart/delete/heal `CrashPoint` matrix, ALICE reordered writeback & sector tear, `fsyncgate`, `EROFS`, LSE, lost writes, and `CorruptMeta` survival.
+    FsCrashMatrix,
+    /// Fail-slow drives, monotonic clock drift, STW node pauses, zombie stale/zero-fence rejection, `RLock`/`WLock` + renewal, and non-transitive bridge partitions.
+    GrayFailureFencing,
 
-    // --- Enterprise Domain Scenarios (21) ---
+    // --- Enterprise Domain Scenarios (22) ---
     /// #1 Multi-site active-active IAM/policy/bucket/object replication under partitions & skew.
     SiteReplication,
     /// #2 Async cross-cluster bucket version & delete-marker replication with out-of-order & loop guards.
@@ -166,6 +176,8 @@ pub enum ScenarioKind {
     EncryptedObjectCommit,
     /// #21 Encrypted cold-tier lifecycle transition across key rotation, KMS outage, and power loss.
     EncryptedLifecycleTransition,
+    /// #22 S3 multi-version PUT/GET(versionId)/ListObjectVersions, historical bitrot reconstruction, delete-marker resurrection, and permanent version deletion.
+    S3VersioningConsistency,
 
     // --- Scanner-Centric Issue-Driven Chaos Scenarios (12) ---
     // --- Scanner-Centric Issue-Driven Chaos Scenarios (13) ---
@@ -681,7 +693,7 @@ impl ScenarioKind {
         ),
     ];
 
-    pub const CORE: [ScenarioKind; 9] = [
+    pub const CORE: [ScenarioKind; 12] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -691,9 +703,12 @@ impl ScenarioKind {
         ScenarioKind::SwizzleClogChaos,
         ScenarioKind::CancelSafety,
         ScenarioKind::RefinementOracle,
+        ScenarioKind::ConcurrentLinearizability,
+        ScenarioKind::FsCrashMatrix,
+        ScenarioKind::GrayFailureFencing,
     ];
 
-    pub const ENTERPRISE: [ScenarioKind; 21] = [
+    pub const ENTERPRISE: [ScenarioKind; 22] = [
         ScenarioKind::SiteReplication,
         ScenarioKind::BucketReplication,
         ScenarioKind::WormObjectLock,
@@ -715,6 +730,7 @@ impl ScenarioKind {
         ScenarioKind::OnDemandMigration,
         ScenarioKind::EncryptedObjectCommit,
         ScenarioKind::EncryptedLifecycleTransition,
+        ScenarioKind::S3VersioningConsistency,
     ];
 
     pub const SCANNER: [ScenarioKind; 14] = [
@@ -785,7 +801,7 @@ impl ScenarioKind {
         ScenarioKind::ExpressMaintenance,
     ];
 
-    pub const ALL: [ScenarioKind; 80] = [
+    pub const ALL: [ScenarioKind; 84] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -795,6 +811,9 @@ impl ScenarioKind {
         ScenarioKind::SwizzleClogChaos,
         ScenarioKind::CancelSafety,
         ScenarioKind::RefinementOracle,
+        ScenarioKind::ConcurrentLinearizability,
+        ScenarioKind::FsCrashMatrix,
+        ScenarioKind::GrayFailureFencing,
         ScenarioKind::SiteReplication,
         ScenarioKind::BucketReplication,
         ScenarioKind::WormObjectLock,
@@ -816,6 +835,7 @@ impl ScenarioKind {
         ScenarioKind::OnDemandMigration,
         ScenarioKind::EncryptedObjectCommit,
         ScenarioKind::EncryptedLifecycleTransition,
+        ScenarioKind::S3VersioningConsistency,
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -879,6 +899,9 @@ impl ScenarioKind {
             Self::SwizzleClogChaos => "swizzle-clog-chaos",
             Self::CancelSafety => "cancel-safety",
             Self::RefinementOracle => "refinement-oracle",
+            Self::ConcurrentLinearizability => "concurrent-linearizability",
+            Self::FsCrashMatrix => "fs-crash-matrix",
+            Self::GrayFailureFencing => "gray-failure-fencing",
             Self::SiteReplication => "site-replication",
             Self::BucketReplication => "bucket-replication",
             Self::WormObjectLock => "worm-object-lock",
@@ -900,6 +923,7 @@ impl ScenarioKind {
             Self::OnDemandMigration => "on-demand-migration",
             Self::EncryptedObjectCommit => "encrypted-object-commit",
             Self::EncryptedLifecycleTransition => "encrypted-lifecycle-transition",
+            Self::S3VersioningConsistency => "s3-versioning-consistency",
             Self::ScannerCheckpointFailover => "scanner-checkpoint-failover",
             Self::ScannerUsageCensusDurability => "scanner-usage-census-durability",
             Self::ScannerMrfHealStarvation => "scanner-mrf-heal-starvation",
@@ -986,6 +1010,15 @@ impl ScenarioKind {
             Self::RefinementOracle => {
                 "AWS S3 ShardStore-style executable reference model refinement (RefS3Oracle) with crash-refinement and delta-debugging shrinker"
             }
+            Self::ConcurrentLinearizability => {
+                "Discrete-event multi-client concurrent PUT/GET/DELETE/CAS history verified by exact Wing-Gong LinearizabilityChecker"
+            }
+            Self::FsCrashMatrix => {
+                "Exhaustive CrashPoint matrix, ALICE reordered writeback & sector tear, fsyncgate EIO, EROFS, LSE, lost writes, and CorruptMeta survival"
+            }
+            Self::GrayFailureFencing => {
+                "Fail-slow drives, monotonic clock drift, STW pauses, zombie stale/zero-fence rejection, RLock/WLock + renewal, and bridge partitions"
+            }
             Self::SiteReplication => {
                 "[#1] Multi-site active-active IAM/policy/bucket/object replication under partitions, crashes, and clock skew"
             }
@@ -1048,6 +1081,9 @@ impl ScenarioKind {
             }
             Self::EncryptedLifecycleTransition => {
                 "[#21] Encrypted ILM tier migration across key rotation, KMS outage, and crash recovery"
+            }
+            Self::S3VersioningConsistency => {
+                "[#22] S3 multi-version PUT/GET(versionId)/ListObjectVersions, historical bitrot RS reconstruction, delete-marker resurrection, and permanent version deletion"
             }
             Self::ScannerCheckpointFailover => {
                 "[S1] Scanner SATB convergence under continuous writes, checkpoint failover, lock-timeout resilience, and cycle_mismatch recovery"
@@ -1259,18 +1295,42 @@ pub fn run_scenario(scenario: ScenarioKind, topology: TopologyKind, seed: u64) -
 }
 
 fn run_turmoil_scenario(topology: TopologySpec, seed: u64) -> ScenarioReport {
-    match run_turmoil_tcp_quorum_sim(topology.nodes, seed) {
-        Ok(rep) => ScenarioReport {
-            scenario: ScenarioKind::TurmoilTcpCluster,
-            topology: topology.name.to_string(),
-            seed,
-            passed: true,
-            operations: rep.committed_writes + rep.rejected_partition_writes + rep.verified_reads,
-            trace_sha256: rep.trace_sha256,
-            violations: Vec::new(),
-            probes: BTreeMap::new(),
-            model_trace: Vec::new(),
-        },
+    match run_turmoil_tcp_quorum_sim_for_topology(topology, seed) {
+        Ok(rep) => {
+            let mut violations = Vec::new();
+            for probe in rep.probes.values() {
+                if probe.is_violated() {
+                    violations.push(InvariantViolation {
+                        invariant: probe.id.clone(),
+                        key: "turmoil".to_string(),
+                        detail: format!("assertion failed {} times", probe.fail_count),
+                    });
+                } else if matches!(
+                    probe.kind,
+                    AssertionKind::Reachable | AssertionKind::Sometimes
+                ) && probe.pass_count == 0
+                {
+                    violations.push(InvariantViolation {
+                        invariant: "unhit_must_hit_probe".to_string(),
+                        key: probe.id.clone(),
+                        detail: "required turmoil probe had pass_count=0".to_string(),
+                    });
+                }
+            }
+            ScenarioReport {
+                scenario: ScenarioKind::TurmoilTcpCluster,
+                topology: topology.name.to_string(),
+                seed,
+                passed: violations.is_empty(),
+                operations: rep.committed_writes
+                    + rep.rejected_partition_writes
+                    + rep.verified_reads,
+                trace_sha256: rep.trace_sha256,
+                violations,
+                probes: rep.probes,
+                model_trace: Vec::new(),
+            }
+        }
         Err(err) => ScenarioReport {
             scenario: ScenarioKind::TurmoilTcpCluster,
             topology: topology.name.to_string(),
@@ -1391,6 +1451,36 @@ async fn run_scenario_async(
         }
         ScenarioKind::RefinementOracle => {
             ops = run_refinement_oracle_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::ConcurrentLinearizability => {
+            ops = run_concurrent_linearizability_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::FsCrashMatrix => {
+            ops = run_fs_crash_matrix_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::GrayFailureFencing => {
+            ops = run_gray_failure_fencing_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
@@ -1556,6 +1646,16 @@ async fn run_scenario_async(
                 topology,
                 seed,
                 &cluster.probes,
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::S3VersioningConsistency => {
+            ops = run_s3_versioning_consistency_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
                 &mut oracle,
                 &mut trace,
             )
@@ -3075,36 +3175,32 @@ async fn scenario_multipart_commit(
         v2_after == v2_before + 1,
         json!({"node": v2_node, "drive": v2_drive}),
     );
-    let completed2_gen = if cluster.topology.total_drives == 1 {
+    let completed2 = if cluster.topology.total_drives == 1 {
         assert!(
             matches!(completed2_res, Err(StoreError::WriteQuorumNotMet { .. })),
-            "single-drive post-commit crash drops RPC ack: {completed2_res:?}"
+            "single-drive post-commit crash drops RPC ack and rolls back: {completed2_res:?}"
         );
-        cluster.abort_multipart(&nodes[0], &upload_id2).await;
-        let committed_on_disk = cluster
+        let rolled_back = cluster
             .get_object(&nodes[0], bucket, key)
             .await
-            .expect("post-commit crash on 1x1 preserves committed xl.meta");
-        oracle.record_acked_put(
-            &full,
-            committed_on_disk.generation,
-            committed_on_disk.version_id,
-            mp_hash2,
-        );
-        committed_on_disk.generation
+            .expect("1x1 sub-quorum rollback restores prior committed version");
+        oracle.check_get_result(&full, &rolled_back);
+        cluster
+            .complete_multipart_with_parts(&nodes[0], &upload_id2, &manifest2)
+            .await
+            .expect("retry complete_multipart after single-drive post-commit crash")
     } else {
-        let completed2 =
-            completed2_res.expect("complete_multipart tolerates post-commit crash before cleanup");
-        oracle.record_acked_put(
-            &full,
-            completed2.generation,
-            completed2.version_id,
-            mp_hash2,
-        );
-        completed2.generation
+        completed2_res.expect("complete_multipart tolerates post-commit crash before cleanup")
     };
+    oracle.record_acked_put(
+        &full,
+        completed2.generation,
+        completed2.version_id,
+        mp_hash2,
+    );
     trace.push(format!(
-        "multipart_post_commit_crash:{full}:g{completed2_gen}"
+        "multipart_post_commit_crash:{full}:g{}",
+        completed2.generation
     ));
 
     let post2 = cluster

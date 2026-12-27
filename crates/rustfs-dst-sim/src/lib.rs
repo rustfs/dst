@@ -14,6 +14,7 @@
 
 //! Simulated RustFS distributed storage engine and DST scenario library.
 
+pub mod advanced;
 pub mod backlog_regressions;
 pub mod bulk_delete;
 pub mod cancel_safety;

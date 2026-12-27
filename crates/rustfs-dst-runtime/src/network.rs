@@ -113,6 +113,7 @@ pub struct NetworkTraceEvent {
 struct SimNetworkInner {
     handlers: BTreeMap<NodeId, Arc<dyn RpcHandler>>,
     down_nodes: BTreeSet<NodeId>,
+    paused_nodes: BTreeSet<NodeId>,
     links: BTreeMap<(NodeId, NodeId), LinkFaultProfile>,
     default_profile: LinkFaultProfile,
     /// Optional per-link bandwidth cap in bytes/sec (virtual transmission delay).
@@ -147,6 +148,7 @@ impl SimNetwork {
             inner: Arc::new(Mutex::new(SimNetworkInner {
                 handlers: BTreeMap::new(),
                 down_nodes: BTreeSet::new(),
+                paused_nodes: BTreeSet::new(),
                 links: BTreeMap::new(),
                 default_profile: LinkFaultProfile::default(),
                 link_bandwidth_bps: BTreeMap::new(),
@@ -254,6 +256,13 @@ impl SimNetwork {
         }
     }
 
+    /// Create a non-transitive bridge partition (`left` <-> `bridge` <-> `right` allowed,
+    /// while `left` and `right` cannot communicate directly).
+    pub fn partition_bridge(&self, left: &[String], bridge: &[String], right: &[String]) {
+        let _ = bridge;
+        self.partition_groups(left, right);
+    }
+
     /// Create a one-way asymmetric partition (`from -> to` dropped, `to -> from` allowed).
     pub fn partition_one_way(&self, from: impl Into<NodeId>, to: impl Into<NodeId>) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
@@ -287,10 +296,29 @@ impl SimNetwork {
         }
     }
 
-    /// Heal all network partitions and link overrides.
+    /// Heal all network partitions, pauses, and link overrides.
     pub fn heal_all(&self) {
         let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
         inner.links.clear();
+        inner.paused_nodes.clear();
+    }
+
+    /// Mark a node as frozen/paused (STW GC / SIGSTOP): calls to or from it time out
+    /// without losing volatile memory or disk page cache.
+    pub fn set_node_paused(&self, node_id: impl Into<NodeId>, paused: bool) {
+        let mut inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        let id = node_id.into();
+        if paused {
+            inner.paused_nodes.insert(id);
+        } else {
+            inner.paused_nodes.remove(&id);
+        }
+    }
+
+    /// Check whether a node is currently paused.
+    pub fn is_node_paused(&self, node_id: &str) -> bool {
+        let inner = self.inner.lock().expect("SimNetwork lock poisoned");
+        inner.paused_nodes.contains(node_id)
     }
 
     /// Mark a node as crashed/stopped (`NetError::NodeDown`).
@@ -344,10 +372,12 @@ impl SimNetwork {
 impl Network for SimNetwork {
     async fn call(&self, from: &str, to: &str, request: RpcFrame) -> Result<RpcFrame, NetError> {
         let method = request.method.clone();
-        let (handler, profile, from_down, to_down) = {
+        let (handler, profile, from_down, to_down, from_paused, to_paused) = {
             let inner = self.inner.lock().expect("SimNetwork lock poisoned");
             let from_down = inner.down_nodes.contains(from);
             let to_down = inner.down_nodes.contains(to);
+            let from_paused = inner.paused_nodes.contains(from);
+            let to_paused = inner.paused_nodes.contains(to);
             let profile = if from == to {
                 LinkFaultProfile::default()
             } else {
@@ -358,7 +388,7 @@ impl Network for SimNetwork {
                     .unwrap_or_else(|| inner.default_profile.clone())
             };
             let handler = inner.handlers.get(to).cloned();
-            (handler, profile, from_down, to_down)
+            (handler, profile, from_down, to_down, from_paused, to_paused)
         };
 
         if from_down {
@@ -368,6 +398,14 @@ impl Network for SimNetwork {
         if to_down {
             self.record(from, to, &method, "to_down");
             return Err(NetError::NodeDown(to.to_string()));
+        }
+        if from_paused || to_paused {
+            self.record(from, to, &method, "node_paused_timeout");
+            return Err(NetError::Timeout {
+                from: from.to_string(),
+                to: to.to_string(),
+                timeout_ms: 0,
+            });
         }
         if profile.partitioned {
             self.record(from, to, &method, "partitioned");
@@ -410,11 +448,12 @@ impl Network for SimNetwork {
         // interleave across RPC transit boundaries deterministically.
         tokio::task::yield_now().await;
 
-        // Re-check whether `to` crashed or became partitioned while the request
+        // Re-check whether `to` crashed, paused, or became partitioned while the request
         // was in transit before dispatching to the remote handler.
-        let (to_down_after_transit, partitioned_after_transit) = {
+        let (to_down_after_transit, to_paused_after_transit, partitioned_after_transit) = {
             let inner = self.inner.lock().expect("SimNetwork lock poisoned");
             let to_down_now = inner.down_nodes.contains(to);
+            let to_paused_now = inner.paused_nodes.contains(to);
             let partitioned_now = if from == to {
                 false
             } else {
@@ -424,11 +463,19 @@ impl Network for SimNetwork {
                     .map(|p| p.partitioned)
                     .unwrap_or(inner.default_profile.partitioned)
             };
-            (to_down_now, partitioned_now)
+            (to_down_now, to_paused_now, partitioned_now)
         };
         if to_down_after_transit {
             self.record(from, to, &method, "to_down_in_transit");
             return Err(NetError::NodeDown(to.to_string()));
+        }
+        if to_paused_after_transit {
+            self.record(from, to, &method, "to_paused_in_transit");
+            return Err(NetError::Timeout {
+                from: from.to_string(),
+                to: to.to_string(),
+                timeout_ms: u64::try_from(req_delay.as_millis()).unwrap_or(u64::MAX),
+            });
         }
         if partitioned_after_transit {
             self.record(from, to, &method, "partitioned_in_transit");
@@ -455,8 +502,8 @@ impl Network for SimNetwork {
             };
             (
                 rp,
-                inner.down_nodes.contains(to),
-                inner.down_nodes.contains(from),
+                inner.down_nodes.contains(to) || inner.paused_nodes.contains(to),
+                inner.down_nodes.contains(from) || inner.paused_nodes.contains(from),
             )
         };
 
@@ -748,5 +795,46 @@ mod tests {
             .call("n1", "n2", RpcFrame::new("test", Vec::new()))
             .await;
         assert!(matches!(cleared, Err(NetError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn bridge_partition_and_node_pause_isolate_links_as_expected() {
+        let clock = SimClock::new().with_auto_advance(true);
+        let net = SimNetwork::new(clock, SimRng::from_seed(23));
+        for n in ["n1", "n2", "n3"] {
+            net.register(n, Arc::new(EchoHandler));
+        }
+
+        net.partition_bridge(&["n1".into()], &["n2".into()], &["n3".into()]);
+        assert!(
+            net.call("n1", "n2", RpcFrame::new("ping", Vec::new()))
+                .await
+                .is_ok()
+        );
+        assert!(
+            net.call("n2", "n3", RpcFrame::new("ping", Vec::new()))
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            net.call("n1", "n3", RpcFrame::new("ping", Vec::new()))
+                .await,
+            Err(NetError::Partitioned { .. })
+        ));
+
+        net.set_node_paused("n2", true);
+        assert!(net.is_node_paused("n2"));
+        assert!(matches!(
+            net.call("n1", "n2", RpcFrame::new("ping", Vec::new()))
+                .await,
+            Err(NetError::Timeout { .. })
+        ));
+        net.heal_all();
+        assert!(!net.is_node_paused("n2"));
+        assert!(
+            net.call("n1", "n3", RpcFrame::new("ping", Vec::new()))
+                .await
+                .is_ok()
+        );
     }
 }

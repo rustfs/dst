@@ -18,16 +18,17 @@
 //! `1x1`, `1x4`, and `3x1`. Historical scenarios are not campaign-tested on those
 //! topologies; several of them index a second node.
 
+use rustfs_dst_sim::advanced::run_oracle_mutation_self_tests;
 use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 80);
+    assert_eq!(ScenarioKind::ALL.len(), 84);
     assert_eq!(ScenarioKind::S3_EXPRESS.len(), 7);
     assert_eq!(ScenarioKind::GAPS.len(), 24);
-    assert_eq!(ScenarioKind::CORE.len(), 9);
-    assert_eq!(ScenarioKind::ENTERPRISE.len(), 21);
+    assert_eq!(ScenarioKind::CORE.len(), 12);
+    assert_eq!(ScenarioKind::ENTERPRISE.len(), 22);
     assert_eq!(ScenarioKind::SCANNER.len(), 14);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
@@ -469,18 +470,84 @@ async fn single_disk_range_reads_follow_overwrite_across_restart() {
 
 #[test]
 fn turmoil_tcp_scenario_follows_topology_node_count() {
+    let one_by_one = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::OneByOne, 7);
+    let one_by_four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::OneByFour, 7);
     let four = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::FourByFour, 7);
     let three = run_scenario(ScenarioKind::TurmoilTcpCluster, TopologyKind::ThreeByTwo, 7);
+    assert!(
+        one_by_one.passed,
+        "1x1 turmoil failed: {:?}",
+        one_by_one.violations
+    );
+    assert!(
+        one_by_four.passed,
+        "1x4 turmoil failed: {:?}",
+        one_by_four.violations
+    );
     assert!(four.passed, "4-node turmoil failed: {:?}", four.violations);
     assert!(
         three.passed,
         "3-node turmoil failed: {:?}",
         three.violations
     );
+    assert!(
+        !four.probes.is_empty(),
+        "turmoil scenario must export CodeProbe coverage metrics"
+    );
+    assert_ne!(
+        one_by_one.trace_sha256, one_by_four.trace_sha256,
+        "1x1 and 1x4 turmoil traces collided"
+    );
     assert_ne!(
         four.trace_sha256, three.trace_sha256,
         "3x2 turmoil reused the 4-node trace"
     );
+}
+
+#[test]
+fn oracle_mutation_self_tests_all_pass() {
+    let results = run_oracle_mutation_self_tests();
+    assert!(results.len() >= 7);
+    for r in results {
+        assert!(r.passed, "self-test {} failed: {}", r.name, r.detail);
+    }
+}
+
+#[test]
+fn pr17_advanced_scenarios_pass_deterministically_with_seed_diversity_across_topologies() {
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        for scenario in [
+            ScenarioKind::ConcurrentLinearizability,
+            ScenarioKind::FsCrashMatrix,
+            ScenarioKind::GrayFailureFencing,
+            ScenarioKind::S3VersioningConsistency,
+        ] {
+            let a1 = run_scenario(scenario, topo, 2026);
+            let a2 = run_scenario(scenario, topo, 2026);
+            let b = run_scenario(scenario, topo, 2027);
+            assert!(
+                a1.passed,
+                "{scenario} on {topo} seed=2026 failed: {:?}",
+                a1.violations
+            );
+            assert_eq!(a1, a2, "non-determinism in {scenario} on {topo}");
+            assert!(
+                b.passed,
+                "{scenario} on {topo} seed=2027 failed: {:?}",
+                b.violations
+            );
+            assert_ne!(
+                a1.trace_sha256, b.trace_sha256,
+                "{scenario} on {topo} produced identical trace across distinct seeds"
+            );
+        }
+    }
 }
 
 #[test]
