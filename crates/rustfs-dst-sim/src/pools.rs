@@ -22,8 +22,10 @@
 use crate::ecstore::{PutConditions, SimCluster, StoreError};
 use crate::erasure::sha256_hex;
 use crate::oracle::ConsistencyOracle;
+use crate::scenarios::hash_trace;
 use crate::topology::TopologySpec;
 use rustfs_dst_faults::probe::ProbeRegistry;
+use rustfs_dst_runtime::clock::Clock;
 use rustfs_dst_runtime::rng::{RngSource, SimRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,6 +42,15 @@ enum PoolState {
 struct PoolWormTag {
     compliance_until_epoch: Option<u64>,
     legal_hold: bool,
+}
+
+impl PoolWormTag {
+    fn protects_at(&self, now_epoch_secs: u64) -> bool {
+        self.legal_hold
+            || self
+                .compliance_until_epoch
+                .is_some_and(|until| now_epoch_secs < until)
+    }
 }
 
 struct ManagedPool {
@@ -61,10 +72,10 @@ struct MultiPoolCluster {
     /// across all pools (models RustFS's cross-pool namespace & delete barrier).
     global_gen: BTreeMap<String, u64>,
     global_deleted: BTreeSet<String>,
-    /// Deduplicated logical object byte sizes across all pools for quota enforcement
+    /// Authoritative logical `(pool_id, size)` per live object across all pools
     /// (ensures transient dual-copy windows during movement never double-charge quota).
-    logical_sizes: BTreeMap<String, u64>,
-    quota_limit_bytes: Option<u64>,
+    logical_objects: BTreeMap<String, (usize, u64)>,
+    bucket_quota: BTreeMap<String, u64>,
     probes: ProbeRegistry,
 }
 
@@ -108,18 +119,85 @@ impl MultiPoolCluster {
             pools,
             global_gen: BTreeMap::new(),
             global_deleted: BTreeSet::new(),
-            logical_sizes: BTreeMap::new(),
-            quota_limit_bytes: None,
+            logical_objects: BTreeMap::new(),
+            bucket_quota: BTreeMap::new(),
             probes,
         }
     }
 
-    fn set_quota_limit_bytes(&mut self, limit: Option<u64>) {
-        self.quota_limit_bytes = limit;
+    fn bucket_usage(&self, bucket: &str) -> u64 {
+        let prefix = format!("{bucket}/");
+        self.logical_objects
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, (_, size))| size)
+            .sum()
     }
 
-    fn logical_used_bytes(&self) -> u64 {
-        self.logical_sizes.values().sum()
+    fn check_quota(&self, bucket: &str, full_key: &str, size: u64) -> Result<(), StoreError> {
+        if let Some(limit) = self.bucket_quota.get(bucket) {
+            let previous = self
+                .logical_objects
+                .get(full_key)
+                .map_or(0, |(_, len)| *len);
+            let retained = self.bucket_usage(bucket) - previous;
+            if retained
+                .checked_add(size)
+                .is_none_or(|projected| projected > *limit)
+            {
+                return Err(StoreError::QuotaExceeded);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_worm_protected(&self, full: &str) -> bool {
+        if let Some((owner, _)) = self.logical_objects.get(full).copied() {
+            let now_epoch_secs =
+                (self.pools[owner].cluster.clock.now_unix_ms().max(0) as u64) / 1_000;
+            if self.pools[owner]
+                .worm_tags
+                .get(full)
+                .is_some_and(|tag| tag.protects_at(now_epoch_secs))
+            {
+                return true;
+            }
+        }
+        self.pools.iter().any(|p| {
+            if p.state == PoolState::Decommissioned {
+                return false;
+            }
+            let now_epoch_secs = (p.cluster.clock.now_unix_ms().max(0) as u64) / 1_000;
+            p.worm_tags
+                .get(full)
+                .is_some_and(|tag| tag.protects_at(now_epoch_secs))
+        })
+    }
+
+    fn record_put(&mut self, full: String, pool_id: usize, size: u64) -> u64 {
+        let next_gen = self.global_gen.get(&full).copied().unwrap_or(0) + 1;
+        self.global_gen.insert(full.clone(), next_gen);
+        self.global_deleted.remove(&full);
+        self.logical_objects.insert(full.clone(), (pool_id, size));
+        self.pools[pool_id].hosted_keys.insert(full);
+        next_gen
+    }
+
+    async fn put_object_if_match(
+        &mut self,
+        bucket: &str,
+        key: &str,
+        payload: &[u8],
+        expected_etag: &str,
+        pool: usize,
+    ) -> Result<(usize, u64), StoreError> {
+        match self.get_object(bucket, key).await {
+            Ok((_, bytes)) if sha256_hex(&bytes) == expected_etag => {}
+            Ok(_) | Err(StoreError::NotFound(_)) => return Err(StoreError::PreconditionFailed),
+            Err(error) => return Err(error),
+        }
+        self.put_object(bucket, key, payload, None, Some(pool))
+            .await
     }
 
     fn expand_pool(&mut self) -> usize {
@@ -174,34 +252,40 @@ impl MultiPoolCluster {
                 .ok_or_else(|| StoreError::Internal("no active pool available".to_string()))?,
         };
         let full = format!("{bucket}/{key}");
-        if let Some(limit) = self.quota_limit_bytes {
-            let old_size = self.logical_sizes.get(&full).copied().unwrap_or(0);
-            let projected =
-                self.logical_used_bytes().saturating_sub(old_size) + payload.len() as u64;
-            if projected > limit {
-                return Err(StoreError::PreconditionFailed);
-            }
+        if self.is_worm_protected(&full) {
+            return Err(StoreError::RetentionProtected);
         }
+        let size = payload.len() as u64;
+        self.check_quota(bucket, &full, size)?;
         let via = self.topology.node_ids()[0].clone();
         self.pools[pool_id]
             .cluster
             .put_object(&via, bucket, key, payload, PutConditions::default())
             .await?;
 
-        let next_gen = self.global_gen.get(&full).copied().unwrap_or(0) + 1;
-        self.global_gen.insert(full.clone(), next_gen);
-        self.global_deleted.remove(&full);
-        self.logical_sizes
-            .insert(full.clone(), payload.len() as u64);
-        self.pools[pool_id].hosted_keys.insert(full.clone());
+        let next_gen = self.record_put(full.clone(), pool_id, size);
         if let Some(tag) = worm {
             self.pools[pool_id].worm_tags.insert(full.clone(), tag);
+        } else {
+            let now_epoch_secs =
+                (self.pools[pool_id].cluster.clock.now_unix_ms().max(0) as u64) / 1_000;
+            if self.pools[pool_id]
+                .worm_tags
+                .get(&full)
+                .is_some_and(|tag| !tag.protects_at(now_epoch_secs))
+            {
+                self.pools[pool_id].worm_tags.remove(&full);
+            }
         }
 
         // Delete any stale older copy on other pools so latest authoritative copy lives on `pool_id`.
         for p in &mut self.pools {
-            if p.id != pool_id && p.hosted_keys.remove(&full) {
-                let _ = p.cluster.delete_object(&via, bucket, key).await;
+            if p.id != pool_id
+                && p.state != PoolState::Decommissioned
+                && p.hosted_keys.contains(&full)
+                && p.cluster.delete_object(&via, bucket, key).await.is_ok()
+            {
+                p.hosted_keys.remove(&full);
                 p.worm_tags.remove(&full);
             }
         }
@@ -210,43 +294,49 @@ impl MultiPoolCluster {
 
     async fn delete_object(&mut self, bucket: &str, key: &str) -> Result<u64, StoreError> {
         let full = format!("{bucket}/{key}");
-        // Enforce WORM COMPLIANCE / LegalHold protection across all active/decommissioning pools.
-        let worm_protected = self.pools.iter().any(|p| {
-            p.state != PoolState::Decommissioned
-                && p.worm_tags
-                    .get(&full)
-                    .is_some_and(|t| t.legal_hold || t.compliance_until_epoch.is_some())
-        });
-        if worm_protected {
-            return Err(StoreError::PreconditionFailed);
+        if self.is_worm_protected(&full) {
+            return Err(StoreError::RetentionProtected);
         }
         let via = self.topology.node_ids()[0].clone();
-        for p in &mut self.pools {
-            if p.hosted_keys.remove(&full) {
-                let _ = p.cluster.delete_object(&via, bucket, key).await;
-                p.worm_tags.remove(&full);
+        if let Some((owner, _)) = self.logical_objects.get(&full).copied() {
+            // Remove stale copies first. A failed delete must keep the authoritative
+            // object visible and must not release its logical quota.
+            let pool_ids: Vec<usize> = self
+                .pools
+                .iter()
+                .filter(|pool| {
+                    pool.id != owner
+                        && pool.state != PoolState::Decommissioned
+                        && pool.hosted_keys.contains(&full)
+                })
+                .map(|pool| pool.id)
+                .chain(std::iter::once(owner))
+                .collect();
+            for pool_id in pool_ids {
+                let pool = &mut self.pools[pool_id];
+                pool.cluster.delete_object(&via, bucket, key).await?;
+                pool.hosted_keys.remove(&full);
+                pool.worm_tags.remove(&full);
             }
+            self.logical_objects.remove(&full);
         }
         let next_gen = self.global_gen.get(&full).copied().unwrap_or(0) + 1;
         self.global_gen.insert(full.clone(), next_gen);
-        self.global_deleted.insert(full.clone());
-        self.logical_sizes.remove(&full);
+        self.global_deleted.insert(full);
         Ok(next_gen)
     }
 
     async fn get_object(&self, bucket: &str, key: &str) -> Result<(usize, Vec<u8>), StoreError> {
         let full = format!("{bucket}/{key}");
-        if self.global_deleted.contains(&full) {
+        let Some((pool_id, _)) = self.logical_objects.get(&full).copied() else {
             return Err(StoreError::NotFound(full));
-        }
+        };
         let via = self.topology.node_ids()[0].clone();
-        for p in &self.pools {
-            if p.hosted_keys.contains(&full) {
-                let got = p.cluster.get_object(&via, bucket, key).await?;
-                return Ok((p.id, got.payload));
-            }
-        }
-        Err(StoreError::NotFound(full))
+        let got = self.pools[pool_id]
+            .cluster
+            .get_object(&via, bucket, key)
+            .await?;
+        Ok((pool_id, got.payload))
     }
 
     async fn list_objects(&self, bucket: &str) -> Result<Vec<String>, StoreError> {
@@ -283,17 +373,19 @@ impl MultiPoolCluster {
         expected_gen: u64,
         crash_before_source_cleanup: bool,
     ) -> Result<bool, StoreError> {
+        if src_pool == dst_pool {
+            return Err(StoreError::InvalidRequest(
+                "source and destination pool must differ".to_string(),
+            ));
+        }
+        if src_pool >= self.pools.len() || dst_pool >= self.pools.len() {
+            return Err(StoreError::InvalidRequest(
+                "pool index out of bounds".to_string(),
+            ));
+        }
         let full = format!("{bucket}/{key}");
         let via = self.topology.node_ids()[0].clone();
 
-        // Phase 1: Read & RS-verify bytes from source pool (automatically heals bitrot!).
-        let src_got = self.pools[src_pool]
-            .cluster
-            .get_object(&via, bucket, key)
-            .await?;
-        let src_worm = self.pools[src_pool].worm_tags.get(&full).cloned();
-
-        // Phase 2: Re-check generation & delete-marker barrier BEFORE committing to destination!
         let cur_gen = self.global_gen.get(&full).copied().unwrap_or(0);
         if self.global_deleted.contains(&full) || cur_gen != expected_gen {
             self.probes.reachable(
@@ -302,43 +394,136 @@ impl MultiPoolCluster {
             );
             return Ok(false);
         }
+        let Some((owner, _)) = self.logical_objects.get_mut(&full) else {
+            return Ok(false);
+        };
 
-        // Phase 3: Durably commit bytes + WORM metadata on destination pool FIRST!
-        self.pools[dst_pool]
-            .cluster
-            .put_object(
-                &via,
-                bucket,
-                key,
-                &src_got.payload,
-                PutConditions::default(),
-            )
-            .await?;
-        self.pools[dst_pool].hosted_keys.insert(full.clone());
-        if let Some(tag) = src_worm {
-            self.pools[dst_pool].worm_tags.insert(full.clone(), tag);
+        if *owner == src_pool {
+            let src_got = self.pools[src_pool]
+                .cluster
+                .get_object(&via, bucket, key)
+                .await?;
+            let src_worm = self.pools[src_pool].worm_tags.get(&full).cloned();
+            // Commit the destination before switching placement or removing the source.
+            self.pools[dst_pool]
+                .cluster
+                .put_object(
+                    &via,
+                    bucket,
+                    key,
+                    &src_got.payload,
+                    PutConditions::default(),
+                )
+                .await?;
+            self.pools[dst_pool].hosted_keys.insert(full.clone());
+            if let Some(tag) = src_worm {
+                self.pools[dst_pool].worm_tags.insert(full.clone(), tag);
+            } else {
+                self.pools[dst_pool].worm_tags.remove(&full);
+            }
+            *owner = dst_pool;
+
+            if crash_before_source_cleanup {
+                self.pools[src_pool].cluster.crash_node(&via);
+                self.pools[src_pool].cluster.restart_node(&via);
+                if self.topology.nodes == 1 {
+                    self.pools[src_pool]
+                        .cluster
+                        .clock
+                        .advance(std::time::Duration::from_millis(
+                            crate::lock::DEFAULT_MAX_LEASE_TTL_MS + 1,
+                        ));
+                }
+                self.probes.reachable(
+                    "data_movement.crash_between_dest_commit_and_source_cleanup",
+                    json!({"key": full}),
+                );
+            }
+        } else if *owner != dst_pool || !self.pools[src_pool].hosted_keys.contains(&full) {
+            return Ok(false);
         }
 
-        // Phase 4: Optional power-loss crash right between destination commit & source cleanup!
-        if crash_before_source_cleanup {
-            let victim = self.topology.node_ids()[0].clone();
-            self.pools[src_pool].cluster.crash_node(&victim);
-            self.pools[src_pool].cluster.restart_node(&victim);
-            self.probes.reachable(
-                "data_movement.crash_between_dest_commit_and_source_cleanup",
-                json!({"key": full}),
-            );
-        }
-
-        // Phase 5: Source cleanup strictly AFTER destination commit is durable.
-        let _ = self.pools[src_pool]
+        // Retry pending source cleanup without rewriting the committed destination.
+        self.pools[src_pool]
             .cluster
             .delete_object(&via, bucket, key)
-            .await;
+            .await?;
         self.pools[src_pool].hosted_keys.remove(&full);
         self.pools[src_pool].worm_tags.remove(&full);
         Ok(true)
     }
+
+    fn record_trace(&self, trace: &mut Vec<String>) {
+        for pool in &self.pools {
+            trace.push(format!(
+                "pool:{}:{}",
+                pool.id,
+                hash_trace(&pool.cluster, &[])
+            ));
+        }
+    }
+}
+
+pub(crate) async fn check_scanner_pool_cleanup(
+    topology: TopologySpec,
+    seed: u64,
+    probes: ProbeRegistry,
+    trace: &mut Vec<String>,
+) -> bool {
+    let bucket = "scanner-pool";
+    let key = "retained";
+    let full = format!("{bucket}/{key}");
+    let via = &topology.node_ids()[0];
+    let bytes = b"durable pool data";
+    let mut pools = MultiPoolCluster::new(topology, seed, 2, probes);
+    pools
+        .bucket_quota
+        .insert(bucket.to_owned(), bytes.len() as u64);
+    let (_, generation) = pools
+        .put_object(bucket, key, bytes, None, Some(0))
+        .await
+        .unwrap();
+    let client = pools.pools[0].cluster.lock_client(via);
+    let blocker = client
+        .acquire(&full, "foreground", 5_000, false)
+        .await
+        .unwrap();
+
+    let blocked = pools
+        .move_object_with_barrier(0, 1, bucket, key, generation, false)
+        .await;
+    let source_present = pools.pools[0]
+        .cluster
+        .get_object(via, bucket, key)
+        .await
+        .is_ok_and(|object| object.payload == bytes);
+    let destination_present = pools.get_object(bucket, key).await == Ok((1, bytes.to_vec()));
+    let listed_during = pools.list_objects(bucket).await;
+    let quota_during = pools.bucket_usage(bucket);
+    client.release(&blocker).await;
+
+    let retried = pools
+        .move_object_with_barrier(0, 1, bucket, key, generation, false)
+        .await;
+    let source_removed = matches!(
+        pools.pools[0].cluster.get_object(via, bucket, key).await,
+        Err(StoreError::NotFound(_)),
+    );
+    let listed_after = pools.list_objects(bucket).await;
+    let quota_after = pools.bucket_usage(bucket);
+    trace.push(format!(
+        "scanner:pool_cleanup:{blocked:?}:source_present={source_present}:source_removed={source_removed}:quota={quota_during}/{quota_after}",
+    ));
+    pools.record_trace(trace);
+    matches!(blocked, Err(StoreError::LockUnavailable(_)))
+        && source_present
+        && destination_present
+        && listed_during.is_ok_and(|items| items == [key])
+        && quota_during == bytes.len() as u64
+        && retried == Ok(true)
+        && source_removed
+        && listed_after.is_ok_and(|items| items == [key])
+        && quota_after == bytes.len() as u64
 }
 
 fn rand_bytes(rng: &SimRng, len: usize) -> Vec<u8> {
@@ -429,6 +614,7 @@ pub async fn run_pool_expansion_scenario(
         oracle.record_violation("pool_expansion_list", bucket, "cross-pool listing mismatch");
     }
 
+    cluster.record_trace(trace);
     trace.push(format!(
         "pool_expansion:pools={} keys={}",
         cluster.pools.len(),
@@ -527,6 +713,7 @@ pub async fn run_pool_decommission_scenario(
         ops += 1;
     }
 
+    cluster.record_trace(trace);
     trace.push(format!("pool_decommission:drained_keys={}", expected.len()));
     ops
 }
@@ -610,6 +797,7 @@ pub async fn run_pool_rebalance_scenario(
         json!({}),
     );
 
+    cluster.record_trace(trace);
     trace.push(format!("pool_rebalance:p0={c0}:p1={c1}"));
     ops
 }
@@ -747,6 +935,7 @@ pub async fn run_decommission_consistency_safety_scenario(
         json!({}),
     );
 
+    cluster.record_trace(trace);
     trace.push("decommission_safety:overwrite_delete_worm_crash_verified".to_string());
     ops + 6
 }
@@ -842,6 +1031,7 @@ pub async fn run_rebalance_consistency_safety_scenario(
         );
     }
 
+    cluster.record_trace(trace);
     trace.push("rebalance_safety:bitrot_fence_crash_list_verified".to_string());
     ops + 4
 }
@@ -908,28 +1098,29 @@ async fn run_expansion_movement_all_features(
     // Multipart upload on Pool 0 before expansion.
     let upload_id = cluster.pools[0].cluster.create_multipart(bucket, "mp-base");
     let mut mp_concat = Vec::new();
+    let mut manifest = Vec::new();
     for part_no in 1..=3u32 {
         let pbytes = rand_bytes(&rng, 600);
         mp_concat.extend_from_slice(&pbytes);
-        cluster.pools[0]
-            .cluster
-            .upload_part(&via, &upload_id, part_no, &pbytes)
-            .await
-            .unwrap();
+        manifest.push(
+            cluster.pools[0]
+                .cluster
+                .upload_part_with_etag(&via, &upload_id, part_no, &pbytes)
+                .await
+                .unwrap(),
+        );
         ops += 1;
     }
+    let mp_full = format!("{bucket}/mp-base");
+    cluster
+        .check_quota(bucket, &mp_full, mp_concat.len() as u64)
+        .unwrap();
     cluster.pools[0]
         .cluster
-        .complete_multipart(&via, &upload_id)
+        .complete_multipart_with_parts(&via, &upload_id, &manifest)
         .await
         .unwrap();
-    let mp_full = format!("{bucket}/mp-base");
-    let mp_gen = cluster.global_gen.get(&mp_full).copied().unwrap_or(0) + 1;
-    cluster.global_gen.insert(mp_full.clone(), mp_gen);
-    cluster
-        .logical_sizes
-        .insert(mp_full.clone(), mp_concat.len() as u64);
-    cluster.pools[0].hosted_keys.insert(mp_full);
+    let mp_gen = cluster.record_put(mp_full, 0, mp_concat.len() as u64);
     expected_sha.insert("mp-base".to_string(), sha256_hex(&mp_concat));
     seeded_gens.push(("mp-base".to_string(), mp_gen));
     ops += 1;
@@ -976,8 +1167,10 @@ async fn run_expansion_movement_all_features(
     // Configure a tight logical bucket quota (current working set + headroom for
     // live post-expansion writes, strictly below what double-charging or an
     // oversized write would require).
-    let quota_limit_bytes = cluster.logical_used_bytes() + (seeded_gens.len() as u64 + 1) * 512;
-    cluster.set_quota_limit_bytes(Some(quota_limit_bytes));
+    let quota_limit_bytes = cluster.bucket_usage(bucket) + (seeded_gens.len() as u64 + 1) * 512;
+    cluster
+        .bucket_quota
+        .insert(bucket.to_owned(), quota_limit_bytes);
 
     // Phase 2: Live expand Pool 1 (`3x2 -> 6x2` or `4x4 -> 8x4`).
     let pool1 = cluster.expand_pool();
@@ -1025,11 +1218,20 @@ async fn run_expansion_movement_all_features(
         // `base-crud-2` BEFORE the background mover reaches them -> stale move MUST abort!
         if step == 1 {
             let cas_v2 = rand_bytes(&rng, 640);
-            expected_sha.insert("cas-hot".to_string(), sha256_hex(&cas_v2));
+            let old_etag = &expected_sha["cas-hot"];
             cluster
-                .put_object(bucket, "cas-hot", &cas_v2, None, Some(pool1))
+                .put_object_if_match(bucket, "cas-hot", &cas_v2, old_etag, pool1)
                 .await
                 .unwrap();
+            let stale = cluster
+                .put_object_if_match(bucket, "cas-hot", b"stale overwrite", old_etag, 0)
+                .await;
+            probes.always(
+                "composite.cross_pool_cas_rejects_stale_etag",
+                stale == Err(StoreError::PreconditionFailed),
+                json!({"step": step, "outcome": format!("{stale:?}")}),
+            );
+            expected_sha.insert("cas-hot".to_string(), sha256_hex(&cas_v2));
 
             cluster.delete_object(bucket, "base-crud-2").await.unwrap();
             expected_sha.remove("base-crud-2");
@@ -1040,7 +1242,7 @@ async fn run_expansion_movement_all_features(
                 .get_mut("ilm-retag-safe")
                 .unwrap()
                 .insert("env".to_string(), "production".to_string());
-            ops += 3;
+            ops += 4;
         }
 
         // Concurrent Feature C: At step 2, ILM tag-expiration sweeps `env=ephemeral` objects
@@ -1052,49 +1254,63 @@ async fn run_expansion_movement_all_features(
                 .map(|(k, _)| k.clone())
                 .collect();
             for ek in expired {
-                let full_ek = format!("{bucket}/{ek}");
-                let worm_blocked = cluster
-                    .pools
-                    .iter()
-                    .any(|p| p.worm_tags.contains_key(&full_ek));
-                if !worm_blocked {
-                    cluster.delete_object(bucket, &ek).await.unwrap();
-                    expected_sha.remove(&ek);
-                    tags_by_key.remove(&ek);
-                    deleted_keys.insert(ek);
-                    ops += 1;
+                match cluster.delete_object(bucket, &ek).await {
+                    Ok(_) => {
+                        expected_sha.remove(&ek);
+                        tags_by_key.remove(&ek);
+                        deleted_keys.insert(ek);
+                    }
+                    Err(StoreError::RetentionProtected) => {}
+                    Err(err) => {
+                        oracle.record_violation(tag_prefix, &ek, format!("ILM delete: {err}"))
+                    }
                 }
+                ops += 1;
             }
         }
 
-        // Concurrent Feature D: Actually attempt an illegal WORM `delete_object` during
-        // movement -> MUST return PreconditionFailed and preserve the WORM object intact!
+        // Concurrent Feature D: Attempt illegal WORM delete & overwrite during movement -> MUST be rejected!
         if step == 3 {
             let worm_del_res = cluster.delete_object(bucket, "worm-compliance-0").await;
+            let worm_put_res = cluster
+                .put_object(
+                    bucket,
+                    "worm-compliance-0",
+                    b"illegal-overwrite",
+                    None,
+                    None,
+                )
+                .await;
             let worm_still_readable = cluster
                 .get_object(bucket, "worm-compliance-0")
                 .await
                 .is_ok_and(|(_, bytes)| sha256_hex(&bytes) == expected_sha["worm-compliance-0"]);
-            let worm_rejected_ok =
-                matches!(worm_del_res, Err(StoreError::PreconditionFailed)) && worm_still_readable;
+            let worm_rejected_ok = worm_del_res == Err(StoreError::RetentionProtected)
+                && worm_put_res == Err(StoreError::RetentionProtected)
+                && worm_still_readable;
             probes.always(
                 "composite.worm_delete_rejected_during_movement",
                 worm_rejected_ok,
-                json!({"step": step, "delete_outcome": format!("{worm_del_res:?}")}),
+                json!({
+                    "step": step,
+                    "delete_outcome": format!("{worm_del_res:?}"),
+                    "put_outcome": format!("{worm_put_res:?}"),
+                }),
             );
             if !worm_rejected_ok {
                 oracle.record_violation(
                     tag_prefix,
                     "worm-compliance-0",
-                    "forbidden WORM delete succeeded during pool movement",
+                    "forbidden WORM delete or overwrite succeeded during pool movement",
                 );
             }
-            ops += 2;
+            ops += 3;
         }
 
         // Background Data Movement Step:
         // - Decommission moves EVERY remaining key off Pool 0 -> Pool 1.
         // - Rebalance moves ~half of Pool 0 keys onto Pool 1 until utilization converges.
+        let usage_before_move = cluster.bucket_usage(bucket);
         let should_move = match mode {
             MovementMode::DecommissionPool0 => true,
             MovementMode::RebalanceAcrossPools => step % 2 == 0,
@@ -1114,14 +1330,14 @@ async fn run_expansion_movement_all_features(
         // Concurrent Feature E: Tight logical bucket quota boundary enforcement.
         // Normal live writes succeed (never double-charged during cross-pool moves), while
         // an explicit over-quota write at step 4 MUST be rejected without mutating state!
-        let logical_used = cluster.logical_used_bytes();
+        let usage_after_move = cluster.bucket_usage(bucket);
         probes.always(
             "composite.quota_accounting_never_double_charges_inflight_move",
-            logical_used <= quota_limit_bytes,
-            json!({"logical_used": logical_used, "quota_limit": quota_limit_bytes}),
+            usage_after_move == usage_before_move && usage_after_move <= quota_limit_bytes,
+            json!({"before": usage_before_move, "after": usage_after_move, "key": move_key}),
         );
         if step == 4 {
-            let remaining = quota_limit_bytes.saturating_sub(logical_used);
+            let remaining = quota_limit_bytes.saturating_sub(usage_after_move);
             let oversized = rand_bytes(&rng, (remaining + 512) as usize);
             let overflow_res = cluster
                 .put_object(bucket, "quota-overflow-key", &oversized, None, None)
@@ -1131,12 +1347,12 @@ async fn run_expansion_movement_all_features(
                 .await
                 .is_err();
             let over_quota_rejected =
-                matches!(overflow_res, Err(StoreError::PreconditionFailed)) && overflow_absent;
+                overflow_res == Err(StoreError::QuotaExceeded) && overflow_absent;
             probes.always(
                 "composite.over_quota_write_rejected_at_boundary",
                 over_quota_rejected,
                 json!({
-                    "logical_used": logical_used,
+                    "logical_used": usage_after_move,
                     "attempt_bytes": oversized.len(),
                     "quota_limit": quota_limit_bytes,
                 }),
@@ -1180,6 +1396,36 @@ async fn run_expansion_movement_all_features(
         );
     }
 
+    let used = cluster.bucket_usage(bucket);
+    let headroom = quota_limit_bytes.saturating_sub(used);
+    let at_limit = cluster
+        .put_object(
+            bucket,
+            "quota-boundary",
+            &vec![0; headroom as usize],
+            None,
+            None,
+        )
+        .await;
+    let overflow = cluster
+        .put_object(bucket, "quota-overflow", b"x", None, None)
+        .await;
+    probes.always(
+        "composite.quota_enforces_byte_boundary",
+        headroom > 0
+            && at_limit.is_ok()
+            && overflow == Err(StoreError::QuotaExceeded)
+            && cluster.bucket_usage(bucket) == quota_limit_bytes,
+        json!({"used": used, "headroom": headroom, "overflow": format!("{overflow:?}")}),
+    );
+    if at_limit.is_ok() {
+        cluster
+            .delete_object(bucket, "quota-boundary")
+            .await
+            .unwrap();
+    }
+    ops += 3;
+
     // Phase 4: Post-movement full multi-feature verification!
     for (k, expected_hex) in &expected_sha {
         match cluster.get_object(bucket, k).await {
@@ -1212,7 +1458,10 @@ async fn run_expansion_movement_all_features(
     }
 
     for dk in &deleted_keys {
-        let absent = cluster.get_object(bucket, dk).await.is_err();
+        let absent = matches!(
+            cluster.get_object(bucket, dk).await,
+            Err(StoreError::NotFound(_))
+        );
         probes.always(
             "composite.deleted_or_expired_never_resurrects",
             absent,
@@ -1231,10 +1480,15 @@ async fn run_expansion_movement_all_features(
     // Verify WORM Compliance + LegalHold survived pool movement intact.
     let full_worm = format!("{bucket}/worm-compliance-0");
     let worm_survived = cluster
-        .pools
-        .iter()
-        .filter(|p| p.state != PoolState::Decommissioned)
-        .any(|p| p.worm_tags.get(&full_worm) == Some(&worm_tag));
+        .logical_objects
+        .get(&full_worm)
+        .is_some_and(|(pool_id, _)| {
+            cluster.pools[*pool_id].state != PoolState::Decommissioned
+                && cluster.pools[*pool_id].worm_tags.get(&full_worm) == Some(&worm_tag)
+        })
+        && cluster.delete_object(bucket, "worm-compliance-0").await
+            == Err(StoreError::RetentionProtected);
+    ops += 1;
     probes.always(
         "composite.worm_compliance_survived_movement",
         worm_survived,
@@ -1264,6 +1518,7 @@ async fn run_expansion_movement_all_features(
         );
     }
 
+    cluster.record_trace(trace);
     trace.push(format!(
         "{tag_prefix}:verified_{}_live_{}_deleted_topo_{}",
         expected_sha.len(),
@@ -2111,6 +2366,7 @@ pub async fn run_pool_hot_reload_expansion_scenario(
         );
     }
 
+    hr.multi.record_trace(trace);
     trace.push(format!(
         "pool_hot_reload_expansion:topo={}:pools={}:gen={}:keys={}",
         topology.name,
@@ -2445,6 +2701,7 @@ pub async fn run_pool_hot_reload_decommission_scenario(
         json!({"listed": listed.len(), "expected": expected_keys.len()}),
     );
 
+    hr.multi.record_trace(trace);
     trace.push(format!(
         "pool_hot_reload_decommission:topo={}:surviving_pools={}:gen={}:keys={}",
         topology.name,
@@ -2453,4 +2710,203 @@ pub async fn run_pool_hot_reload_decommission_scenario(
         expected_sha.len()
     ));
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::TopologyKind;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn blocked_source_cleanup_leaves_a_readable_destination_and_can_retry() {
+        let topology = TopologyKind::ThreeByTwo.spec();
+        assert!(
+            check_scanner_pool_cleanup(topology, 77, ProbeRegistry::new(), &mut Vec::new()).await
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_pool_cas_checks_the_current_object_before_changing_placement() {
+        let mut pools =
+            MultiPoolCluster::new(TopologyKind::ThreeByTwo.spec(), 77, 2, ProbeRegistry::new());
+        pools
+            .put_object("b", "k", b"first", None, Some(0))
+            .await
+            .unwrap();
+        let old_etag = sha256_hex(b"first");
+        assert_eq!(
+            pools
+                .put_object_if_match("b", "k", b"second", &old_etag, 1)
+                .await,
+            Ok((1, 2))
+        );
+        assert_eq!(
+            pools
+                .put_object_if_match("b", "k", b"third", &old_etag, 0)
+                .await,
+            Err(StoreError::PreconditionFailed)
+        );
+        assert_eq!(
+            pools.get_object("b", "k").await,
+            Ok((1, b"second".to_vec()))
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_deletes_do_not_reclaim_quota_and_acknowledged_deletes_do() {
+        let mut pools =
+            MultiPoolCluster::new(TopologyKind::ThreeByTwo.spec(), 77, 2, ProbeRegistry::new());
+        let worm = PoolWormTag {
+            compliance_until_epoch: None,
+            legal_hold: true,
+        };
+        pools.bucket_quota.insert("b".to_owned(), 4);
+        pools
+            .put_object("b", "protected", b"abc", Some(worm), Some(0))
+            .await
+            .unwrap();
+        pools
+            .put_object("b", "normal", b"d", None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            pools.delete_object("b", "protected").await,
+            Err(StoreError::RetentionProtected)
+        );
+        assert_eq!(pools.bucket_usage("b"), 4);
+        assert_eq!(
+            pools.put_object("b", "new", b"e", None, Some(1)).await,
+            Err(StoreError::QuotaExceeded)
+        );
+        pools.delete_object("b", "normal").await.unwrap();
+        assert_eq!(pools.bucket_usage("b"), 3);
+        pools
+            .put_object("b", "new", b"e", None, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            pools.get_object("b", "protected").await,
+            Ok((0, b"abc".to_vec()))
+        );
+        assert_eq!(pools.list_objects("b").await.unwrap(), ["new", "protected"]);
+    }
+
+    #[tokio::test]
+    async fn same_pool_move_is_rejected_without_deleting_source_object() {
+        let mut pools =
+            MultiPoolCluster::new(TopologyKind::ThreeByTwo.spec(), 91, 2, ProbeRegistry::new());
+        let (_, generation) = pools
+            .put_object("b", "k", b"keep-me", None, Some(0))
+            .await
+            .unwrap();
+        let err = pools
+            .move_object_with_barrier(0, 0, "b", "k", generation, false)
+            .await;
+        assert!(matches!(err, Err(StoreError::InvalidRequest(_))), "{err:?}");
+        assert_eq!(
+            pools.get_object("b", "k").await,
+            Ok((0, b"keep-me".to_vec()))
+        );
+        let via = pools.topology.node_ids()[0].clone();
+        assert_eq!(
+            pools.pools[0]
+                .cluster
+                .get_object(&via, "b", "k")
+                .await
+                .unwrap()
+                .payload,
+            b"keep-me"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_worm_protection_blocks_overwrites_and_preserves_tag_until_expiry() {
+        let mut pools =
+            MultiPoolCluster::new(TopologyKind::ThreeByTwo.spec(), 92, 2, ProbeRegistry::new());
+        let now_secs = (pools.pools[0].cluster.clock.now_unix_ms().max(0) as u64) / 1_000;
+
+        // 1. Active LegalHold blocks same-pool overwrite, cross-pool overwrite, and If-Match CAS,
+        //    and never strips `worm_tags` when `worm == None`.
+        let hold_tag = PoolWormTag {
+            compliance_until_epoch: None,
+            legal_hold: true,
+        };
+        pools
+            .put_object("b", "held", b"immutable", Some(hold_tag.clone()), Some(0))
+            .await
+            .unwrap();
+        let held_etag = sha256_hex(b"immutable");
+        assert_eq!(
+            pools
+                .put_object("b", "held", b"overwrite-same", None, Some(0))
+                .await,
+            Err(StoreError::RetentionProtected)
+        );
+        assert_eq!(
+            pools
+                .put_object("b", "held", b"overwrite-other", None, Some(1))
+                .await,
+            Err(StoreError::RetentionProtected)
+        );
+        assert_eq!(
+            pools
+                .put_object_if_match("b", "held", b"cas-overwrite", &held_etag, 1)
+                .await,
+            Err(StoreError::RetentionProtected)
+        );
+        assert_eq!(
+            pools.pools[0].worm_tags.get("b/held"),
+            Some(&hold_tag),
+            "active worm_tag must never be stripped by rejected overwrite"
+        );
+        assert_eq!(
+            pools.get_object("b", "held").await,
+            Ok((0, b"immutable".to_vec()))
+        );
+
+        // 2. Active compliance retention blocks overwrite & delete until `compliance_until_epoch`,
+        //    then permits overwrite once the retention window has elapsed.
+        let timed_tag = PoolWormTag {
+            compliance_until_epoch: Some(now_secs + 60),
+            legal_hold: false,
+        };
+        pools
+            .put_object("b", "timed", b"v1", Some(timed_tag.clone()), Some(0))
+            .await
+            .unwrap();
+        let timed_etag = sha256_hex(b"v1");
+        assert_eq!(
+            pools
+                .put_object("b", "timed", b"v2-early", None, Some(0))
+                .await,
+            Err(StoreError::RetentionProtected)
+        );
+        assert_eq!(
+            pools
+                .put_object_if_match("b", "timed", b"v2-cas-early", &timed_etag, 1)
+                .await,
+            Err(StoreError::RetentionProtected)
+        );
+        assert_eq!(
+            pools.delete_object("b", "timed").await,
+            Err(StoreError::RetentionProtected)
+        );
+        assert_eq!(pools.pools[0].worm_tags.get("b/timed"), Some(&timed_tag));
+
+        for p in &pools.pools {
+            p.cluster.clock.advance(Duration::from_secs(61));
+        }
+        assert_eq!(
+            pools
+                .put_object_if_match("b", "timed", b"v2-after-expiry", &timed_etag, 0)
+                .await,
+            Ok((0, 2))
+        );
+        assert_eq!(pools.pools[0].worm_tags.get("b/timed"), None);
+        assert_eq!(
+            pools.get_object("b", "timed").await,
+            Ok((0, b"v2-after-expiry".to_vec()))
+        );
+    }
 }
