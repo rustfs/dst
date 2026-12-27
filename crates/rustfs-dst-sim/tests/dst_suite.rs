@@ -23,8 +23,8 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 62);
-    assert_eq!(ScenarioKind::GAPS.len(), 18);
+    assert_eq!(ScenarioKind::ALL.len(), 63);
+    assert_eq!(ScenarioKind::GAPS.len(), 19);
     assert_eq!(ScenarioKind::CORE.len(), 9);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 19);
     assert_eq!(ScenarioKind::SCANNER.len(), 11);
@@ -799,6 +799,54 @@ fn scanner_continuous_write_observation_verifies_issue_10641_probes_deterministi
                 "non-determinism in ScannerContinuousWriteObservation ({topo} seed={seed})"
             );
             if seed == 10_641 {
+                traces.insert(first.trace_sha256.clone());
+            }
+            for probe_id in required {
+                let stats = first
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(stats.pass_count > 0, "{probe_id} was not hit");
+                assert_eq!(stats.fail_count, 0, "{probe_id} had failures");
+            }
+        }
+    }
+    assert_eq!(
+        traces.len(),
+        3,
+        "each topology must drive a distinct cluster execution trace"
+    );
+}
+
+#[test]
+fn mrf_startup_checkpoint_retry_verifies_issue_10949_probes_deterministically() {
+    let required = [
+        "mrf_startup_checkpoint_retry.startup_fault_fails_closed",
+        "mrf_startup_checkpoint_retry.backoff_recovers_without_restart",
+        "mrf_startup_checkpoint_retry.physical_shards_converge_to_full_parity",
+        "mrf_startup_checkpoint_retry.legacy_journal_fails_closed_and_recovers",
+        "mrf_startup_checkpoint_retry.permanent_corruption_retained_untouched",
+        "mrf_startup_checkpoint_retry.mutants_10949_and_legacy_swallow_rejected",
+    ];
+    let mut traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::FourByFour,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+    ] {
+        for seed in 1..=5u64 {
+            let first = run_scenario(ScenarioKind::MrfStartupCheckpointRetry, topo, seed);
+            let second = run_scenario(ScenarioKind::MrfStartupCheckpointRetry, topo, seed);
+            assert!(
+                first.passed,
+                "MrfStartupCheckpointRetry failed on {topo} seed={seed}: {:?}",
+                first.violations
+            );
+            assert_eq!(
+                first, second,
+                "non-determinism in MrfStartupCheckpointRetry ({topo} seed={seed})"
+            );
+            if seed == 1 {
                 traces.insert(first.trace_sha256.clone());
             }
             for probe_id in required {

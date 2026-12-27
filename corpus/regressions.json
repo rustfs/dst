@@ -253,6 +253,15 @@
       "seed": 2026,
       "description": "Continuous 24/7 writes across multi-set 3x2 preserve carried baseline, advance datausageinfo/accountinfo snapshots monotonically, and converge on quiescent recertification and restart",
       "required": true
+    },
+    {
+      "id": "reg-mrf-startup-checkpoint-retry-10949-4x4",
+      "backlog_issue": "rustfs/rustfs#10949",
+      "scenario": "mrf-startup-checkpoint-retry",
+      "topology": "4x4",
+      "seed": 10949,
+      "description": "Transient startup MRF 2-slot committed-checkpoint or legacy journal read failure fails closed, recovers via bounded exponential backoff without restart, preserves buffered best-effort hints and guarded halt semantics, heals physical shards to N/N parity, and retains corrupt checkpoints untouched on 4x4",
+      "required": true
     }
   ]
 }

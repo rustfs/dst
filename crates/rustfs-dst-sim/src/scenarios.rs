@@ -34,9 +34,9 @@ use crate::enterprise_data::{
 use crate::gaps::{
     run_conditional_etag_scenario, run_delete_legacy_ambiguous_scenario,
     run_ec0_fail_closed_scenario, run_ec1_heal_scenario, run_format_bootstrap_scenario,
-    run_lock_congestion_scenario, run_peer_dns_bootstrap_scenario,
-    run_scanner_continuous_write_observation_scenario, run_sse_key_routing_scenario,
-    run_suspended_versioning_scenario,
+    run_lock_congestion_scenario, run_mrf_startup_checkpoint_retry_scenario,
+    run_peer_dns_bootstrap_scenario, run_scanner_continuous_write_observation_scenario,
+    run_sse_key_routing_scenario, run_suspended_versioning_scenario,
 };
 use crate::governance::{
     run_lifecycle_expiration_scenario, run_lifecycle_tag_scenario,
@@ -223,6 +223,8 @@ pub enum ScenarioKind {
     DeleteLegacyAmbiguous,
     /// Continuous 24/7 writes downgrading post-EOF DirectoryStamp mutations to uncertified full-tree observations without failure debt and advancing snapshot progress monotonically until quiescent recertification (rustfs/rustfs#10641, #10648).
     ScannerContinuousWriteObservation,
+    /// Transient startup MRF committed-checkpoint or legacy journal read failure recovers via exponential backoff without restart, preserves buffered hints and guarded halt semantics, restores full physical shard parity, and preserves permanent CRC corruption untouched (rustfs/rustfs#10949).
+    MrfStartupCheckpointRetry,
 }
 
 impl ScenarioKind {
@@ -321,7 +323,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 18] = [
+    pub const GAPS: [ScenarioKind; 19] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -340,6 +342,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
         ScenarioKind::DeleteLegacyAmbiguous,
         ScenarioKind::ScannerContinuousWriteObservation,
+        ScenarioKind::MrfStartupCheckpointRetry,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -349,7 +352,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
     ];
 
-    pub const ALL: [ScenarioKind; 62] = [
+    pub const ALL: [ScenarioKind; 63] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -412,6 +415,7 @@ impl ScenarioKind {
         ScenarioKind::RebalanceMpuIncarnation,
         ScenarioKind::DeleteLegacyAmbiguous,
         ScenarioKind::ScannerContinuousWriteObservation,
+        ScenarioKind::MrfStartupCheckpointRetry,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -480,6 +484,7 @@ impl ScenarioKind {
             Self::RebalanceMpuIncarnation => "rebalance-mpu-incarnation",
             Self::DeleteLegacyAmbiguous => "delete-legacy-ambiguous",
             Self::ScannerContinuousWriteObservation => "scanner-continuous-write-observation",
+            Self::MrfStartupCheckpointRetry => "mrf-startup-checkpoint-retry",
         }
     }
 
@@ -670,6 +675,9 @@ impl ScenarioKind {
             }
             Self::ScannerContinuousWriteObservation => {
                 "[#10641/#10648] Continuous writes downgrade post-EOF DirectoryStamp mutations to uncertified observations with zero failure debt and advance snapshot progress monotonically until recertification"
+            }
+            Self::MrfStartupCheckpointRetry => {
+                "[#10949] Transient startup MRF committed-checkpoint or legacy journal read failure recovers via exponential backoff without restart and restores full physical shard parity"
             }
         }
     }
@@ -1317,6 +1325,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::ScannerContinuousWriteObservation => {
             ops = run_scanner_continuous_write_observation_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::MrfStartupCheckpointRetry => {
+            ops = run_mrf_startup_checkpoint_retry_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),
