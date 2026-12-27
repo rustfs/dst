@@ -8,12 +8,24 @@ if [[ -z "$rustfs_arg" ]]; then
   echo "Usage: check-multipool-quorum-alice.sh /path/to/rustfs  (or set RUSTFS_DIR)" >&2
   exit 2
 fi
+if [[ ! -d "$rustfs_arg" ]]; then
+  echo "RustFS directory does not exist: $rustfs_arg" >&2
+  exit 2
+fi
 rustfs=$(cd -- "$rustfs_arg" && pwd -P)
+
+export RUSTFS_VERIFY_TRACK1_FIXES="${RUSTFS_VERIFY_TRACK1_FIXES:-1}"
 
 cases=(
   "dst_multipool_scenario1_concurrent_put_overwrite_delete_alice_crash_atomicity"
   "dst_multipool_scenario2_degraded_read_stale_resurrection_and_delete_marker_quorum"
   "dst_multipool_scenario3_virtual_clock_lease_expiry_and_alice_strict_fsync_probe"
+)
+
+summaries=(
+  "scenario=1_multipool_alice_atomicity"
+  "scenario=2_multipool_degraded_read"
+  "scenario=3_vclock_lease_and_alice_fsync"
 )
 
 result=$(mktemp)
@@ -30,9 +42,18 @@ for test_name in "${cases[@]}"; do
   fi
 done
 
-if ! grep -q '^DST_SUMMARY:' "$result"; then
-  echo "Expected deterministic multi-seed DST_SUMMARY report lines in test output" >&2
-  exit 1
+for scenario in "${summaries[@]}"; do
+  if ! grep -Eq "^DST_SUMMARY: ${scenario} (.* )?status=PASS$" "$result"; then
+    echo "Expected passing DST_SUMMARY line for ${scenario}" >&2
+    exit 1
+  fi
+done
+
+if [[ "$RUSTFS_VERIFY_TRACK1_FIXES" == "1" ]]; then
+  if ! grep -Eq '^DST_SUMMARY: scenario=2_multipool_degraded_read (.* )?verify_track1=true (.* )?p0_1_stale_overwrite_observed=0 p0_1_zombie_delete_marker_observed=0 status=PASS$' "$result"; then
+    echo "Expected strict Track-1 fail-closed DST_SUMMARY line for scenario=2_multipool_degraded_read" >&2
+    exit 1
+  fi
 fi
 
 echo ""
