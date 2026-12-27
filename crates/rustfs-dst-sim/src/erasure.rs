@@ -36,6 +36,8 @@ pub enum ErasureError {
     ShardLengthMismatch,
     #[error("singular decoding matrix")]
     SingularMatrix,
+    #[error("inconsistent erasure stripe (ambiguous or unlocalizable corrupt shards)")]
+    InconsistentStripe,
 }
 
 /// Encoded erasure shard accompanied by its SHA-256 bitrot checksum.
@@ -340,6 +342,313 @@ pub fn range_http_status(result: &Result<DecodedRange, ErasureError>) -> u16 {
     }
 }
 
+/// Find the first byte offset in `[window_off .. window_off + window_len)` where
+/// the present shards selected by `active_mask` violate the `GF(2^8)` Cauchy RS
+/// parity equations (`k = data_shards`, `m = parity_shards`).
+fn find_first_slice_inconsistency(
+    shards: &[Option<Vec<u8>>],
+    active_mask: &[bool],
+    data_shards: usize,
+    parity_shards: usize,
+    window_off: usize,
+    window_len: usize,
+) -> Result<Option<usize>, ErasureError> {
+    let mut active_indices = Vec::with_capacity(shards.len());
+    for (idx, (&is_active, slot)) in active_mask.iter().zip(shards.iter()).enumerate() {
+        if is_active && slot.is_some() {
+            active_indices.push(idx);
+        }
+    }
+    if active_indices.len() <= data_shards {
+        return Ok(None);
+    }
+
+    let basis = &active_indices[..data_shards];
+    let checks = &active_indices[data_shards..];
+    let submatrix: Vec<Vec<u8>> = basis
+        .iter()
+        .map(|&idx| generator_row(idx, data_shards, parity_shards))
+        .collect();
+    let inv = invert_matrix(submatrix)?;
+
+    let mut data_window = vec![vec![0u8; window_len]; data_shards];
+    for (d_idx, row) in inv.iter().enumerate() {
+        let dst_block = &mut data_window[d_idx];
+        for (col, &coeff) in row.iter().enumerate() {
+            if coeff == 0 {
+                continue;
+            }
+            let src_shard = shards[basis[col]].as_ref().expect("basis shard present");
+            let src_slice = &src_shard[window_off..window_off + window_len];
+            for (dst, &src) in dst_block.iter_mut().zip(src_slice) {
+                *dst ^= gf_mul(coeff, src);
+            }
+        }
+    }
+
+    for &check_idx in checks {
+        let actual_shard = shards[check_idx].as_ref().expect("check shard present");
+        let actual_slice = &actual_shard[window_off..window_off + window_len];
+        if check_idx < data_shards {
+            let expected_slice = &data_window[check_idx];
+            for (pos, (&a, &e)) in actual_slice.iter().zip(expected_slice.iter()).enumerate() {
+                if a != e {
+                    return Ok(Some(window_off + pos));
+                }
+            }
+        } else {
+            let gen_row = generator_row(check_idx, data_shards, parity_shards);
+            for (pos, &actual_byte) in actual_slice.iter().enumerate() {
+                let mut expected_byte = 0u8;
+                for (c, &coeff) in gen_row.iter().enumerate() {
+                    if coeff != 0 {
+                        expected_byte ^= gf_mul(coeff, data_window[c][pos]);
+                    }
+                }
+                if actual_byte != expected_byte {
+                    return Ok(Some(window_off + pos));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn rebuild_full_stripe_from_mask(
+    shards: &[Option<Vec<u8>>],
+    active_mask: &[bool],
+    data_shards: usize,
+    parity_shards: usize,
+    shard_len: usize,
+) -> Result<Vec<Vec<u8>>, ErasureError> {
+    let available: Vec<(usize, Vec<u8>)> = shards
+        .iter()
+        .enumerate()
+        .filter(|(idx, slot)| active_mask[*idx] && slot.is_some())
+        .take(data_shards)
+        .map(|(idx, slot)| (idx, slot.as_ref().expect("present").clone()))
+        .collect();
+    let full_data_len = data_shards * shard_len;
+    let recovered = reconstruct(&available, data_shards, parity_shards, full_data_len)?;
+    let encoded = encode(&recovered, data_shards, parity_shards)?;
+    Ok(encoded.into_iter().map(|s| s.bytes).collect())
+}
+
+/// Algebraic Reed-Solomon cross-shard verification and corrupt-shard localization,
+/// modeling `Erasure::verify_and_localize_corrupt_shards` in `rustfs/rustfs`
+/// (`crates/ecstore/src/erasure/coding/erasure.rs`).
+///
+/// Requires `>= data_shards + 1` authentic shards (`s - t >= data_shards + 1`)
+/// to uniquely localize `t` swapped/corrupt shards, and fails closed with
+/// [`ErasureError::InconsistentStripe`] whenever `s - t <= data_shards` or
+/// candidate localization is ambiguous.
+pub fn verify_and_localize_corrupt_shards(
+    shards: &mut [Option<Vec<u8>>],
+    data_shards: usize,
+    parity_shards: usize,
+) -> Result<Vec<usize>, ErasureError> {
+    let total = data_shards + parity_shards;
+    if data_shards == 0 || total > 255 || shards.len() != total {
+        return Err(ErasureError::InvalidParams {
+            data: data_shards,
+            parity: parity_shards,
+        });
+    }
+
+    let mut present = Vec::with_capacity(total);
+    let mut active_mask = vec![false; total];
+    let mut shard_len_opt = None;
+    for (idx, slot) in shards.iter().enumerate() {
+        if let Some(bytes) = slot {
+            match shard_len_opt {
+                None => shard_len_opt = Some(bytes.len()),
+                Some(expected) if bytes.len() != expected => {
+                    return Err(ErasureError::ShardLengthMismatch);
+                }
+                Some(_) => {}
+            }
+            present.push(idx);
+            active_mask[idx] = true;
+        }
+    }
+
+    let Some(shard_len) = shard_len_opt else {
+        return Err(ErasureError::InsufficientShards {
+            needed: data_shards,
+            available: 0,
+        });
+    };
+    if present.len() < data_shards {
+        return Err(ErasureError::InsufficientShards {
+            needed: data_shards,
+            available: present.len(),
+        });
+    }
+    if parity_shards == 0 || shard_len == 0 || present.len() <= data_shards {
+        return Ok(Vec::new());
+    }
+
+    let Some(initial_mismatch) = find_first_slice_inconsistency(
+        shards,
+        &active_mask,
+        data_shards,
+        parity_shards,
+        0,
+        shard_len,
+    )?
+    else {
+        if present.len() < total {
+            let rebuilt = rebuild_full_stripe_from_mask(
+                shards,
+                &active_mask,
+                data_shards,
+                parity_shards,
+                shard_len,
+            )?;
+            for (slot, shard) in shards.iter_mut().zip(rebuilt) {
+                if slot.is_none() {
+                    *slot = Some(shard);
+                }
+            }
+        }
+        return Ok(Vec::new());
+    };
+
+    let max_t = parity_shards
+        .min(present.len().saturating_sub(data_shards + 1))
+        .min(3);
+    if max_t == 0 {
+        return Err(ErasureError::InconsistentStripe);
+    }
+
+    let probe_window_for = |off: usize| -> (usize, usize) {
+        let w_len = 64.min(shard_len);
+        let max_start = shard_len - w_len;
+        let aligned_start = (off & !63).min(max_start);
+        (aligned_start, w_len)
+    };
+    let mut probe_windows: Vec<(usize, usize)> = Vec::new();
+    let init_w = probe_window_for(initial_mismatch);
+    if init_w.1 < shard_len {
+        probe_windows.push(init_w);
+    }
+
+    for t in 1..=max_t {
+        let mut matched: Option<Vec<usize>> = None;
+        let mut ambiguous = false;
+
+        let mut test_candidate = |mask: &mut [bool],
+                                  candidate: &[usize]|
+         -> Result<bool, ErasureError> {
+            for &idx in candidate {
+                mask[idx] = false;
+            }
+            let mut consistent = true;
+            for &(w_off, w_len) in &probe_windows {
+                if find_first_slice_inconsistency(
+                    shards,
+                    mask,
+                    data_shards,
+                    parity_shards,
+                    w_off,
+                    w_len,
+                )?
+                .is_some()
+                {
+                    consistent = false;
+                    break;
+                }
+            }
+            if consistent
+                && let Some(full_mismatch) = find_first_slice_inconsistency(
+                    shards,
+                    mask,
+                    data_shards,
+                    parity_shards,
+                    0,
+                    shard_len,
+                )?
+            {
+                consistent = false;
+                let new_w = probe_window_for(full_mismatch);
+                if new_w.1 < shard_len && probe_windows.len() < 4 && !probe_windows.contains(&new_w)
+                {
+                    probe_windows.push(new_w);
+                }
+            }
+            for &idx in candidate {
+                mask[idx] = true;
+            }
+            if consistent {
+                if matched.is_some() {
+                    return Ok(true);
+                }
+                matched = Some(candidate.to_vec());
+            }
+            Ok(false)
+        };
+
+        match t {
+            1 => {
+                for &b0 in &present {
+                    if test_candidate(&mut active_mask, &[b0])? {
+                        ambiguous = true;
+                        break;
+                    }
+                }
+            }
+            2 => {
+                'outer2: for (i0, &b0) in present.iter().enumerate() {
+                    for &b1 in &present[(i0 + 1)..] {
+                        if test_candidate(&mut active_mask, &[b0, b1])? {
+                            ambiguous = true;
+                            break 'outer2;
+                        }
+                    }
+                }
+            }
+            3 => {
+                'outer3: for (i0, &b0) in present.iter().enumerate() {
+                    for (off1, &b1) in present[(i0 + 1)..].iter().enumerate() {
+                        for &b2 in &present[(i0 + 1 + off1 + 1)..] {
+                            if test_candidate(&mut active_mask, &[b0, b1, b2])? {
+                                ambiguous = true;
+                                break 'outer3;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        if ambiguous {
+            return Err(ErasureError::InconsistentStripe);
+        }
+        if let Some(bad_indices) = matched {
+            for &idx in &bad_indices {
+                active_mask[idx] = false;
+                shards[idx] = None;
+            }
+            let rebuilt = rebuild_full_stripe_from_mask(
+                shards,
+                &active_mask,
+                data_shards,
+                parity_shards,
+                shard_len,
+            )?;
+            for (slot, shard) in shards.iter_mut().zip(rebuilt) {
+                if slot.is_none() {
+                    *slot = Some(shard);
+                }
+            }
+            return Ok(bad_indices);
+        }
+    }
+
+    Err(ErasureError::InconsistentStripe)
+}
+
 /// Errors returned while parsing or resolving an HTTP `Range` specification (`PR #10056`).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum RangeError {
@@ -635,6 +944,96 @@ mod tests {
         assert_eq!(
             reconstruct(&dup_recoverable, 3, 2, payload.len()).unwrap(),
             payload
+        );
+    }
+
+    #[test]
+    fn verify_and_localize_corrupt_shards_matches_rustfs_k_plus_1_and_fail_closed_rules() {
+        let target: Vec<u8> = (0..3072).map(|i| ((i * 41 + 19) % 251) as u8).collect();
+        let donor: Vec<u8> = (0..3072).map(|i| ((i * 73 + 97) % 251) as u8).collect();
+        let target_shards = encode(&target, 12, 4).unwrap();
+        let donor_shards = encode(&donor, 12, 4).unwrap();
+
+        // 1. Negative control: naive k-shard decode on a swapped data shard with forged
+        //    per-shard checksum silently accepts donor-contaminated bytes!
+        let mut forged_available: Vec<(usize, Vec<u8>)> = target_shards
+            .iter()
+            .map(|s| (s.index, s.bytes.clone()))
+            .collect();
+        forged_available[0].1 = donor_shards[0].bytes.clone();
+        let naive_decoded = reconstruct(&forged_available, 12, 4, target.len()).unwrap();
+        assert_ne!(
+            naive_decoded, target,
+            "naive k-shard decode must accept donor-contaminated data without cross-shard parity verification"
+        );
+
+        // 2. Single swapped data OR parity shard on 12+4 -> uniquely localized and repaired.
+        for swapped_idx in [0usize, 5, 11, 12, 15] {
+            let mut stripe: Vec<Option<Vec<u8>>> = target_shards
+                .iter()
+                .map(|s| Some(s.bytes.clone()))
+                .collect();
+            stripe[swapped_idx] = Some(donor_shards[swapped_idx].bytes.clone());
+            let bad = verify_and_localize_corrupt_shards(&mut stripe, 12, 4).unwrap();
+            assert_eq!(bad, vec![swapped_idx]);
+            for (idx, expected) in target_shards.iter().enumerate() {
+                assert_eq!(stripe[idx].as_ref(), Some(&expected.bytes));
+            }
+        }
+
+        // 3. Two and three swapped shards on 12+4 (s - t = 14 >= 13 and 13 >= 13) -> localized.
+        let mut two_swapped: Vec<Option<Vec<u8>>> = target_shards
+            .iter()
+            .map(|s| Some(s.bytes.clone()))
+            .collect();
+        two_swapped[2] = Some(donor_shards[2].bytes.clone());
+        two_swapped[14] = Some(donor_shards[14].bytes.clone());
+        assert_eq!(
+            verify_and_localize_corrupt_shards(&mut two_swapped, 12, 4).unwrap(),
+            vec![2, 14]
+        );
+
+        let mut three_swapped: Vec<Option<Vec<u8>>> = target_shards
+            .iter()
+            .map(|s| Some(s.bytes.clone()))
+            .collect();
+        for idx in [1, 7, 13] {
+            three_swapped[idx] = Some(donor_shards[idx].bytes.clone());
+        }
+        assert_eq!(
+            verify_and_localize_corrupt_shards(&mut three_swapped, 12, 4).unwrap(),
+            vec![1, 7, 13]
+        );
+        for (idx, expected) in target_shards.iter().enumerate() {
+            assert_eq!(three_swapped[idx].as_ref(), Some(&expected.bytes));
+        }
+
+        // 4. Fail closed when s - t <= k:
+        //    (a) 4 swapped shards on 12+4 leaves only 12 == k authentic shards.
+        let mut four_swapped: Vec<Option<Vec<u8>>> = target_shards
+            .iter()
+            .map(|s| Some(s.bytes.clone()))
+            .collect();
+        for idx in [0, 3, 7, 13] {
+            four_swapped[idx] = Some(donor_shards[idx].bytes.clone());
+        }
+        assert_eq!(
+            verify_and_localize_corrupt_shards(&mut four_swapped, 12, 4),
+            Err(ErasureError::InconsistentStripe)
+        );
+
+        //    (b) Ambiguous s - t == k: 3 offline + 1 swapped (13 present) on 12+4.
+        let mut ambiguous: Vec<Option<Vec<u8>>> = target_shards
+            .iter()
+            .map(|s| Some(s.bytes.clone()))
+            .collect();
+        ambiguous[13] = None;
+        ambiguous[14] = None;
+        ambiguous[15] = None;
+        ambiguous[0] = Some(donor_shards[0].bytes.clone());
+        assert_eq!(
+            verify_and_localize_corrupt_shards(&mut ambiguous, 12, 4),
+            Err(ErasureError::InconsistentStripe)
         );
     }
 }

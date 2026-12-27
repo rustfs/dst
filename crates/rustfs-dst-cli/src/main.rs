@@ -151,7 +151,7 @@ enum Command {
         /// Scenario slug or "all" to run every scenario.
         #[arg(long, default_value = "all")]
         scenario: String,
-        /// RustFS cluster topology: 1x1, 1x4, 3x1, 4x4, 3x2, or 4x2.
+        /// RustFS cluster topology: 1x1, 1x2, 1x4, 3x1, 4x1, 4x4, 3x2, or 4x2.
         #[arg(long, default_value = "4x4")]
         topology: TopologyKind,
         /// Starting seed (inclusive, defaults to 1 when --seeds is a count).
@@ -237,6 +237,12 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
         "scanner-perf" => Ok(vec![ScenarioKind::ScannerFgIoIsolationAndBudget]),
         "composite" => Ok(ScenarioKind::COMPOSITE.to_vec()),
         "gaps" => Ok(ScenarioKind::GAPS.to_vec()),
+        "gaps-v2" => Ok(ScenarioKind::GAPS_V2.to_vec()),
+        "gaps-all" => {
+            let mut all_gaps = ScenarioKind::GAPS.to_vec();
+            all_gaps.extend_from_slice(&ScenarioKind::GAPS_V2);
+            Ok(all_gaps)
+        }
         "replication" => Ok(vec![
             ScenarioKind::SiteReplication,
             ScenarioKind::BucketReplication,
@@ -1569,5 +1575,40 @@ mod tests {
         let agg = aggregate_campaign(outcomes, &scenarios, 10, false, true);
         assert_eq!(agg.failures.len(), 1);
         assert!(agg.unhit.is_empty());
+    }
+
+    #[test]
+    fn cli_parses_1x2_4x1_topologies_and_gaps_v2_groups() {
+        for (flag, expected) in [
+            ("1x2", TopologyKind::OneByTwo),
+            ("4x1", TopologyKind::FourByOne),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "rustfs-dst",
+                "run",
+                "--scenario",
+                "gaps-v2",
+                "--topology",
+                flag,
+                "--seeds",
+                "1",
+            ])
+            .expect("parse 1x2/4x1 run");
+            match parsed.command {
+                Command::Run {
+                    scenario, topology, ..
+                } => {
+                    assert_eq!(topology, expected);
+                    let list = parse_scenarios(&scenario).expect("parse gaps-v2");
+                    assert_eq!(list.len(), 11);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        let all_gaps = parse_scenarios("gaps-all").expect("parse gaps-all");
+        assert_eq!(
+            all_gaps.len(),
+            ScenarioKind::GAPS.len() + ScenarioKind::GAPS_V2.len()
+        );
     }
 }

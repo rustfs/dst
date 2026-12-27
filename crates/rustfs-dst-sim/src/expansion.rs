@@ -5662,6 +5662,8 @@ async fn rsi_bug15_superseded_null_delete_recovery(
             payload_sha256: sha256_hex(b"newer"),
             shard_index: 0,
             shard_sha256: sha256_hex(b"newer"),
+            data_shards: 0,
+            parity_shards: 0,
         };
         let d0 = &set.nodes["n1"].disks[0];
         d0.create_dir_all(&format!("{neg_bkt}/{neg_key}"))
@@ -8062,6 +8064,8 @@ mod tests {
                 payload_sha256: src_obj.payload_sha256.clone(),
                 shard_index: global_idx,
                 shard_sha256: shards[global_idx].sha256_hex.clone(),
+                data_shards: 0,
+                parity_shards: 0,
             };
             disk.write_file(
                 &format!("{obj_dir}/xl.meta"),

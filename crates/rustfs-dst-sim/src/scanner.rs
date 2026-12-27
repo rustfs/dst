@@ -5625,6 +5625,358 @@ pub async fn run_scanner_continuous_write_usage_convergence_scenario(
     ops
 }
 
+// ---------------------------------------------------------------------------
+// Scanner Backup Checkpoint `.usage-cache.bin.bkp` Quorum Loss (rustfs/rustfs#9790)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupCheckpointHealth {
+    Healthy,
+    UnknownSkipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct UsageCacheRecord {
+    cycle: u64,
+    bucket: String,
+    objects_count: u64,
+    total_bytes: u64,
+}
+
+/// Write a usage checkpoint file across cluster drives via atomic temp+fsync+rename,
+/// optionally failing the first `failing_drives` slots.
+async fn write_usage_cache_quorum(
+    cluster: &SimCluster,
+    rel_path: &str,
+    dir_path: &str,
+    payload: &Bytes,
+    failing_drives: usize,
+) -> (usize, bool) {
+    let slots = cluster.drive_slots();
+    let tmp_path = format!("{rel_path}.tmp");
+    let mut acked = 0usize;
+    for (idx, (node_id, drive_idx, _)) in slots.into_iter().enumerate() {
+        if idx < failing_drives {
+            continue;
+        }
+        let disk = &cluster.nodes[&node_id].disks[drive_idx];
+        if disk.create_dir_all(dir_path).await.is_ok()
+            && disk.write_file(&tmp_path, payload.clone()).await.is_ok()
+            && disk.fsync_file(&tmp_path).await.is_ok()
+            && disk.rename(&tmp_path, rel_path).await.is_ok()
+            && disk.fsync_file(rel_path).await.is_ok()
+            && crate::ecstore::fsync_dir_chain(disk, dir_path)
+                .await
+                .is_ok()
+        {
+            acked += 1;
+        }
+    }
+    (acked, acked >= cluster.topology.write_quorum)
+}
+
+/// Read a usage checkpoint across drives, requiring `>= cluster.topology.read_quorum`
+/// matching votes on the SAME `cycle` (never summing mixed cycles to promote a
+/// sub-quorum partial write!).
+async fn read_usage_cache_quorum(
+    cluster: &SimCluster,
+    rel_path: &str,
+    failing_drives: usize,
+) -> (usize, Option<UsageCacheRecord>) {
+    let slots = cluster.drive_slots();
+    let mut by_cycle: BTreeMap<u64, (usize, UsageCacheRecord)> = BTreeMap::new();
+    for (idx, (node_id, drive_idx, _)) in slots.into_iter().enumerate() {
+        if idx < failing_drives {
+            continue;
+        }
+        let disk = &cluster.nodes[&node_id].disks[drive_idx];
+        if let Ok(bytes) = disk.read_file(rel_path).await
+            && let Ok(rec) = serde_json::from_slice::<UsageCacheRecord>(&bytes)
+        {
+            let entry = by_cycle.entry(rec.cycle).or_insert_with(|| (0, rec));
+            entry.0 += 1;
+        }
+    }
+    for (_cycle, (votes, rec)) in by_cycle.into_iter().rev() {
+        if votes >= cluster.topology.read_quorum {
+            return (votes, Some(rec));
+        }
+    }
+    (0, None)
+}
+
+/// Buggy mixed-cycle reader used solely as a negative control to prove that
+/// counting `valid >= read_quorum` across distinct cycles falsely promotes a
+/// 1-drive partial `.bkp` write.
+async fn read_usage_cache_quorum_buggy_mixed_cycles(
+    cluster: &SimCluster,
+    rel_path: &str,
+    failing_drives: usize,
+) -> Option<UsageCacheRecord> {
+    let slots = cluster.drive_slots();
+    let mut valid = 0usize;
+    let mut latest: Option<UsageCacheRecord> = None;
+    for (idx, (node_id, drive_idx, _)) in slots.into_iter().enumerate() {
+        if idx < failing_drives {
+            continue;
+        }
+        let disk = &cluster.nodes[&node_id].disks[drive_idx];
+        if let Ok(bytes) = disk.read_file(rel_path).await
+            && let Ok(rec) = serde_json::from_slice::<UsageCacheRecord>(&bytes)
+        {
+            valid += 1;
+            if latest.as_ref().is_none_or(|cur| rec.cycle > cur.cycle) {
+                latest = Some(rec);
+            }
+        }
+    }
+    if valid >= cluster.topology.read_quorum {
+        latest
+    } else {
+        None
+    }
+}
+
+/// Verifies that `.usage-cache.bin.bkp` write timeout, partial mixed-cycle drift,
+/// and read-quorum loss do not abort bucket scans with `RetryBucket` while primary
+/// `.usage-cache.bin` succeeds (`rustfs/rustfs#9790`), requiring `read_quorum`
+/// matching votes on `latest.cycle` and resuming backup writes after recovery.
+pub async fn run_scanner_bkp_checkpoint_quorum_loss_scenario(
+    topology: TopologySpec,
+    seed: u64,
+    probes: ProbeRegistry,
+    oracle: &mut ConsistencyOracle,
+    trace: &mut Vec<String>,
+) -> u64 {
+    let scan_topo =
+        if topology.total_drives >= 3 && topology.parity_shards >= 1 && topology.read_quorum >= 2 {
+            topology
+        } else {
+            crate::topology::TopologyKind::ThreeByTwo.spec()
+        };
+
+    let cluster = SimCluster::new(scan_topo, seed ^ 0x5120);
+    let nodes = cluster.topology.node_ids();
+    let rng = SimRng::from_seed(seed).fork("scanner-bkp-9790");
+    let mut ops = 0u64;
+
+    let bkp_bucket = "usage-bkp";
+    let cache_dir = ".rustfs.sys/buckets/usage-bkp";
+    let primary_path = ".rustfs.sys/buckets/usage-bkp/.usage-cache.bin";
+    let backup_path = ".rustfs.sys/buckets/usage-bkp/.usage-cache.bin.bkp";
+
+    let initial_objs = 8 + rng.gen_range_usize(6);
+    let mut live_bytes = 0u64;
+    for i in 0..initial_objs {
+        let len = 512 + rng.gen_range_usize(1024);
+        let mut body = vec![0u8; len];
+        rng.fill_bytes(&mut body);
+        let key = format!("dir-{}/item-{i:03}", i % 3);
+        let put = cluster
+            .put_object(&nodes[0], bkp_bucket, &key, &body, PutConditions::default())
+            .await
+            .expect("seed usage-bkp object");
+        let full = format!("{bkp_bucket}/{key}");
+        let hash = oracle.record_submitted_payload(&full, &body);
+        oracle.record_acked_put(&full, put.generation, put.version_id, hash);
+        live_bytes += len as u64;
+        ops += 1;
+    }
+
+    let mut bkp_health = BackupCheckpointHealth::Healthy;
+    let mut retry_bucket_aborts = 0u64;
+    let mut bkp_writes_succeeded = 0u64;
+    let mut bkp_writes_skipped = 0u64;
+    let mut bkp_resumed_after_recovery = false;
+    let mut mixed_cycle_fenced_ok = false;
+    let mut mixed_cycle_negative_control_fired = false;
+    let mut cycles_completed = 0u64;
+
+    // Leave strictly 1 drive succeeding on `.bkp` during cycle 2 (`total_drives - 1` failing),
+    // while `read_quorum - 1` drives still hold stale cycle 1 and the remaining drives fail read:
+    // total readable `.bkp` files == `read_quorum` (`1` at cycle 2 + `read_quorum - 1` at cycle 1),
+    // yet NEITHER cycle has `read_quorum` votes!
+    let cycle2_write_failures = cluster.topology.total_drives - 1;
+    let cycle2_read_failures = cluster
+        .topology
+        .total_drives
+        .saturating_sub(cluster.topology.read_quorum);
+
+    for cycle in 1..=4u64 {
+        let key = format!("cycle-{cycle}/obj");
+        let body = format!("usage-cycle-{cycle}-seed-{seed}").into_bytes();
+        let put = cluster
+            .put_object(&nodes[0], bkp_bucket, &key, &body, PutConditions::default())
+            .await
+            .expect("cycle put");
+        let full = format!("{bkp_bucket}/{key}");
+        let hash = oracle.record_submitted_payload(&full, &body);
+        oracle.record_acked_put(&full, put.generation, put.version_id, hash);
+        live_bytes += body.len() as u64;
+        ops += 1;
+
+        let listed = cluster
+            .list_objects(&nodes[0], bkp_bucket)
+            .await
+            .expect("list usage-bkp");
+        let record = UsageCacheRecord {
+            cycle,
+            bucket: bkp_bucket.to_string(),
+            objects_count: listed.len() as u64,
+            total_bytes: live_bytes,
+        };
+        let encoded = Bytes::from(serde_json::to_vec(&record).expect("usage json"));
+
+        // Primary `.usage-cache.bin` ALWAYS commits at full quorum first.
+        let (_prim_acked, prim_ok) =
+            write_usage_cache_quorum(&cluster, primary_path, cache_dir, &encoded, 0).await;
+        if !prim_ok {
+            retry_bucket_aborts += 1;
+            continue;
+        }
+        ops += 1;
+
+        match cycle {
+            1 => {
+                let (_acked, ok) =
+                    write_usage_cache_quorum(&cluster, backup_path, cache_dir, &encoded, 0).await;
+                if ok {
+                    bkp_writes_succeeded += 1;
+                }
+            }
+            2 => {
+                // Inject 5s backup write timeout: only the last drive (1 drive) writes cycle=2
+                // to `.bkp`, leaving earlier drives at cycle=1.
+                cluster.clock.advance(Duration::from_secs(5));
+                let (_acked, write_ok) = write_usage_cache_quorum(
+                    &cluster,
+                    backup_path,
+                    cache_dir,
+                    &encoded,
+                    cycle2_write_failures,
+                )
+                .await;
+                // With `cycle2_read_failures` drives timing out on `.bkp` read, exactly
+                // `read_quorum` drives answer: `read_quorum - 1` at cycle=1 and `1` at cycle=2!
+                let (_votes, read_rec) =
+                    read_usage_cache_quorum(&cluster, backup_path, cycle2_read_failures).await;
+                let buggy_rec = read_usage_cache_quorum_buggy_mixed_cycles(
+                    &cluster,
+                    backup_path,
+                    cycle2_read_failures,
+                )
+                .await;
+                mixed_cycle_fenced_ok = !write_ok && read_rec.is_none();
+                mixed_cycle_negative_control_fired =
+                    buggy_rec.as_ref().is_some_and(|r| r.cycle == 2);
+
+                if !write_ok || read_rec.as_ref().is_none_or(|r| r.cycle < cycle) {
+                    bkp_health = BackupCheckpointHealth::UnknownSkipped;
+                    probes.reachable(
+                        "scanner.bkp_quorum_loss_skipped_without_retry_bucket",
+                        json!({
+                            "cycle": cycle,
+                            "mixed_cycle_fenced": mixed_cycle_fenced_ok,
+                        }),
+                    );
+                }
+            }
+            3 => {
+                if bkp_health == BackupCheckpointHealth::UnknownSkipped {
+                    bkp_writes_skipped += 1;
+                    probes.reachable(
+                        "scanner.bkp_writes_skipped_while_unknown",
+                        json!({"cycle": cycle}),
+                    );
+                }
+            }
+            4 => {
+                let (_acked, recovered_write) =
+                    write_usage_cache_quorum(&cluster, backup_path, cache_dir, &encoded, 0).await;
+                let (votes, recovered_read) =
+                    read_usage_cache_quorum(&cluster, backup_path, 0).await;
+                if recovered_write
+                    && votes >= cluster.topology.read_quorum
+                    && recovered_read
+                        .as_ref()
+                        .is_some_and(|r| r.cycle == 4 && r.objects_count == listed.len() as u64)
+                {
+                    bkp_health = BackupCheckpointHealth::Healthy;
+                    bkp_writes_succeeded += 1;
+                    bkp_resumed_after_recovery = true;
+                    probes.reachable(
+                        "scanner.bkp_writes_resumed_after_recovery",
+                        json!({"cycle": cycle, "objects_count": listed.len()}),
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+        cycles_completed += 1;
+    }
+
+    // Reboot all nodes and verify both primary and backup checkpoints survive durably at cycle 4.
+    for node in &nodes {
+        cluster.crash_node(node);
+        cluster.restart_node(node);
+    }
+    let (prim_votes, final_primary) = read_usage_cache_quorum(&cluster, primary_path, 0).await;
+    let (bkp_votes, final_backup) = read_usage_cache_quorum(&cluster, backup_path, 0).await;
+
+    let bkp_quorum_ok = retry_bucket_aborts == 0
+        && cycles_completed == 4
+        && bkp_writes_skipped == 1
+        && bkp_resumed_after_recovery
+        && bkp_health == BackupCheckpointHealth::Healthy
+        && bkp_writes_succeeded == 2
+        && prim_votes == cluster.topology.total_drives
+        && bkp_votes == cluster.topology.total_drives
+        && final_primary
+            .as_ref()
+            .zip(final_backup.as_ref())
+            .is_some_and(|(p, b)| {
+                p.cycle == 4
+                    && b.cycle == 4
+                    && p.objects_count == b.objects_count
+                    && p.total_bytes == b.total_bytes
+            });
+    let cycle_quorum_ok = mixed_cycle_fenced_ok && mixed_cycle_negative_control_fired;
+
+    probes.always(
+        "invariant.scanner_bkp_quorum_loss_no_retry_bucket_abort",
+        bkp_quorum_ok,
+        json!({
+            "campaign": topology.name,
+            "set": scan_topo.name,
+            "retry_bucket_aborts": retry_bucket_aborts,
+            "bkp_writes_skipped": bkp_writes_skipped,
+            "bkp_resumed": bkp_resumed_after_recovery,
+        }),
+    );
+    probes.always(
+        "invariant.scanner_bkp_cycle_quorum_rejects_mixed_cycle_orphan",
+        cycle_quorum_ok,
+        json!({
+            "mixed_cycle_fenced_ok": mixed_cycle_fenced_ok,
+            "negative_control_fired": mixed_cycle_negative_control_fired,
+        }),
+    );
+
+    if !bkp_quorum_ok || !cycle_quorum_ok {
+        oracle.record_violation(
+            "scanner_bkp_checkpoint_quorum_loss",
+            bkp_bucket,
+            format!("bkp_quorum_ok={bkp_quorum_ok}, cycle_quorum_ok={cycle_quorum_ok}"),
+        );
+    }
+
+    trace.push(format!(
+        "s14_bkp9790:campaign={}:set={}:bkp_ok={bkp_quorum_ok}:cycle_ok={cycle_quorum_ok}:skipped={bkp_writes_skipped}",
+        topology.name, scan_topo.name
+    ));
+    ops
+}
+
 #[cfg(test)]
 mod held_mrf_tests {
     use super::*;
@@ -6973,5 +7325,60 @@ mod continuous_write_usage_tests {
         ));
         let parts = probe_staged_parts(&disk, "upload", 2).await.unwrap();
         assert_eq!(parts, [1, 2, 4, 10_000]);
+    }
+}
+
+#[cfg(test)]
+mod bkp_checkpoint_quorum_tests {
+    use super::*;
+    use crate::topology::TopologyKind;
+
+    #[tokio::test]
+    async fn read_usage_cache_quorum_requires_same_cycle_read_quorum_and_falls_back_cleanly() {
+        let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 9790);
+        let dir = ".rustfs.sys/buckets/b";
+        let path = ".rustfs.sys/buckets/b/.usage-cache.bin.bkp";
+
+        let c1 = Bytes::from(
+            serde_json::to_vec(&UsageCacheRecord {
+                cycle: 1,
+                bucket: "b".into(),
+                objects_count: 10,
+                total_bytes: 1000,
+            })
+            .unwrap(),
+        );
+        let c99 = Bytes::from(
+            serde_json::to_vec(&UsageCacheRecord {
+                cycle: 99,
+                bucket: "b".into(),
+                objects_count: 99,
+                total_bytes: 9900,
+            })
+            .unwrap(),
+        );
+
+        // Write cycle=1 across all 6 drives (`R = 3`), then overwrite ONLY 1 drive with cycle=99.
+        let (_, ok) = write_usage_cache_quorum(&cluster, path, dir, &c1, 0).await;
+        assert!(ok);
+        let (_, partial_ok) = write_usage_cache_quorum(&cluster, path, dir, &c99, 5).await;
+        assert!(!partial_ok);
+
+        // With 3 drives failing read (`2` at cycle=1 + `1` at cycle=99 = 3 readable files):
+        // neither cycle has `read_quorum = 3` votes -> fixed reader returns `None`,
+        // while buggy mixed-cycle counter falsely promotes `cycle = 99`!
+        assert_eq!(read_usage_cache_quorum(&cluster, path, 3).await, (0, None));
+        assert_eq!(
+            read_usage_cache_quorum_buggy_mixed_cycles(&cluster, path, 3)
+                .await
+                .map(|r| r.cycle),
+            Some(99)
+        );
+
+        // With all 6 drives readable (`5` at cycle=1 + `1` at cycle=99):
+        // fixed reader skips 1-vote orphan cycle=99 and returns 5-vote committed cycle=1!
+        let (votes, rec) = read_usage_cache_quorum(&cluster, path, 0).await;
+        assert_eq!(votes, 5);
+        assert_eq!(rec.unwrap().cycle, 1);
     }
 }

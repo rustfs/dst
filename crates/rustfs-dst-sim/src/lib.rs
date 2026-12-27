@@ -28,6 +28,7 @@ mod expansion;
 pub mod express_model;
 pub mod express_scenarios;
 pub mod gaps;
+pub mod gaps_v2;
 pub mod governance;
 pub mod lock;
 pub mod oracle;
