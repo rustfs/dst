@@ -24,12 +24,13 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 84);
+    assert_eq!(ScenarioKind::ALL.len(), 96);
     assert_eq!(ScenarioKind::S3_EXPRESS.len(), 7);
     assert_eq!(ScenarioKind::GAPS.len(), 24);
+    assert_eq!(ScenarioKind::GAPS_V2.len(), 11);
     assert_eq!(ScenarioKind::CORE.len(), 12);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 22);
-    assert_eq!(ScenarioKind::SCANNER.len(), 14);
+    assert_eq!(ScenarioKind::SCANNER.len(), 15);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
     for topo in [
@@ -1505,5 +1506,150 @@ fn s3_express_distinct_seeds_produce_distinct_fault_schedules() {
             4,
             "scenario {scenario} must produce distinct fault schedules & traces for distinct seeds"
         );
+    }
+}
+
+#[test]
+fn gaps_v2_and_scanner_bkp_pass_across_1x1_1x2_1x4_3x1_4x1_with_determinism_and_probes() {
+    let cases: &[(ScenarioKind, &[&str])] = &[
+        (
+            ScenarioKind::StaleDiskCommitFence,
+            &[
+                "ecstore.stale_rename_never_reverts_acked_overwrite",
+                "ecstore.plain_rename_negative_control_clobbers_newer_overwrite",
+                "ecstore.stale_commit_fenced_at_rename_conditional",
+            ],
+        ),
+        (
+            ScenarioKind::QuotaV2ShardedReclaim,
+            &[
+                "quota_v2.idle_donor_reclaim_prevents_false_quota_exceeded",
+                "quota_v2.xldir_distinct_upload_part_and_shrinking_suspended_copy_enforced",
+            ],
+        ),
+        (
+            ScenarioKind::Ec1StalePoolbinRejoin,
+            &[
+                "ec1.stale_poolbin_reconciles_before_second_drive_replacement",
+                "startup.multi_drive_single_missing_drive_isolated_and_available",
+            ],
+        ),
+        (
+            ScenarioKind::ParityUpgradeOfflineWrite,
+            &[
+                "ecstore.parity_upgrade_survives_node_loss_after_offline_write",
+                "ecstore.parity_upgrade_caps_at_half_drives_and_preserves_put_commit_floor",
+            ],
+        ),
+        (
+            ScenarioKind::DonorShardSwapIntegrity,
+            &[
+                "integrity.rs_syndrome_localizes_and_heals_forged_donor_shard_swap",
+                "integrity.rs_syndrome_fails_closed_when_authentic_shards_at_or_below_k",
+            ],
+        ),
+        (
+            ScenarioKind::CrossPoolIfMatchMultipart,
+            &["multipool.cross_pool_ifmatch_monotonic_generation_and_global_read"],
+        ),
+        (
+            ScenarioKind::SlowLockPeerBackoffAndEpoch,
+            &[
+                "lock.slow_peer_backoff_prevents_timeout_storm_and_keeps_leader",
+                "lock.cross_pool_6x2_nodelockservice_reclaims_orphan_write_locks_and_fences_zombies",
+            ],
+        ),
+        (
+            ScenarioKind::S3TablesRenameCrashRecovery,
+            &[
+                "s3_tables.rename_crash_self_heals_active_rename_id_no_503_wedge",
+                "s3_tables.peer_metadata_converges_and_empty_bucket_deletable",
+            ],
+        ),
+        (
+            ScenarioKind::MixedVersionRollingUpgradeSim,
+            &[
+                "upgrade.mixed_version_rolling_upgrade_and_rollback_zero_get_503",
+                "upgrade.v1_v2_wire_negotiation_succeeds_and_unnegotiated_control_fails",
+                "upgrade.format_and_incarnation_readable_after_rollback",
+            ],
+        ),
+        (
+            ScenarioKind::CompressedRawMovementAndXlMeta16m,
+            &[
+                "datamovement.compressed_sse_raw_bytes_preserved_across_all_hops",
+                "xlmeta.simdisk_over_16mib_version_chain_listable_and_committable",
+            ],
+        ),
+        (
+            ScenarioKind::NotifyRecreateAndTargetQuarantine,
+            &[
+                "notify.recreate_same_name_bucket_zero_ghost_events",
+                "notify.unreachable_target_quarantined_without_poisoning_healthy_or_removal",
+                "site_repl.permanently_down_peer_does_not_wedge_remove_all",
+            ],
+        ),
+        (
+            ScenarioKind::ScannerBkpCheckpointQuorumLoss,
+            &[
+                "invariant.scanner_bkp_quorum_loss_no_retry_bucket_abort",
+                "invariant.scanner_bkp_cycle_quorum_rejects_mixed_cycle_orphan",
+                "scanner.bkp_quorum_loss_skipped_without_retry_bucket",
+                "scanner.bkp_writes_skipped_while_unknown",
+                "scanner.bkp_writes_resumed_after_recovery",
+            ],
+        ),
+    ];
+
+    // 1. Exercise all 12 new scenarios across all 5 small/edge topologies including new 1x2 and 4x1.
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::OneByTwo,
+        TopologyKind::OneByFour,
+        TopologyKind::ThreeByOne,
+        TopologyKind::FourByOne,
+    ] {
+        for &(scenario, required_probes) in cases {
+            let r1 = run_scenario(scenario, topo, 2026);
+            let r2 = run_scenario(scenario, topo, 2026);
+            assert!(
+                r1.passed,
+                "{scenario} failed on {topo}: {:?}",
+                r1.violations
+            );
+            assert_eq!(r1, r2, "non-determinism in {scenario} on {topo}");
+            for &probe_id in required_probes {
+                let st = r1
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id} in {scenario} on {topo}"));
+                assert!(
+                    st.pass_count > 0,
+                    "{probe_id} was not hit in {scenario} on {topo}"
+                );
+                assert_eq!(
+                    st.fail_count, 0,
+                    "{probe_id} had failures in {scenario} on {topo}"
+                );
+            }
+        }
+    }
+
+    // 2. Multi-seed replay across official multi-node topologies.
+    for seed in [1u64, 9675, 9807] {
+        for &(scenario, required_probes) in cases {
+            let r1 = run_scenario(scenario, TopologyKind::FourByTwo, seed);
+            let r2 = run_scenario(scenario, TopologyKind::FourByTwo, seed);
+            assert!(
+                r1.passed,
+                "{scenario} failed on 4x2 seed={seed}: {:?}",
+                r1.violations
+            );
+            assert_eq!(r1, r2, "non-determinism in {scenario} on 4x2 seed={seed}");
+            for &probe_id in required_probes {
+                let st = &r1.probes[probe_id];
+                assert!(st.pass_count > 0 && st.fail_count == 0, "{probe_id}");
+            }
+        }
     }
 }

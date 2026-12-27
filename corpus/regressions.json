@@ -478,6 +478,114 @@
       "seed": 2026,
       "description": "Multi-version S3 PUT/GET(versionId)/ListObjectVersions, historical version bitrot RS reconstruction, delete-marker removal resurrection across crash/reboot, and permanent version deletion on 3x2",
       "required": true
+    },
+    {
+      "id": "reg-stale-disk-commit-fence-4x1",
+      "backlog_issue": "rustfs/dst#21",
+      "scenario": "stale-disk-commit-fence",
+      "topology": "4x1",
+      "seed": 2026,
+      "description": "Precheck-to-rename generation-fenced SimDiskIo::rename_conditional rejects stale lease-expired overwrites on 4x1 across crash/reboot",
+      "required": true
+    },
+    {
+      "id": "reg-quota-v2-sharded-reclaim-9807-1x2",
+      "backlog_issue": "rustfs/rustfs#9807",
+      "scenario": "quota-v2-sharded-reclaim",
+      "topology": "1x2",
+      "seed": 9807,
+      "description": "16-shard Quota v2 idle donor credit reclamation, __XLDIR__ directory encoding, and shrinking suspended-CopyObject reclamation on 1x2",
+      "required": true
+    },
+    {
+      "id": "reg-ec1-stale-poolbin-rejoin-9480-3x1",
+      "backlog_issue": "rustfs/rustfs#9480",
+      "scenario": "ec1-stale-poolbin-rejoin",
+      "topology": "3x1",
+      "seed": 9480,
+      "description": "3x1 EC:1 stale pool.bin quorum reconciliation before peer drive replacement and multi-drive single-disk fault isolation (#9480, #9350)",
+      "required": true
+    },
+    {
+      "id": "reg-parity-upgrade-offline-write-9675-4x4",
+      "backlog_issue": "rustfs/rustfs#9675",
+      "scenario": "parity-upgrade-offline-write",
+      "topology": "4x4",
+      "seed": 9675,
+      "description": "Opt-in write-time parity upgrade on offline drives preserving baseline PUT commit quorum floor while surviving post-commit node loss",
+      "required": true
+    },
+    {
+      "id": "reg-donor-shard-swap-integrity-4x2",
+      "backlog_issue": "rustfs/dst#21",
+      "scenario": "donor-shard-swap-integrity",
+      "topology": "4x2",
+      "seed": 2026,
+      "description": "Reed-Solomon algebraic cross-shard syndrome localization of forged-checksum donor shard swaps failing closed at s - t <= k on 4x2",
+      "required": true
+    },
+    {
+      "id": "reg-cross-pool-ifmatch-multipart-9081-3x2",
+      "backlog_issue": "rustfs/rustfs#9081",
+      "scenario": "cross-pool-ifmatch-multipart",
+      "topology": "3x2",
+      "seed": 9081,
+      "description": "Cross-pool Multipart If-Match global generation monotonicity, unversioned source retirement, and delete-marker rejection on 3x2",
+      "required": true
+    },
+    {
+      "id": "reg-slow-lock-peer-backoff-7962-4x1",
+      "backlog_issue": "rustfs/rustfs#7962",
+      "scenario": "slow-lock-peer-backoff-and-epoch",
+      "topology": "4x1",
+      "seed": 7962,
+      "description": "Persistent slow lock peer exponential backoff with boot_epoch reset and 6x2 NodeLockService crash lease reclamation on 4x1",
+      "required": true
+    },
+    {
+      "id": "reg-s3-tables-rename-crash-recovery-9421-4x4",
+      "backlog_issue": "rustfs/rustfs#9421",
+      "scenario": "s3-tables-rename-crash-recovery",
+      "topology": "4x4",
+      "seed": 9421,
+      "description": "S3 Tables cross-namespace RenameTable crash recovery, peer metadata cache convergence, and DroppedHistory bucket deletion on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-mixed-version-rolling-upgrade-9670-4x1",
+      "backlog_issue": "rustfs/rustfs#9670",
+      "scenario": "mixed-version-rolling-upgrade-sim",
+      "topology": "4x1",
+      "seed": 9670,
+      "description": "1-by-1 rolling upgrade and rollback with real V1/V2 replication wire capability negotiation and forward-compatible format.json on 4x1",
+      "required": true
+    },
+    {
+      "id": "reg-compressed-raw-movement-xlmeta-16m-6025-3x2",
+      "backlog_issue": "rustfs/rustfs#6025",
+      "scenario": "compressed-raw-movement-and-xlmeta-16m",
+      "topology": "3x2",
+      "seed": 6025,
+      "description": "Compressed+SSE raw payload preservation across Rebalance/Decommission/Tiering and SimDiskIo >16 MiB xl.meta streaming decode on 3x2",
+      "required": true
+    },
+    {
+      "id": "reg-notify-recreate-target-quarantine-9500-4x4",
+      "backlog_issue": "rustfs/rustfs#9500",
+      "scenario": "notify-recreate-and-target-quarantine",
+      "topology": "4x4",
+      "seed": 9500,
+      "description": "Same-name bucket recreate notification incarnation fencing, per-target quarantine, and dead-peer site-replication remove-all on 4x4",
+      "required": true
+    },
+    {
+      "id": "reg-scanner-bkp-checkpoint-quorum-loss-9790-3x2",
+      "backlog_issue": "rustfs/rustfs#9790",
+      "scenario": "scanner-bkp-checkpoint-quorum-loss",
+      "topology": "3x2",
+      "seed": 9790,
+      "description": "Primary .usage-cache.bin commits when .usage-cache.bin.bkp loses quorum, requiring same-cycle read_quorum votes and resuming after recovery on 3x2",
+      "required": true
     }
   ]
 }
