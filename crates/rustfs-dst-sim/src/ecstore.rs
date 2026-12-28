@@ -14654,6 +14654,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_11012_committed_delete_retries_colocated_backup_after_reboot() {
+        use rustfs_dst_runtime::disk::DiskFaultConfig;
+
+        let cluster = SimCluster::new(TopologyKind::FourByTwo.spec(), 11012);
+        let bucket = "delete-recovery";
+        let key = "object";
+        let old = cluster
+            .put_object("n1", bucket, key, b"old", PutConditions::default())
+            .await
+            .unwrap();
+        let current = cluster
+            .put_object("n1", bucket, key, b"current", PutConditions::default())
+            .await
+            .unwrap();
+        let disk = &cluster.nodes["n4"].disks[1];
+        let dir = format!("{bucket}/{key}/{}", current.version_id);
+        let part = format!("{dir}/part.1");
+        let shard = disk.read_file(&part).await.unwrap();
+        let generation = cluster
+            .delete_object_unversioned_absence("n1", bucket, key)
+            .await
+            .unwrap();
+
+        // Recreate one unfinished drive. DST represents rollback evidence by generations,
+        // while the marker is a physical co-resident file, not the authority to delete.
+        let backup = RollbackBackupMeta {
+            bucket: bucket.into(),
+            key: key.into(),
+            old_data_dir: old.version_id,
+            old_generation: old.generation,
+            new_data_dir: current.version_id.clone(),
+            new_generation: current.generation,
+            is_pure_write_rollback: true,
+        };
+        cluster
+            .write_rollback_backup("n4", 1, bucket, key, &current.version_id, &backup)
+            .await
+            .unwrap();
+        let marker = format!("{dir}/recovery-delete-data.{}", cluster.rng.gen_uuid_v4());
+        for (path, bytes) in [(&part, shard), (&marker, Bytes::new())] {
+            disk.write_file(path, bytes).await.unwrap();
+            disk.fsync_file(path).await.unwrap();
+        }
+        disk.fsync_dir(&dir).await.unwrap();
+        disk.set_faults(DiskFaultConfig {
+            write_error_prob: 1.0,
+            ..Default::default()
+        });
+        assert!(matches!(
+            cluster
+                .recover_unversioned_delete("n1", bucket, key, generation)
+                .await,
+            Err(StoreError::Internal(_))
+        ));
+        disk.set_faults(DiskFaultConfig::default());
+        disk.crash_and_reboot();
+        for path in [part, marker, format!("{dir}/xl.meta.bkp")] {
+            assert!(
+                disk.read_file(&path).await.is_ok(),
+                "missing {path} before retry"
+            );
+        }
+
+        for expected in [1, 0] {
+            assert_eq!(
+                cluster
+                    .recover_unversioned_delete("n2", bucket, key, generation)
+                    .await
+                    .unwrap(),
+                DeleteRecoveryOutcome::AdoptedAndSettled {
+                    superseded_drives_adopted: 0,
+                    rollback_backups_settled: expected,
+                }
+            );
+            disk.crash_and_reboot();
+            assert!(matches!(
+                disk.list_dir(&dir).await,
+                Err(DiskError::NotFound(_))
+            ));
+        }
+        assert_eq!(
+            cluster.delete_bucket("n1", bucket).await.unwrap(),
+            DeleteBucketOutcome::Deleted
+        );
+    }
+
+    #[tokio::test]
     async fn bug18b_committed_absence_delete_settles_pure_write_rollback_backups_for_delete_bucket()
     {
         let cluster = SimCluster::new(TopologyKind::ThreeByTwo.spec(), 1802);
