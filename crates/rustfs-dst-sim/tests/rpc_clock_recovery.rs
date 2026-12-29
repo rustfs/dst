@@ -142,3 +142,25 @@ async fn peak_wall_time_loses_read_quorum_even_at_zero_peer_skew() {
         run(jump, true).await;
     }
 }
+
+#[test]
+fn retained_peak_does_not_consume_the_corrected_window() {
+    let mut receiver = Receiver {
+        watermark: 1000,
+        ..Default::default()
+    };
+    let peak = 87400;
+    for signed in peak - WINDOW..=peak + WINDOW {
+        assert!(receiver.admit(peak, signed, 0, 1));
+    }
+    for wall in 1001..=2201 {
+        receiver.watermark = wall;
+        receiver
+            .seen
+            .retain(|&(signed, _, _)| wall - signed <= WINDOW);
+        assert!(receiver.admit(wall, wall, 0, 2));
+        assert!(!receiver.admit(wall, wall, 0, 2));
+    }
+    assert_eq!(receiver.seen.len(), 601 + 301);
+    assert!(!receiver.admit(peak + WINDOW, peak, 0, 1));
+}
