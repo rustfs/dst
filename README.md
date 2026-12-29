@@ -122,6 +122,12 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 
 Run `scripts/check-retention-admission.sh /path/to/rustfs` against a checkout containing the native retention cancellation regression. The case uses a path-scoped pause immediately before RustFS publishes the updated metadata. It cancels the request, checks that the native write still holds the only slot, then releases the pause and checks that a rejected version can be retried and read back. The production retention workflow runs this case against a pinned RustFS revision using that checkout's Cargo lockfile.
 
+### Exact-quorum reads and repairs
+
+Run `cargo test -p rustfs-dst-sim --test exact_quorum` for [rustfs/rustfs#11037](https://github.com/rustfs/rustfs/pull/11037). The EC 2+2 model keeps all metadata votes and leaves either two data shards or one data shard and one parity shard readable. A valid pair must return the committed bytes. After a donor shard replaces one data shard together with its local checksum, GET and repair must reject the object without changing durable state. A simulated restart restores the unflushed removals so repair can recover the original bytes.
+
+The model checks a whole-object SHA-256 digest. For the native streaming cases, run `scripts/check-codec-exact-quorum.sh /path/to/rustfs` with Cargo Nextest and a RustFS checkout containing both regressions. The first case checks that stale frames prevent successful EOF when both parity readers fail halfway through a part with a plain MD5. The second checks that lockstep reconstruction with only two sources emits no unverified first stripe, while surplus parity or an independent proof permits recovery.
+
 ### Heal at the read-quorum boundary
 
 Run `cargo test -p rustfs-dst-sim --test heal_quorum`. The deterministic 4×4 model stops one node in an EC 12+4 set, injects one additional bad shard in each of two keys, and checks that the intact canary remains readable at quorum. A second set can repair independently. Both deferred objects repair after rejoin and virtual deadline expiry. This scenario supplies model evidence for [rustfs/rustfs#10164](https://github.com/rustfs/rustfs/issues/10164).
