@@ -2,6 +2,7 @@
   "schema_version": 1,
   "description": "Permanent bug-to-seed deterministic regression ledger for RustFS DST (Gate 1)",
   "entries": [
+    { "id": "mrf-same-set-11068", "backlog_issue": "rustfs/rustfs#11068", "scenario": "mrf-same-set", "topology": "4x4", "seed": 11068, "description": "Object residue preserves same-set durable replay after peer rejoin", "required": true },
     {
       "id": "core-erasure-quorum-if-match-4x4",
       "backlog_issue": "rustfs/dst#nightly-3584",

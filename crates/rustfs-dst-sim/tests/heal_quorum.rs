@@ -21,111 +21,12 @@ use rustfs_dst_sim::{
 };
 use std::{collections::BTreeSet, time::Duration};
 
-// The simulator supplies physical evidence. The production MRF gate exercises
-// the scheduler and replay ledger against the same set geometry.
 #[tokio::test]
 async fn four_shard_residue_does_not_prevent_same_set_recovery_after_rejoin() {
-    for (seed, gap_ms) in [(0, 6), (11068, 10), (u64::MAX, 17)] {
-        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), seed);
-        let bucket = "same-set";
-        let mut residue = Vec::new();
-        for key in ["scan", "read-repair"] {
-            let version = cluster
-                .put_object("n1", bucket, key, key.as_bytes(), PutConditions::default())
-                .await
-                .expect("commit original object")
-                .version_id;
-            for (node, drive, slot) in cluster.drive_slots() {
-                if slot % 4 != 0 {
-                    assert!(
-                        cluster
-                            .remove_object_data_shard(&node, drive, bucket, key, &version)
-                            .await
-                    );
-                    cluster.nodes[&node].disks[drive]
-                        .fsync_dir(&format!("{bucket}/{key}/{version}"))
-                        .await
-                        .expect("persist the missing shard across restart");
-                }
-            }
-            residue.push((key, version));
-        }
-        cluster.set_upgrade_parity_on_offline_drives(false);
-        cluster.crash_node("n4");
-        let payload = b"acknowledged while a peer was offline";
-        let write = cluster
-            .put_object("n1", bucket, "partial", payload, PutConditions::default())
-            .await
-            .expect("twelve drives accept the write");
-        cluster.restart_node("n4");
-        let shards = |key: &str, version: &str| {
-            let path = format!("{bucket}/{key}/{version}/part.1");
-            cluster
-                .drive_slots()
-                .into_iter()
-                .map(|(node, drive, _)| {
-                    cluster.nodes[&node].disks[drive].read_durable_file_sync(&path)
-                })
-                .collect::<Vec<_>>()
-        };
-        let before: Vec<_> = residue.iter().map(|(k, v)| shards(k, v)).collect();
-        assert!(
-            before
-                .iter()
-                .all(|copies| copies.iter().flatten().count() == 4)
-        );
-        assert_eq!(
-            shards("partial", &write.version_id)
-                .iter()
-                .flatten()
-                .count(),
-            12
-        );
-        let first_poll = cluster
-            .clock
-            .now_instant()
-            .saturating_add(Duration::from_millis(500));
-        for (key, _) in &residue {
-            assert!(matches!(
-                cluster.heal_object("n1", bucket, key).await,
-                Err(StoreError::UnrecoverableBitrot {
-                    healthy: 4,
-                    required: 12,
-                    ..
-                }) | Err(StoreError::ReadQuorumNotMet {
-                    healthy: 4,
-                    required: 12
-                })
-            ));
-            cluster.clock.advance(Duration::from_millis(gap_ms));
-        }
-        assert!(cluster.clock.now_instant() < first_poll);
-        cluster.clock.advance_to(first_poll);
-        assert_eq!(
-            cluster
-                .heal_object("n1", bucket, "partial")
-                .await
-                .expect("repair after rejoin"),
-            4
-        );
-        assert_eq!(
-            shards("partial", &write.version_id)
-                .iter()
-                .flatten()
-                .count(),
-            16
-        );
-        assert_eq!(
-            cluster
-                .get_object("n4", bucket, "partial")
-                .await
-                .expect("read from returning peer")
-                .payload,
-            payload
-        );
-        for ((key, version), original) in residue.iter().zip(before) {
-            assert_eq!(shards(key, version), original);
-        }
+    for seed in [0, 11068, 2] {
+        let mut trace = Vec::new();
+        rustfs_dst_sim::mrf_same_set::run(seed, &mut trace).await;
+        assert_eq!(trace.len(), 3);
     }
 }
 
