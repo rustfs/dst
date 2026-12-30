@@ -2144,7 +2144,7 @@ async fn run_scenario_async(
             .await;
         }
         ScenarioKind::MrfSameSet => {
-            ops = crate::mrf_same_set::run(seed, &mut trace).await;
+            ops = crate::mrf_same_set::run(&cluster, &mut oracle, &mut trace).await;
         }
         ScenarioKind::MrfStartupCheckpointRetry => {
             ops = run_mrf_startup_checkpoint_retry_scenario(

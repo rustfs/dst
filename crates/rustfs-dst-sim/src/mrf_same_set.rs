@@ -14,8 +14,9 @@
 
 use crate::{
     ecstore::{PutConditions, SimCluster, StoreError},
-    topology::TopologyKind,
+    oracle::ConsistencyOracle,
 };
+use rustfs_dst_runtime::rng::RngSource;
 use rustfs_dst_runtime::{clock::Clock, disk::DiskIo};
 use std::time::Duration;
 #[derive(Default)]
@@ -39,57 +40,31 @@ impl Window {
             _ => self.first = Some((key, now + 2000)),
         }
     }
-    fn dispatch(&mut self, now: u64, pending: bool) -> bool {
+    fn dispatch(&mut self, now: u64, pending: bool, free: usize) -> bool {
         if now < self.until {
-            self.standby |= pending;
+            self.standby |= pending && free > 1;
             return false;
         }
         std::mem::take(&mut self.standby) || pending
     }
 }
-pub async fn run(seed: u64, trace: &mut Vec<String>) -> u64 {
-    let gap_ms = match seed % 3 {
-        0 => 6,
-        1 => 10,
-        _ => 17,
-    };
-    let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), seed);
+
+pub async fn run(
+    cluster: &SimCluster,
+    oracle: &mut ConsistencyOracle,
+    trace: &mut Vec<String>,
+) -> u64 {
+    let spec = cluster.topology;
+    let width = spec.total_drives;
+    let required = spec.data_shards;
+    let nodes = spec.node_ids();
+    let via = &nodes[0];
+    let peer = nodes.last().expect("nonempty topology");
     let bucket = "same-set";
-    let mut residue = Vec::new();
-    for key in ["scan", "read-repair"] {
-        let version = cluster
-            .put_object("n1", bucket, key, key.as_bytes(), PutConditions::default())
-            .await
-            .expect("commit original object")
-            .version_id;
-        for (node, drive, slot) in cluster.drive_slots() {
-            if slot % 4 != 0 {
-                assert!(
-                    cluster
-                        .remove_object_data_shard(&node, drive, bucket, key, &version)
-                        .await
-                );
-                cluster.nodes[&node].disks[drive]
-                    .fsync_dir(&format!("{bucket}/{key}/{version}"))
-                    .await
-                    .expect("persist the missing shard across restart");
-            }
-        }
-        residue.push((key, version));
-    }
-    cluster.set_upgrade_parity_on_offline_drives(false);
-    cluster.crash_node("n4");
-    let payload = b"acknowledged while a peer was offline";
-    let write = cluster
-        .put_object("n1", bucket, "partial", payload, PutConditions::default())
-        .await
-        .expect("twelve drives accept the write");
-    cluster.restart_node("n4");
-    let mut pending = cluster.drain_mrf_intents();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].version_id, write.version_id);
-    let mut real = Window::default();
-    let mut outage = Window::default();
+    let payload = b"acknowledged value";
+    let full = format!("{bucket}/partial");
+    let hash = oracle.record_submitted_payload(&full, payload);
+    let rng = cluster.rng.fork("mrf-same-set");
     let shards = |key: &str, version: &str| {
         let path = format!("{bucket}/{key}/{version}/part.1");
         cluster
@@ -98,82 +73,150 @@ pub async fn run(seed: u64, trace: &mut Vec<String>) -> u64 {
             .map(|(node, drive, _)| cluster.nodes[&node].disks[drive].read_durable_file_sync(&path))
             .collect::<Vec<_>>()
     };
-    let before: Vec<_> = residue.iter().map(|(k, v)| shards(k, v)).collect();
-    assert!(
-        before
-            .iter()
-            .all(|copies| copies.iter().flatten().count() == 4)
-    );
-    assert_eq!(
-        shards("partial", &write.version_id)
-            .iter()
-            .flatten()
-            .count(),
-        12
-    );
-    let first_poll = cluster
-        .clock
-        .now_instant()
-        .saturating_add(Duration::from_millis(500));
-    for (key, _) in &residue {
-        assert!(matches!(
-            cluster.heal_object("n1", bucket, key).await,
-            Err(StoreError::UnrecoverableBitrot {
-                healthy: 4,
-                required: 12,
-                ..
-            }) | Err(StoreError::ReadQuorumNotMet {
-                healthy: 4,
-                required: 12
-            })
-        ));
-        let now = cluster.clock.now_instant().as_millis();
-        real.fail(
-            key,
-            now,
-            cluster
-                .nodes
-                .values()
-                .all(|node| node.disks.iter().all(|disk| !disk.is_offline())),
+    // A one-data-shard layout cannot retain a nonempty sub-quorum residue.
+    if required == 1 || width == spec.write_quorum {
+        let put = cluster
+            .put_object(via, bucket, "partial", payload, PutConditions::default())
+            .await
+            .expect("intact control");
+        oracle.record_acked_put(&full, put.generation, put.version_id, hash);
+        let (result, replies) = cluster.heal_object_observed(via, bucket, "partial").await;
+        assert_eq!(result.expect("healthy"), 0);
+        assert_eq!(replies, width);
+        oracle.check_get_result(
+            &full,
+            &cluster
+                .get_object(via, bucket, "partial")
+                .await
+                .expect("read control"),
         );
-        outage.fail(key, now, false);
-        trace.push(format!("failure:{key}:{now}"));
-        cluster.clock.advance(Duration::from_millis(gap_ms));
+        trace.push(format!("intact:{replies}"));
+        return 3;
     }
-    assert!(cluster.clock.now_instant() < first_poll);
-    cluster.clock.advance_to(first_poll);
-    let poll = first_poll.as_millis();
-    assert!(!outage.dispatch(poll, true));
-    assert!(outage.standby);
-    assert!(outage.dispatch(outage.until, false));
-    assert!(!outage.standby);
-    assert!(real.dispatch(poll, true));
-    let intent = pending.pop().expect("eligible MRF");
-    trace.push(format!("dispatch:{}:{poll}:{}", intent.key, outage.until));
+    let keep = (required / 3).max(1);
+    let mut residue = Vec::new();
+    for key in ["scan", "read-repair"] {
+        let version = cluster
+            .put_object(via, bucket, key, key.as_bytes(), PutConditions::default())
+            .await
+            .expect("seed")
+            .version_id;
+        for (node, drive, slot) in cluster.drive_slots() {
+            if slot >= keep {
+                assert!(
+                    cluster
+                        .remove_object_data_shard(&node, drive, bucket, key, &version)
+                        .await
+                );
+                cluster.nodes[&node].disks[drive]
+                    .fsync_dir(&format!("{bucket}/{key}/{version}"))
+                    .await
+                    .expect("persist residue");
+            }
+        }
+        let before = shards(key, &version);
+        assert_eq!(before.iter().flatten().count(), keep);
+        residue.push((key, version, before));
+    }
+    let peer_fault = spec.nodes > 1 && width - spec.drives_per_node >= spec.write_quorum;
+    let missing = if peer_fault { spec.drives_per_node } else { 1 };
+    cluster.set_upgrade_parity_on_offline_drives(false);
+    if peer_fault {
+        cluster.crash_node(peer);
+    } else {
+        cluster.set_drive_offline(peer, spec.drives_per_node - 1, true);
+    }
+    let write = cluster
+        .put_object(via, bucket, "partial", payload, PutConditions::default())
+        .await
+        .expect("degraded write");
+    oracle.record_acked_put(&full, write.generation, write.version_id.clone(), hash);
+    let mut pending = cluster.drain_mrf_intents();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].version_id, write.version_id);
+    for rejoined in [false, true] {
+        if rejoined {
+            if peer_fault {
+                cluster.restart_node(peer);
+            } else {
+                cluster.set_drive_offline(peer, spec.drives_per_node - 1, false);
+            }
+        }
+        let mut window = Window::default();
+        let poll = cluster
+            .clock
+            .now_instant()
+            .saturating_add(Duration::from_millis(500));
+        for (key, _, _) in &residue {
+            let (result, replies) = cluster.heal_object_observed(via, bucket, key).await;
+            assert!(matches!(
+                result,
+                Err(StoreError::UnrecoverableBitrot { .. } | StoreError::ReadQuorumNotMet { .. })
+            ));
+            assert_eq!(replies, if rejoined { width } else { width - missing });
+            let now = cluster.clock.now_instant().as_millis();
+            window.fail(key, now, replies == width);
+            trace.push(format!("failure:{key}:{now}:{replies}"));
+            cluster
+                .clock
+                .advance(Duration::from_millis(6 + rng.gen_range_usize(12) as u64));
+        }
+        cluster.clock.advance_to(poll);
+        if !rejoined {
+            assert!(!window.dispatch(poll.as_millis(), true, 1));
+            assert!(!window.standby);
+        }
+        let admitted = window.dispatch(poll.as_millis(), !pending.is_empty(), 2);
+        cluster.probes.always(
+            "heal.mrf_scope",
+            admitted == rejoined,
+            serde_json::json!({"online":rejoined}),
+        );
+        assert_eq!(admitted, rejoined);
+        if !rejoined {
+            assert!(window.standby);
+            let deadline = window.until;
+            window.fail("late", deadline, false);
+            assert!(window.dispatch(deadline, false, 2));
+            assert!(!window.dispatch(deadline, false, 2));
+        }
+    }
+    assert_eq!(
+        shards("partial", &write.version_id)
+            .iter()
+            .flatten()
+            .count(),
+        width - missing
+    );
+    let intent = pending.pop().expect("eligible repair");
+    trace.push(format!(
+        "dispatch:{}:{}",
+        intent.key,
+        cluster.clock.now_instant().as_millis()
+    ));
     assert_eq!(
         cluster
-            .heal_object("n1", &intent.bucket, &intent.key)
+            .heal_object(via, &intent.bucket, &intent.key)
             .await
-            .expect("repair after rejoin"),
-        4
+            .expect("repair"),
+        missing
     );
     assert_eq!(
         shards("partial", &write.version_id)
             .iter()
             .flatten()
             .count(),
-        16
+        width
     );
-    assert_eq!(
-        cluster
-            .get_object("n4", bucket, "partial")
+    oracle.check_get_result(
+        &full,
+        &cluster
+            .get_object(peer, bucket, "partial")
             .await
-            .expect("read from returning peer")
-            .payload,
-        payload
+            .expect("rejoined read"),
     );
-    for ((key, version), original) in residue.iter().zip(before) {
-        assert_eq!(shards(key, version), original);
+    for (key, version, before) in residue {
+        assert_eq!(shards(key, &version), before);
     }
-    6
+    9
 }

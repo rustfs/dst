@@ -25,8 +25,11 @@ use std::{collections::BTreeSet, time::Duration};
 async fn four_shard_residue_does_not_prevent_same_set_recovery_after_rejoin() {
     for seed in [0, 11068, 2] {
         let mut trace = Vec::new();
-        rustfs_dst_sim::mrf_same_set::run(seed, &mut trace).await;
-        assert_eq!(trace.len(), 3);
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), seed);
+        let mut oracle = rustfs_dst_sim::oracle::ConsistencyOracle::new(cluster.probes.clone());
+        rustfs_dst_sim::mrf_same_set::run(&cluster, &mut oracle, &mut trace).await;
+        assert!(oracle.violations().is_empty());
+        assert!(trace.iter().any(|s| s.starts_with("dispatch:")));
     }
 }
 
