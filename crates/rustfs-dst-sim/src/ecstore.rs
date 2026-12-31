@@ -7230,6 +7230,16 @@ impl SimCluster {
                 .collect();
             let payload = reconstruct(&avail, eff_data, eff_parity, canonical.orig_len)
                 .map_err(|e| StoreError::Internal(e.to_string()))?;
+            // At exactly k sources a stale shard can pass its local checksum
+            // without any spare parity to contradict it. Never re-encode it.
+            if sha256_hex(&payload) != canonical.payload_sha256 {
+                let healthy = eff_data.saturating_sub(1);
+                return Err(StoreError::UnrecoverableBitrot {
+                    healthy,
+                    required: eff_data,
+                    corrupted: healthy_responded.saturating_sub(healthy),
+                });
+            }
             encode(&payload, eff_data, eff_parity)
                 .map_err(|e| StoreError::Internal(e.to_string()))?
         };
