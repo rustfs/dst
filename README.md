@@ -122,6 +122,10 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 
 Run `scripts/check-retention-admission.sh /path/to/rustfs` against a checkout containing the native retention cancellation regression. The case uses a path-scoped pause immediately before RustFS publishes the updated metadata. It cancels the request, checks that the native write still holds the only slot, then releases the pause and checks that a rejected version can be retried and read back. The production retention workflow runs this case against a pinned RustFS revision using that checkout's Cargo lockfile.
 
+### RPC recovery after clock correction
+
+Run `cargo test -p rustfs-dst-sim --test rpc_clock_recovery` for [rustfs/rustfs#11014](https://github.com/rustfs/rustfs/issues/11014). The 4×1 model applies synchronized forward steps of 240, 300, 301, 360 and 86,400 seconds, corrects each immediately and repeats the step. It checks fresh writes, reads of all committed values through every node and rejection of duplicates from both clock ranges. The old peak-time policy loses read quorum above 300 seconds. This models rejected RPCs as unavailable links and covers transient jumps only. Production HTTP authentication and sustained clock changes require native tests.
+
 ### Heal at the read-quorum boundary
 
 Run `cargo test -p rustfs-dst-sim --test heal_quorum`. The deterministic 4×4 model stops one node in an EC 12+4 set, injects one additional bad shard in each of two keys, and checks that the intact canary remains readable at quorum. A second set can repair independently. Both deferred objects repair after rejoin and virtual deadline expiry. This scenario supplies model evidence for [rustfs/rustfs#10164](https://github.com/rustfs/rustfs/issues/10164).
