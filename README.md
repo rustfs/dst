@@ -140,6 +140,10 @@ Run `cargo test -p rustfs-dst-sim --test scanner_first_observation` for [rustfs/
 
 The suite also exercises a simulated leader transfer, a scanner restart from a saved model summary, a failed publication, and expansion from one source to two. Negative controls reject missing observations, progress replacing an estimate, premature certification and incorrect byte totals. These checks model foreground changes made through `SimDataScanner` between slices. Production persistence, Admin responses and Console rendering require separate integration tests.
 
+### Concurrent prefix usage queries
+
+Run `cargo test -p rustfs-dst-sim --test scanner_prefix_usage` to replay 32 overlapping requests on one simulated node. Each of two simulated sets must record one snapshot read. A control that gives each caller an independent reservation records 32 reads per set. The tests also cancel a reader before publication and check that a waiter loads fresh data, vary the prefix, limit and bucket incarnation, and finish an invalidated read before and after its replacement. This model checks request coordination with simulated disks. The production scanner and HTTP handlers require separate tests.
+
 ### HTTP/1 ETag spelling against a RustFS checkout
 
 Run `scripts/check-http1-etag.sh /path/to/rustfs` against a RustFS checkout containing `rustfs/tests/http1_etag.rs`. The native test checks the exact `ETag` response header spelling and value on the HTTP/1.0 and HTTP/1.1 wire. The [Production HTTP/1 ETag workflow](.github/workflows/production-http1-etag.yml) supports manual dispatch and reusable calls with a `rustfs_ref` input for the candidate revision. See [rustfs/rustfs#10166](https://github.com/rustfs/rustfs/issues/10166).
