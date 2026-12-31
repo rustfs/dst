@@ -31,6 +31,7 @@ pub mod gaps;
 pub mod gaps_v2;
 pub mod governance;
 pub mod lock;
+pub mod mrf_same_set;
 pub mod oracle;
 pub mod overwrite_recovery;
 pub mod peer_health;

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Model coverage for rustfs/rustfs#10164 (EC 12+4) and #10671 (EC 2+1).
+//! Model coverage for rustfs/rustfs#10164 and #11068 (EC 12+4) and #10671 (EC 2+1).
 
 use rustfs_dst_runtime::{clock::Clock, disk::DiskIo};
 use rustfs_dst_sim::{
@@ -20,6 +20,18 @@ use rustfs_dst_sim::{
     topology::TopologyKind,
 };
 use std::{collections::BTreeSet, time::Duration};
+
+#[tokio::test]
+async fn four_shard_residue_does_not_prevent_same_set_recovery_after_rejoin() {
+    for seed in [0, 11068, 2] {
+        let mut trace = Vec::new();
+        let cluster = SimCluster::new(TopologyKind::FourByFour.spec(), seed);
+        let mut oracle = rustfs_dst_sim::oracle::ConsistencyOracle::new(cluster.probes.clone());
+        rustfs_dst_sim::mrf_same_set::run(&cluster, &mut oracle, &mut trace).await;
+        assert!(oracle.violations().is_empty());
+        assert!(trace.iter().any(|s| s.starts_with("dispatch:")));
+    }
+}
 
 #[tokio::test]
 async fn quorum_boundary_preserves_repairs_and_healthy_set_progress() {

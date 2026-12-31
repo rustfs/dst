@@ -7060,7 +7060,20 @@ impl SimCluster {
         bucket: &str,
         key: &str,
     ) -> Result<usize, StoreError> {
-        self.heal_object_inner(via_node, bucket, key, None).await
+        self.heal_object_observed(via_node, bucket, key).await.0
+    }
+
+    pub(crate) async fn heal_object_observed(
+        &self,
+        via_node: &str,
+        bucket: &str,
+        key: &str,
+    ) -> (Result<usize, StoreError>, usize) {
+        let mut replies = 0;
+        let result = self
+            .heal_object_inner(via_node, bucket, key, None, &mut replies)
+            .await;
+        (result, replies)
     }
 
     async fn heal_object_inner(
@@ -7069,11 +7082,13 @@ impl SimCluster {
         bucket: &str,
         key: &str,
         mut lease_ctx: Option<(&QuorumLockClient, &mut crate::lock::DistributedLease, u64)>,
+        replies: &mut usize,
     ) -> Result<usize, StoreError> {
         let mut last_renewed = self.clock.now_instant();
         let (healthy_responded, corrupt, found, watermarks) = self
             .read_all_metas_detailed(via_node, bucket, key, true, true)
             .await;
+        *replies = healthy_responded;
         if found.is_empty() {
             if corrupt.count > 0
                 && (healthy_responded < self.topology.read_quorum
@@ -7760,6 +7775,7 @@ impl SimCluster {
                 bucket,
                 key,
                 Some((&lock_client, &mut lease, HEAL_LEASE_MS)),
+                &mut 0,
             )
             .await;
         lock_client.release(&lease).await;

@@ -272,6 +272,7 @@ pub enum ScenarioKind {
     ScannerContinuousWriteObservation,
     /// Transient startup MRF committed-checkpoint or legacy journal read failure recovers via exponential backoff without restart, preserves buffered hints and guarded halt semantics, restores full physical shard parity, and preserves permanent CRC corruption untouched (rustfs/rustfs#10949).
     MrfStartupCheckpointRetry,
+    MrfSameSet,
     /// Degraded empty ListParts uses read-quorum absence on xl.meta + data_dir while failing closed on split-brain data_dir ties, ambiguous part/txn artifacts, sub-quorum crashes, and Phase-2 listing errors (rustfs/rustfs#10678).
     DegradedEmptyListParts,
     /// ListObjects V1 delimiter pagination with delete-marker-heavy common prefixes, `<fallback>[rustfs_cache:v2,scan:1,payload:...]` resumption, `pending_prefix` directory boundaries, and `#10256` literal/cross-scope marker routing (rustfs/rustfs#10053, #10256).
@@ -799,7 +800,7 @@ impl ScenarioKind {
         ScenarioKind::PoolHotReloadDecommission,
     ];
 
-    pub const GAPS: [ScenarioKind; 24] = [
+    pub const GAPS: [ScenarioKind; 25] = [
         ScenarioKind::Ec0FailClosed,
         ScenarioKind::SuspendedVersioning,
         ScenarioKind::PostObjectSts,
@@ -819,6 +820,7 @@ impl ScenarioKind {
         ScenarioKind::DeleteLegacyAmbiguous,
         ScenarioKind::ScannerContinuousWriteObservation,
         ScenarioKind::MrfStartupCheckpointRetry,
+        ScenarioKind::MrfSameSet,
         ScenarioKind::DegradedEmptyListParts,
         ScenarioKind::ListObjectsV1Marker,
         ScenarioKind::FleetCapabilityProtocol,
@@ -857,7 +859,7 @@ impl ScenarioKind {
         ScenarioKind::ExpressMaintenance,
     ];
 
-    pub const ALL: [ScenarioKind; 96] = [
+    pub const ALL: [ScenarioKind; 97] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -931,6 +933,7 @@ impl ScenarioKind {
         ScenarioKind::DeleteLegacyAmbiguous,
         ScenarioKind::ScannerContinuousWriteObservation,
         ScenarioKind::MrfStartupCheckpointRetry,
+        ScenarioKind::MrfSameSet,
         ScenarioKind::DegradedEmptyListParts,
         ScenarioKind::ListObjectsV1Marker,
         ScenarioKind::FleetCapabilityProtocol,
@@ -1034,6 +1037,7 @@ impl ScenarioKind {
             Self::RebalanceMpuIncarnation => "rebalance-mpu-incarnation",
             Self::DeleteLegacyAmbiguous => "delete-legacy-ambiguous",
             Self::ScannerContinuousWriteObservation => "scanner-continuous-write-observation",
+            Self::MrfSameSet => "mrf-same-set",
             Self::MrfStartupCheckpointRetry => "mrf-startup-checkpoint-retry",
             Self::DegradedEmptyListParts => "degraded-empty-list-parts",
             Self::ListObjectsV1Marker => "list-objects-v1-marker",
@@ -1279,6 +1283,7 @@ impl ScenarioKind {
             Self::ScannerContinuousWriteObservation => {
                 "[#10641/#10648] Continuous writes downgrade post-EOF DirectoryStamp mutations to uncertified observations with zero failure debt and advance snapshot progress monotonically until recertification"
             }
+            Self::MrfSameSet => "[#11068] Same-set MRF admission after object-local failures",
             Self::MrfStartupCheckpointRetry => {
                 "[#10949] Transient startup MRF committed-checkpoint or legacy journal read failure recovers via exponential backoff without restart and restores full physical shard parity"
             }
@@ -2137,6 +2142,9 @@ async fn run_scenario_async(
                 &mut trace,
             )
             .await;
+        }
+        ScenarioKind::MrfSameSet => {
+            ops = crate::mrf_same_set::run(&cluster, &mut oracle, &mut trace).await;
         }
         ScenarioKind::MrfStartupCheckpointRetry => {
             ops = run_mrf_startup_checkpoint_retry_scenario(
