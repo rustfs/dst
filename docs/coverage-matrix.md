@@ -19,7 +19,7 @@
 | `fs-crash-matrix` | Exhaustive multi-drive commit, post-commit multipart, delete, and heal `CrashPoint` matrix, ALICE reordered/partial writeback + 512B sector tearing, `fsyncgate` EIO, `EROFS`, LSE, phantom lost writes, and `CorruptMeta` quorum-intersection survival |
 | `gray-failure-fencing` | Fail-slow drives (FAST '18), monotonic clock drift, STW node pauses, zombie stale-fence and zero-fence (`fence_token == 0`) rejection at storage drives without fence inflation, shared `RLock` / exclusive `WLock` + quorum lease renewal, and non-transitive bridge partitions |
 
-## Enterprise Domain Scenarios (22, `--scenario enterprise`)
+## Enterprise Domain Scenarios (23, `--scenario enterprise`)
 
 | # | Scenario Slug | Domain | Chaos States & Key Invariants |
 |---:|---|---|---|
@@ -39,12 +39,13 @@
 | 14 | `audit-logging` | Audit Logging | Cryptographic hash-chained WAL, power-loss recovery, credential/token redaction -> zero missing entries, unbroken chain, zero secret leaks |
 | 15 | `tiering-management` | Tiering Management | Stateful `SimNetwork` + `SimDiskIo` multi-tier registry (S3/GCS/Azure), credential rotation, live tier outage rejection, in-use deletion guard (`TierInUse`) -> zero dangling stubs |
 | 16 | `tiered-remote-restore` | Tiered Remote Restore | Stateful `SimDiskIo` + `SimNetwork` `RestoreObject` bit-exactness across crash/reboot, tier outage retry, anti-rollback protection (`#3074` never bumps `mod_time` even on post-`v2` restore), hot-cache TTL eviction keeping cold stub re-restorable |
-| 17 | `s3-tables` | S3 Tables | Table Buckets, Namespaces, concurrent Iceberg `UpdateTableMetadataLocation` `versionToken` CAS + crashes -> strictly 1 winner/token, unbroken snapshot lineage |
+| 17 | `s3-tables` | S3 Tables | Concurrent Iceberg appends have one winner per `versionToken`. Conflicts rebase, a lost acknowledgement is resolved by snapshot ID after restart, and stale compaction is rejected before a rewrite preserving the row multiset. |
 | 18 | `capacity-quota` | Capacity Quota | `HARD` & `FIFO` quotas across `PUT`, `CopyObject` (`#7947`), multipart reserve/abort, deletes, and WORM-safe FIFO eviction -> zero over-quota breach or byte leak |
 | 19 | `on-demand-migration` | On-Demand Migration | Lazy pull-through from legacy S3/MinIO, legacy outage, background sync -> local `PutObject` & delete tombstones strictly shadow legacy source (zero resurrection) |
 | 20 | `encrypted-object-commit` | SSE-KMS | Crash across encrypted body/envelope/index publication cuts, historical version & byte-range decryption after key rotation, KMS outage fail-closed reads, and per-generation key revocation |
 | 21 | `encrypted-lifecycle-transition` | Encrypted ILM | Crash across hot-to-cold encrypted envelope copy & pointer rename cuts (`durable_state_hash`-traced on both tiers), mid-transition key rotation + KMS outage recovery, and stale-transition fencing on concurrent overwrite |
 | 22 | `s3-versioning-consistency` | S3 Versioning | Multi-version `PutObject`/`GetObject(versionId)`/`ListObjectVersions` (`versions.json` + `versions.deleted.json`), historical version bitrot RS reconstruction (`1x1` fail-closed), delete-marker removal resurrecting prior version across crash/reboot, permanent version deletion, and heal convergence |
+| 23 | `s3-vectors` | S3 Vectors | `PutVectors` and `DeleteVectors` race on the same catalog version ([#11015](https://github.com/rustfs/rustfs/issues/11015)). Conflict retries preserve both mutations. Check filtered reads, crash recovery around compaction, pinned readers, and stale writers after index recreation. |
 
 ## Scanner-Centric Issue-Driven Chaos Scenarios (15, `--scenario scanner`)
 
@@ -99,7 +100,7 @@ These scenarios were added against the non-feature issue gap list. `ec0-fail-clo
 | G08 | `lock-congestion` | `#9329`, `#8822`, `#9586`, `#9518`, `#9028` | A 4-peer schedule returns success in 10ms when 3 peers are fast and 503 only when quorum itself misses the 5s budget. After one node stops, Head and GET of a healthy object still match |
 | G09 | `format-bootstrap` | `#9270`, `#9509`, `#9511`, `#9553`, `#9627` | Crash before format rename leaves no final `format.json` and retry seals it. Poisoned JSON is not ready. Non-local DNS enumerates zero drives and does not dial peers. Rebuild keeps matching pool metadata |
 | G10 | `ec1-heal` | `#8953` | A 3-node EC:1 set (`3x1`, or the campaign topology when it already has parity 1 and at least 3 nodes) rebuilds one missing data shard, then fails closed when two shards are gone |
-| G12 | `s3-tables` (extended) | `#9631`, `#9632`, `#9665` | Empty overwrite/merge is malformed and does not move `versionToken`. A delete with changed files commits and is still in the lineage after crash |
+| G12 | `s3-tables` (extended) | `#9631`, `#9632`, `#9665` | Reject an empty overwrite missing its manifest without moving `versionToken`. A no-op overwrite retaining the parent manifest and a delete changing data files both survive restart. |
 | G14 | `bucket-replication` (extended) | `#6826`, `#5442`, `#9892` | Replicated objects carry the target session token. `ReplicateDelete=false` does not write a target delete marker. Cancelled delete admission under `workers` write-lock contention remains retryable with zero `in_flight` leak |
 | G15 | `oidc-sts-auth` (extended) | `#7330` | Discovery of only `issuer` + `jwks_uri` allows AssumeRoleWithWebIdentity. An empty document and a wrong `aud` fail |
 | G16 | `sse-key-routing` | `backlog#3465` | After removing the service's KMS default, newly committed SSE-S3 objects use the local wrapping receipt during a KMS outage and across crashes. An older committed KMS receipt remains pinned to its named key and resumes reading after KMS recovery. Uses synthetic receipts. |

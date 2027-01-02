@@ -141,7 +141,7 @@ pub enum ScenarioKind {
     /// Fail-slow drives, monotonic clock drift, STW node pauses, zombie stale/zero-fence rejection, `RLock`/`WLock` + renewal, and non-transitive bridge partitions.
     GrayFailureFencing,
 
-    // --- Enterprise Domain Scenarios (22) ---
+    // --- Enterprise Domain Scenarios (23) ---
     /// #1 Multi-site active-active IAM/policy/bucket/object replication under partitions & skew.
     SiteReplication,
     /// #2 Async cross-cluster bucket version & delete-marker replication with out-of-order & loop guards.
@@ -186,6 +186,8 @@ pub enum ScenarioKind {
     EncryptedLifecycleTransition,
     /// #22 S3 multi-version PUT/GET(versionId)/ListObjectVersions, historical bitrot reconstruction, delete-marker resurrection, and permanent version deletion.
     S3VersioningConsistency,
+    /// #23 S3 Vectors optimistic publication, compaction, and index recreation.
+    S3Vectors,
 
     // --- Scanner-Centric Issue-Driven Chaos Scenarios (15) ---
     /// [S1] Scanner SATB convergence, checkpoint survival across lock timeout/errors, and leader failover (#7108, #8494, #8461, #8457, #8618, #8141, #8297, #8888).
@@ -750,7 +752,7 @@ impl ScenarioKind {
         ScenarioKind::GrayFailureFencing,
     ];
 
-    pub const ENTERPRISE: [ScenarioKind; 22] = [
+    pub const ENTERPRISE: [ScenarioKind; 23] = [
         ScenarioKind::SiteReplication,
         ScenarioKind::BucketReplication,
         ScenarioKind::WormObjectLock,
@@ -773,6 +775,7 @@ impl ScenarioKind {
         ScenarioKind::EncryptedObjectCommit,
         ScenarioKind::EncryptedLifecycleTransition,
         ScenarioKind::S3VersioningConsistency,
+        ScenarioKind::S3Vectors,
     ];
 
     pub const SCANNER: [ScenarioKind; 15] = [
@@ -859,7 +862,7 @@ impl ScenarioKind {
         ScenarioKind::ExpressMaintenance,
     ];
 
-    pub const ALL: [ScenarioKind; 97] = [
+    pub const ALL: [ScenarioKind; 98] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -894,6 +897,7 @@ impl ScenarioKind {
         ScenarioKind::EncryptedObjectCommit,
         ScenarioKind::EncryptedLifecycleTransition,
         ScenarioKind::S3VersioningConsistency,
+        ScenarioKind::S3Vectors,
         ScenarioKind::ScannerCheckpointFailover,
         ScenarioKind::ScannerUsageCensusDurability,
         ScenarioKind::ScannerMrfHealStarvation,
@@ -995,6 +999,7 @@ impl ScenarioKind {
             Self::EncryptedObjectCommit => "encrypted-object-commit",
             Self::EncryptedLifecycleTransition => "encrypted-lifecycle-transition",
             Self::S3VersioningConsistency => "s3-versioning-consistency",
+            Self::S3Vectors => "s3-vectors",
             Self::ScannerCheckpointFailover => "scanner-checkpoint-failover",
             Self::ScannerUsageCensusDurability => "scanner-usage-census-durability",
             Self::ScannerMrfHealStarvation => "scanner-mrf-heal-starvation",
@@ -1168,6 +1173,9 @@ impl ScenarioKind {
             }
             Self::S3VersioningConsistency => {
                 "[#22] S3 multi-version PUT/GET(versionId)/ListObjectVersions, historical bitrot RS reconstruction, delete-marker resurrection, and permanent version deletion"
+            }
+            Self::S3Vectors => {
+                "[#23] S3 Vectors conflict retries, snapshot isolation during compaction, and index recreation across crashes"
             }
             Self::ScannerCheckpointFailover => {
                 "[S1] Scanner SATB convergence under continuous writes, checkpoint failover, lock-timeout resilience, and cycle_mismatch recovery"
@@ -1781,6 +1789,15 @@ async fn run_scenario_async(
                 &mut trace,
             )
             .await;
+        }
+        ScenarioKind::S3Vectors => {
+            ops = match crate::s3_vectors::run(seed, &cluster.probes, &mut trace).await {
+                Ok(count) => count,
+                Err(error) => {
+                    oracle.record_violation("s3_vectors_io", "vectors/head", error.to_string());
+                    0
+                }
+            };
         }
         ScenarioKind::ScannerCheckpointFailover => {
             ops = run_scanner_checkpoint_failover_scenario(

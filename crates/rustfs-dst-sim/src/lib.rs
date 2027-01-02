@@ -38,6 +38,7 @@ pub mod peer_health;
 pub mod pools;
 pub mod refinement_oracle;
 pub mod replication;
+mod s3_vectors;
 pub mod scanner;
 pub mod scanner_engine;
 pub mod scanner_hdd;

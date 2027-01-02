@@ -544,6 +544,24 @@
       "required": true
     },
     {
+      "id": "reg-s3-tables-retained-manifest-9631-4x4",
+      "backlog_issue": "rustfs/rustfs#9631",
+      "scenario": "s3-tables",
+      "topology": "4x4",
+      "seed": 9631,
+      "description": "S3 Tables no-op overwrite preserves the parent manifest across restart while a missing manifest is rejected",
+      "required": true
+    },
+    {
+      "id": "reg-s3-vectors-conflict-retry-11015-4x4",
+      "backlog_issue": "rustfs/rustfs#11015",
+      "scenario": "s3-vectors",
+      "topology": "4x4",
+      "seed": 11015,
+      "description": "S3 Vectors concurrent PutVectors and DeleteVectors rebase after a catalog conflict without losing either mutation on restart",
+      "required": true
+    },
+    {
       "id": "reg-s3-tables-rename-crash-recovery-9421-4x4",
       "backlog_issue": "rustfs/rustfs#9421",
       "scenario": "s3-tables-rename-crash-recovery",

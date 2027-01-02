@@ -36,30 +36,11 @@ use std::time::Duration;
 // Domain #17: S3 Tables (Iceberg Optimistic Concurrency Control)
 // ---------------------------------------------------------------------------
 
-struct TableChange {
-    changed_files: Vec<String>,
-    snapshot: String,
-}
+// File names and logical row IDs stand in for the manifest and its referenced Parquet files.
+type Manifest = BTreeMap<String, Vec<u64>>;
+const CATALOG_PATH: &str = "catalog/orders.json";
 
-fn apply_table_change(
-    rec: &mut IcebergTableRecord,
-    change: &TableChange,
-    new_token: &str,
-) -> Result<(), &'static str> {
-    // #9631: overwrite/merge with no changed files is a malformed request.
-    if change.changed_files.is_empty() {
-        return Err("Malformed");
-    }
-    rec.version_token = new_token.to_string();
-    rec.metadata_location = format!(
-        "s3://analytics-tb/sales/orders/metadata/{}.metadata.json",
-        change.snapshot
-    );
-    rec.snapshot_lineage.push(change.snapshot.clone());
-    Ok(())
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct IcebergTableRecord {
     table_bucket: String,
     namespace: String,
@@ -67,6 +48,82 @@ struct IcebergTableRecord {
     version_token: String,
     metadata_location: String,
     snapshot_lineage: Vec<String>,
+    files: Manifest,
+}
+
+impl IcebergTableRecord {
+    fn rows(&self) -> Vec<u64> {
+        let mut rows: Vec<_> = self.files.values().flatten().copied().collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    fn matches_snapshot(&self, lineage: &[String], rows: &[u64]) -> bool {
+        self.snapshot_lineage == lineage
+            && self.rows() == rows
+            && lineage.last().is_some_and(|id| {
+                self.metadata_location
+                    == format!(
+                        "s3://{}/{}/{}/metadata/{id}.metadata.json",
+                        self.table_bucket, self.namespace, self.name
+                    )
+            })
+    }
+
+    fn append(&self, row: u64) -> Manifest {
+        let mut files = self.files.clone();
+        files.insert(format!("data/{row}.parquet"), vec![row]);
+        files
+    }
+
+    fn rebase_append(&mut self, row: u64, snapshot: &str, rng: &SimRng) -> bool {
+        let head = self.version_token.clone();
+        self.commit(&head, snapshot, Some(self.append(row)), rng)
+            .is_ok()
+    }
+
+    fn compact(&self, round: u64) -> Manifest {
+        Manifest::from([(format!("compact/{round}.parquet"), self.rows())])
+    }
+
+    fn commit(
+        &mut self,
+        base: &str,
+        snapshot: &str,
+        manifest: Option<Manifest>,
+        rng: &SimRng,
+    ) -> Result<(), &'static str> {
+        if self.version_token != base {
+            return Err("Conflict");
+        }
+        // A no-op overwrite carries forward its parent's manifest. Missing it is malformed.
+        self.files = manifest.ok_or("Malformed")?;
+        self.version_token = rng.gen_uuid_v4().to_string();
+        self.metadata_location =
+            format!("s3://analytics-tb/sales/orders/metadata/{snapshot}.metadata.json");
+        self.snapshot_lineage.push(snapshot.to_string());
+        Ok(())
+    }
+
+    async fn persist(&self, disk: &SimDiskIo, sync: bool) {
+        disk.write_file(
+            CATALOG_PATH,
+            bytes::Bytes::from(serde_json::to_vec(self).unwrap()),
+        )
+        .await
+        .unwrap();
+        if sync {
+            disk.fsync_file(CATALOG_PATH).await.unwrap();
+            crate::ecstore::fsync_dir_chain(disk, "catalog")
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn reboot(&mut self, disk: &SimDiskIo) {
+        disk.crash_and_reboot();
+        *self = serde_json::from_slice(&disk.read_file(CATALOG_PATH).await.unwrap()).unwrap();
+    }
 }
 
 pub async fn run_s3_tables_scenario(
@@ -86,7 +143,6 @@ pub async fn run_s3_tables_scenario(
     // 1. Create Table Bucket -> Namespace -> Iceberg Table.
     table_buckets.insert("analytics-tb".to_string());
     namespaces.insert(("analytics-tb".to_string(), "sales".to_string()));
-    let init_token = rng.gen_uuid_v4().to_string();
     let key = (
         "analytics-tb".to_string(),
         "sales".to_string(),
@@ -98,10 +154,11 @@ pub async fn run_s3_tables_scenario(
             table_bucket: "analytics-tb".to_string(),
             namespace: "sales".to_string(),
             name: "orders".to_string(),
-            version_token: init_token.clone(),
+            version_token: rng.gen_uuid_v4().to_string(),
             metadata_location: "s3://analytics-tb/sales/orders/metadata/v0.metadata.json"
                 .to_string(),
             snapshot_lineage: vec!["v0".to_string()],
+            files: Manifest::new(),
         },
     );
     ops += 3;
@@ -136,77 +193,146 @@ pub async fn run_s3_tables_scenario(
         json!({"non_empty_rejected": non_empty_rejected, "empty_deleted_ok": empty_deleted_ok}),
     );
 
-    // 3. Simulate 10 rounds of 3 concurrent Iceberg writers racing on the EXACT SAME `versionToken`!
+    // All writers plan against one head. The oracle records the submitted row IDs
+    // independently of each candidate manifest, including the two rebased appends.
+    let table = tables.get_mut(&key).unwrap();
     let mut expected_lineage = vec!["v0".to_string()];
+    let mut expected_rows = Vec::new();
+    let first_synced = rng.gen_bool(0.5);
     for round in 1..=10u64 {
-        let base_token = tables[&key].version_token.clone();
-        let mut winners = 0u32;
-        let mut winning_snap = String::new();
-
-        // Deterministically shuffle writer arrival order.
+        let base = table.clone();
         let mut writers = [0usize, 1, 2];
         for i in (1..writers.len()).rev() {
             let j = rng.gen_range_usize(i + 1);
             writers.swap(i, j);
         }
-
-        trace.push(format!("s3_tables:round={round}:writers={writers:?}"));
+        let snapshot = |w| format!("r{round}-w{w}");
+        let row = |w: usize| round * 10 + w as u64;
+        let mut winners = 0;
+        let mut conflicts = 0;
         for w in writers {
-            let snap_id = format!("r{round}-w{w}");
-            let rec = tables.get_mut(&key).unwrap();
-            // Atomic CAS on `versionToken` (UpdateTableMetadataLocation):
-            if rec.version_token == base_token {
-                rec.version_token = rng.gen_uuid_v4().to_string();
-                rec.metadata_location =
-                    format!("s3://analytics-tb/sales/orders/metadata/{snap_id}.metadata.json");
-                rec.snapshot_lineage.push(snap_id.clone());
-                winners += 1;
-                winning_snap = snap_id;
-
-                // Persist catalog state durably.
-                disk.write_file(
-                    "catalog/orders.json",
-                    bytes::Bytes::from(serde_json::to_vec(&rec).unwrap()),
-                )
-                .await
-                .unwrap();
-                disk.fsync_file("catalog/orders.json").await.unwrap();
-                crate::ecstore::fsync_dir_chain(&disk, "catalog")
-                    .await
-                    .unwrap();
+            let before = table.clone();
+            match table.commit(
+                &base.version_token,
+                &snapshot(w),
+                Some(base.append(row(w))),
+                &rng,
+            ) {
+                Ok(()) => winners += 1,
+                Err("Conflict") if *table == before => conflicts += 1,
+                _ => {}
             }
             ops += 1;
         }
-
+        let cas_ok = winners == 1 && conflicts == 2 && table.version_token != base.version_token;
         probes.always(
             "s3_tables.single_winner_per_version_token_cas",
-            winners == 1,
-            json!({"round": round, "winners": winners}),
+            cas_ok,
+            json!({"round": round, "winners": winners, "conflicts": conflicts}),
         );
-        if winners != 1 {
+        if !cas_ok {
             oracle.record_violation(
                 "s3_tables_cas_conflict",
                 "analytics-tb/sales/orders",
-                format!("round {round} had {winners} concurrent winners on same versionToken"),
+                format!("round {round}: {winners} winners and {conflicts} clean conflicts"),
             );
         }
-        expected_lineage.push(winning_snap);
+        expected_lineage.push(snapshot(writers[0]));
+        table.persist(&disk, true).await;
 
-        // Periodic power-loss reboot & catalog reload to verify zero lost Iceberg snapshots.
-        if round % 3 == 0 {
-            disk.crash_and_reboot();
-            let reloaded: IcebergTableRecord =
-                serde_json::from_slice(&disk.read_file("catalog/orders.json").await.unwrap())
-                    .unwrap();
-            tables.insert(key.clone(), reloaded);
+        // Cut the response to a rebased append, alternating a crash before
+        // durability and a lost reply after durability. Another writer advances
+        // the head before the timed-out client can check its snapshot ID.
+        let [_, pending, other] = writers;
+        let pending_id = snapshot(pending);
+        let synced = first_synced == (round % 2 == 1);
+        let plan = table.clone();
+        let staged = table.rebase_append(row(pending), &pending_id, &rng);
+        let after = table.clone();
+        table.persist(&disk, synced).await;
+        table.reboot(&disk).await;
+        let expected_head = if synced { &after } else { &plan };
+        let recovered = table == expected_head;
+        let concurrent = table.rebase_append(row(other), &snapshot(other), &rng);
+        table.persist(&disk, true).await;
+        let needs_retry = !table.snapshot_lineage.contains(&pending_id);
+        let resolved = if needs_retry {
+            let retried = table.rebase_append(row(pending), &pending_id, &rng);
+            table.persist(&disk, true).await;
+            ops += 1;
+            retried
+        } else {
+            true
+        };
+        ops += 2;
+        let order = if synced {
+            [pending, other]
+        } else {
+            [other, pending]
+        };
+        expected_lineage.extend(order.map(snapshot));
+        expected_rows.extend((0..3).map(row));
+        let append_ok = staged
+            && recovered
+            && concurrent
+            && needs_retry != synced
+            && resolved
+            && table.matches_snapshot(&expected_lineage, &expected_rows);
+        probes.always(
+            "s3_tables.unknown_append_reconciled_once",
+            append_ok,
+            json!({"round": round, "synced": synced, "retried": needs_retry}),
+        );
+        trace.push(format!(
+            "s3_tables:round={round}:writers={writers:?}:synced={synced}:retry={needs_retry}"
+        ));
+
+        // A rewrite planned before the two retries must lose the CAS.
+        // Replan from the current head and verify the exact multiset after restart.
+        let rewrite = format!("r{round}-compact");
+        let before = table.clone();
+        let refused = table.commit(
+            &plan.version_token,
+            &rewrite,
+            Some(plan.compact(round)),
+            &rng,
+        ) == Err("Conflict")
+            && *table == before;
+        let compacted = table
+            .commit(
+                &before.version_token,
+                &rewrite,
+                Some(before.compact(round)),
+                &rng,
+            )
+            .is_ok();
+        expected_lineage.push(rewrite);
+        table.persist(&disk, true).await;
+        table.reboot(&disk).await;
+        ops += 2;
+        let rewrite_ok = refused
+            && compacted
+            && table.files.len() == 1
+            && table.matches_snapshot(&expected_lineage, &expected_rows);
+        probes.always(
+            "s3_tables.stale_compaction_preserves_appends",
+            rewrite_ok,
+            json!({"round": round, "refused": refused, "rows": table.rows().len()}),
+        );
+        if !append_ok || !rewrite_ok {
+            oracle.record_violation(
+                "s3_tables_append_recovery",
+                "analytics-tb/sales/orders",
+                format!("round {round}: append={append_ok}, compaction={rewrite_ok}"),
+            );
         }
     }
 
-    let lineage_intact = tables[&key].snapshot_lineage == expected_lineage;
+    let lineage_intact = table.snapshot_lineage == expected_lineage;
     probes.always(
         "s3_tables.unbroken_iceberg_snapshot_lineage",
         lineage_intact,
-        json!({"snapshots": tables[&key].snapshot_lineage.len()}),
+        json!({"snapshots": table.snapshot_lineage.len()}),
     );
     if !lineage_intact {
         oracle.record_violation(
@@ -216,56 +342,52 @@ pub async fn run_s3_tables_scenario(
         );
     }
 
-    // G12: empty overwrite/merge is malformed (#9631). A delete with a real
-    // changed-file list commits (#9632) and survives crash (#9665).
-    let token_before = tables[&key].version_token.clone();
-    let lineage_before = tables[&key].snapshot_lineage.len();
-    let reject_empty = {
-        let rec = tables.get_mut(&key).unwrap();
-        let rejected = rec.snapshot_lineage.len() == lineage_before
-            && apply_table_change(
-                rec,
-                &TableChange {
-                    changed_files: Vec::new(),
-                    snapshot: "overwrite-empty".to_string(),
-                },
-                "should-not-commit",
-            )
-            .is_err();
-        rejected && rec.version_token == token_before
-    };
-    let delete_token = rng.gen_uuid_v4().to_string();
-    let delete_ok = {
-        let rec = tables.get_mut(&key).unwrap();
-        apply_table_change(
-            rec,
-            &TableChange {
-                changed_files: vec!["data/delete.parquet".to_string()],
-                snapshot: "delete-data".to_string(),
-            },
-            &delete_token,
+    // G12: a merge matching no partitions (#9631) may publish a new snapshot
+    // retaining the complete parent manifest. A missing manifest cannot commit.
+    let before = table.clone();
+    let reject_empty = table.commit(&before.version_token, "missing-manifest", None, &rng)
+        == Err("Malformed")
+        && *table == before;
+    let noop = table
+        .commit(
+            &before.version_token,
+            "noop",
+            Some(before.files.clone()),
+            &rng,
         )
-        .is_ok()
-    };
-    if delete_ok {
-        let rec = &tables[&key];
-        disk.write_file(
-            "catalog/orders.json",
-            bytes::Bytes::from(serde_json::to_vec(rec).unwrap()),
-        )
-        .await
-        .unwrap();
-        disk.fsync_file("catalog/orders.json").await.unwrap();
-        disk.fsync_dir("catalog").await.unwrap();
-        disk.crash_and_reboot();
-        let reloaded: IcebergTableRecord =
-            serde_json::from_slice(&disk.read_file("catalog/orders.json").await.unwrap()).unwrap();
-        tables.insert(key.clone(), reloaded);
-    }
-    let delete_survived = tables[&key].snapshot_lineage.last().map(String::as_str)
-        == Some("delete-data")
-        && tables[&key].version_token == delete_token;
-    let tables_ok = reject_empty && delete_ok && delete_survived && lineage_intact;
+        .is_ok();
+    expected_lineage.push("noop".to_string());
+    table.persist(&disk, true).await;
+    table.reboot(&disk).await;
+    let noop_ok = noop
+        && table.version_token != before.version_token
+        && table.metadata_location != before.metadata_location
+        && table.files == before.files
+        && table.matches_snapshot(&expected_lineage, &expected_rows);
+    probes.always(
+        "s3_tables.retained_manifest_overwrite_survives_crash",
+        noop_ok,
+        json!({"retained_files": table.files.len()}),
+    );
+
+    // A delete with changed files (#9632) must also survive crash (#9665).
+    let mut rows = table.rows();
+    rows.retain(|&r| r != 10);
+    let changed = Manifest::from([("data/delete.parquet".to_string(), rows)]);
+    let head = table.version_token.clone();
+    let delete_ok = table
+        .commit(&head, "delete-data", Some(changed), &rng)
+        .is_ok();
+    let delete_token = table.version_token.clone();
+    expected_lineage.push("delete-data".to_string());
+    expected_rows.remove(0);
+    table.persist(&disk, true).await;
+    table.reboot(&disk).await;
+    ops += 3;
+    let delete_survived = table.version_token == delete_token
+        && table.version_token != head
+        && table.matches_snapshot(&expected_lineage, &expected_rows);
+    let tables_ok = reject_empty && noop_ok && delete_ok && delete_survived && lineage_intact;
     probes.always(
         "s3_tables.delete_and_merge_reject_empty_and_survive_crash",
         tables_ok,
@@ -278,17 +400,17 @@ pub async fn run_s3_tables_scenario(
         oracle.record_violation(
             "s3_tables_delete_merge",
             "analytics-tb/sales/orders",
-            "empty merge was accepted or table delete did not survive crash",
+            "invalid manifest publication, lost no-op overwrite or incorrect delete after crash",
         );
     }
 
     trace.push(format!(
         "s3_tables:snapshots={} delete_survived={delete_survived}",
-        tables[&key].snapshot_lineage.len()
+        table.snapshot_lineage.len()
     ));
     trace.push(format!(
         "s3_tables:committed_catalog={}",
-        sha256_hex(&serde_json::to_vec(&tables[&key]).unwrap())
+        sha256_hex(&serde_json::to_vec(table).unwrap())
     ));
     trace.push(format!(
         "s3_tables:durable_catalog={:02x?}",
@@ -838,4 +960,63 @@ pub async fn run_on_demand_migration_scenario(
         local_index.len()
     ));
     ops + 5
+}
+
+#[cfg(test)]
+mod s3_tables_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn both_unknown_commit_outcomes_and_stale_rewrites_are_exercised() {
+        let probes = ProbeRegistry::new();
+        let mut oracle = ConsistencyOracle::new(probes.clone());
+        let mut trace = Vec::new();
+        run_s3_tables_scenario(9631, probes.clone(), &mut oracle, &mut trace).await;
+        assert!(oracle.is_valid(), "{:?}", oracle.violations());
+        let stats = probes.snapshot();
+        assert_eq!(
+            stats["s3_tables.unknown_append_reconciled_once"].pass_count,
+            10
+        );
+        assert_eq!(
+            stats["s3_tables.stale_compaction_preserves_appends"].pass_count,
+            10
+        );
+        assert_eq!(
+            stats["s3_tables.retained_manifest_overwrite_survives_crash"].pass_count,
+            1
+        );
+        for suffix in ["synced=true:retry=false", "synced=false:retry=true"] {
+            assert_eq!(
+                trace.iter().filter(|line| line.ends_with(suffix)).count(),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn row_oracle_rejects_a_duplicate_replacing_a_lost_row_and_a_stale_head() {
+        let expected = vec!["v1".to_string(), "v2".to_string()];
+        let mut table = IcebergTableRecord {
+            table_bucket: "analytics-tb".into(),
+            namespace: "sales".into(),
+            name: "orders".into(),
+            version_token: "second".into(),
+            metadata_location: "s3://analytics-tb/sales/orders/metadata/v2.metadata.json".into(),
+            snapshot_lineage: expected.clone(),
+            files: Manifest::from([("compact.parquet".into(), vec![12, 10, 11])]),
+        };
+        let rows = [10, 11, 12];
+        assert!(table.matches_snapshot(&expected, &rows));
+        table
+            .files
+            .insert("compact.parquet".into(), vec![12, 10, 10]);
+        assert!(!table.matches_snapshot(&expected, &rows));
+        table.files.insert("compact.parquet".into(), rows.to_vec());
+        table.snapshot_lineage.push("v2".to_string());
+        assert!(!table.matches_snapshot(&expected, &rows));
+        table.snapshot_lineage.pop();
+        table.metadata_location = "s3://analytics-tb/sales/orders/metadata/v1.metadata.json".into();
+        assert!(!table.matches_snapshot(&expected, &rows));
+    }
 }
