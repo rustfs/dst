@@ -36,6 +36,7 @@ pub mod oracle;
 pub mod overwrite_recovery;
 pub mod peer_health;
 pub mod pools;
+pub mod protocol_switch;
 pub mod refinement_oracle;
 pub mod replication;
 pub mod scanner;

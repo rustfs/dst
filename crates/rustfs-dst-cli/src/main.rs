@@ -1600,11 +1600,15 @@ mod tests {
                 } => {
                     assert_eq!(topology, expected);
                     let list = parse_scenarios(&scenario).expect("parse gaps-v2");
-                    assert_eq!(list.len(), 11);
+                    assert_eq!(list.len(), 12);
+                    assert!(list.contains(&ScenarioKind::HttpHttpsProtocolSwitch));
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
         }
+        let parsed_single =
+            parse_scenarios("http-https-protocol-switch").expect("parse protocol switch");
+        assert_eq!(parsed_single, vec![ScenarioKind::HttpHttpsProtocolSwitch]);
         let all_gaps = parse_scenarios("gaps-all").expect("parse gaps-all");
         assert_eq!(
             all_gaps.len(),
