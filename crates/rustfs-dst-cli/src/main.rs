@@ -283,6 +283,7 @@ fn parse_scenario_token(token: &str) -> Result<Vec<ScenarioKind>, String> {
         ]),
         "data" => Ok(vec![
             ScenarioKind::S3Tables,
+            ScenarioKind::S3Vectors,
             ScenarioKind::CapacityQuota,
             ScenarioKind::OnDemandMigration,
             ScenarioKind::S3VersioningConsistency,
@@ -1484,6 +1485,16 @@ mod tests {
         let enterprise = parse_scenarios("enterprise").expect("enterprise group");
         assert!(enterprise.contains(&ScenarioKind::EncryptedObjectCommit));
         assert!(enterprise.contains(&ScenarioKind::EncryptedLifecycleTransition));
+    }
+
+    #[test]
+    fn tables_and_vectors_are_selectable_individually_and_by_group() {
+        let scenarios = [ScenarioKind::S3Tables, ScenarioKind::S3Vectors];
+        assert_eq!(parse_scenarios("s3-tables,s3-vectors").unwrap(), scenarios);
+        for group in ["data", "enterprise", "all"] {
+            let parsed = parse_scenarios(group).unwrap();
+            assert!(scenarios.iter().all(|scenario| parsed.contains(scenario)));
+        }
     }
 
     #[test]

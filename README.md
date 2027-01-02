@@ -70,9 +70,14 @@ cargo run --release -p rustfs-dst-cli -- run --scenario all --topology 4x2 --see
 # Replay the permanent bug-to-seed regression ledger and export a Gate 1 verdict
 cargo run --release -p rustfs-dst-cli -- regress --corpus corpus/regressions.json --cert-report /tmp/dst-cert-verdict.json
 
+# Exercise Iceberg commit recovery and vector index publication
+cargo run --release -p rustfs-dst-cli -- run --scenario s3-tables,s3-vectors --topology 4x4 --start-seed 11015 --seeds 10
+
 # Replay a single failing seed deterministically
 cargo run --release -p rustfs-dst-cli -- repro --scenario swizzle-clog-chaos --topology 4x4 --seed 42
 ```
+
+The `s3-tables` and `s3-vectors` scenarios simulate catalog updates on in-memory disks. They cover conflicting writes, crash recovery, and stale compaction. The vector model uses a small exact search to check metadata filtering and snapshot visibility. Live HTTP behavior and approximate search recall are outside these scenarios.
 
 The `multipart-commit` scenario rejects missing, CRC32, and incorrect SHA256 claims on replacements of a part with a declared SHA256 checksum. Its existing commit crash windows and the final payload check cover preservation of the previously accepted part in the simulator.
 

@@ -23,13 +23,33 @@ use rustfs_dst_sim::scenarios::{ScenarioKind, run_scenario};
 use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
+fn vector_publication_replays_the_same_schedule_and_checks_each_crash_boundary() {
+    let run = |seed| run_scenario(ScenarioKind::S3Vectors, TopologyKind::ThreeByTwo, seed);
+    let report = run(11015);
+    assert!(report.passed, "{:?}", report.violations);
+    assert_eq!(report, run(11015));
+    assert_ne!(report.trace_sha256, run(11016).trace_sha256);
+    for check in [
+        "same_base_one_winner",
+        "retry_preserves_both_mutations",
+        "filtered_top_one",
+        "interrupted_compaction",
+        "compaction_and_pinned_reader",
+        "recreate_fences_previous_incarnation",
+    ] {
+        let probe = &report.probes[&format!("s3_vectors.{check}")];
+        assert!(probe.pass_count > 0 && probe.fail_count == 0, "{probe:?}");
+    }
+}
+
+#[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 97);
+    assert_eq!(ScenarioKind::ALL.len(), 98);
     assert_eq!(ScenarioKind::S3_EXPRESS.len(), 7);
     assert_eq!(ScenarioKind::GAPS.len(), 25);
     assert_eq!(ScenarioKind::GAPS_V2.len(), 11);
     assert_eq!(ScenarioKind::CORE.len(), 12);
-    assert_eq!(ScenarioKind::ENTERPRISE.len(), 22);
+    assert_eq!(ScenarioKind::ENTERPRISE.len(), 23);
     assert_eq!(ScenarioKind::SCANNER.len(), 15);
     assert_eq!(ScenarioKind::COMPOSITE.len(), 4);
 
