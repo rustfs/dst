@@ -299,6 +299,8 @@ pub enum ScenarioKind {
     CompressedRawMovementAndXlMeta16m,
     /// Same-name bucket recreate notification `bucket_incarnation` fencing, per-target quarantine, and dead-peer site-replication `remove-all` (rustfs/rustfs#9500, #9545).
     NotifyRecreateAndTargetQuarantine,
+    /// Bidirectional HTTP <-> HTTPS cluster endpoint protocol switch across single-pool & uniform-W multi-pool topologies (`3x2+3x2`, `4x4+4x8`, `8x8+8x8`), scheme-neutral `PoolMeta` retention, native V3 `pool.bin` torn-replica quorum recovery, custom CA + wildcard `*.rustfs.com.cn` TLS verification, and strict width/mutation rejections.
+    HttpHttpsProtocolSwitch,
     /// Fleet Capability Protocol schema v1 ledger, provenance & watermark validation, TriStateOverride precedence, fence-hardened seqlock runtime, and observe-only RPC proof exchange (rustfs/rustfs#9973, #10050, backlog#3444).
     FleetCapabilityProtocol,
     /// Sibling startup and transition transient-error latch recovery across guarded MRF 2-slot CAS fencing (`A1-10990-01`), `HealManager` root-heal replay & cancel safety (`A2-10990-04`), `QuorumLockClient` bucket resync & `force-delete.bin` replay, scanner dirty-journal deferred replay (`A2-10990-05`), scanner `cleanup-pending` (`enabled=true` & `enabled=false`), Audit/KMS `config_revision` admin-override yielding, and fail-closed pool reload `cutover_write_fence` (`A1-10990-02`).
@@ -828,7 +830,7 @@ impl ScenarioKind {
         ScenarioKind::PeerHealthProgress,
     ];
 
-    pub const GAPS_V2: [ScenarioKind; 11] = [
+    pub const GAPS_V2: [ScenarioKind; 12] = [
         ScenarioKind::StaleDiskCommitFence,
         ScenarioKind::QuotaV2ShardedReclaim,
         ScenarioKind::Ec1StalePoolbinRejoin,
@@ -840,6 +842,7 @@ impl ScenarioKind {
         ScenarioKind::MixedVersionRollingUpgradeSim,
         ScenarioKind::CompressedRawMovementAndXlMeta16m,
         ScenarioKind::NotifyRecreateAndTargetQuarantine,
+        ScenarioKind::HttpHttpsProtocolSwitch,
     ];
 
     pub const BACKLOG_REGRESSIONS: [ScenarioKind; 4] = [
@@ -859,7 +862,7 @@ impl ScenarioKind {
         ScenarioKind::ExpressMaintenance,
     ];
 
-    pub const ALL: [ScenarioKind; 97] = [
+    pub const ALL: [ScenarioKind; 98] = [
         ScenarioKind::ErasureQuorum,
         ScenarioKind::CrashConsistency,
         ScenarioKind::BitrotHeal,
@@ -957,6 +960,7 @@ impl ScenarioKind {
         ScenarioKind::MixedVersionRollingUpgradeSim,
         ScenarioKind::CompressedRawMovementAndXlMeta16m,
         ScenarioKind::NotifyRecreateAndTargetQuarantine,
+        ScenarioKind::HttpHttpsProtocolSwitch,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -1062,6 +1066,7 @@ impl ScenarioKind {
             Self::MixedVersionRollingUpgradeSim => "mixed-version-rolling-upgrade-sim",
             Self::CompressedRawMovementAndXlMeta16m => "compressed-raw-movement-and-xlmeta-16m",
             Self::NotifyRecreateAndTargetQuarantine => "notify-recreate-and-target-quarantine",
+            Self::HttpHttpsProtocolSwitch => "http-https-protocol-switch",
         }
     }
 
@@ -1355,6 +1360,9 @@ impl ScenarioKind {
             }
             Self::NotifyRecreateAndTargetQuarantine => {
                 "[G44] Same-name bucket recreate notification incarnation fencing, per-target quarantine, and dead-peer site-replication remove-all (intent: rustfs#9500, #9545)"
+            }
+            Self::HttpHttpsProtocolSwitch => {
+                "[G45] Bidirectional HTTP <-> HTTPS cluster endpoint protocol switch across single-pool & uniform-W multi-pool topologies (3x2+3x2, 4x4+4x8, 8x8+8x8), scheme-neutral PoolMeta retention, V3 pool.bin torn quorum recovery, and wildcard *.rustfs.com.cn custom CA verification"
             }
         }
     }
@@ -2323,6 +2331,16 @@ async fn run_scenario_async(
         }
         ScenarioKind::NotifyRecreateAndTargetQuarantine => {
             ops = run_notify_recreate_and_target_quarantine_scenario(
+                topology,
+                seed,
+                cluster.probes.clone(),
+                &mut oracle,
+                &mut trace,
+            )
+            .await;
+        }
+        ScenarioKind::HttpHttpsProtocolSwitch => {
+            ops = crate::protocol_switch::run_http_https_protocol_switch_scenario(
                 topology,
                 seed,
                 cluster.probes.clone(),

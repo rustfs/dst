@@ -24,10 +24,10 @@ use rustfs_dst_sim::topology::TopologyKind;
 
 #[test]
 fn all_scenarios_pass_across_4x4_3x2_and_4x2() {
-    assert_eq!(ScenarioKind::ALL.len(), 97);
+    assert_eq!(ScenarioKind::ALL.len(), 98);
     assert_eq!(ScenarioKind::S3_EXPRESS.len(), 7);
     assert_eq!(ScenarioKind::GAPS.len(), 25);
-    assert_eq!(ScenarioKind::GAPS_V2.len(), 11);
+    assert_eq!(ScenarioKind::GAPS_V2.len(), 12);
     assert_eq!(ScenarioKind::CORE.len(), 12);
     assert_eq!(ScenarioKind::ENTERPRISE.len(), 22);
     assert_eq!(ScenarioKind::SCANNER.len(), 15);
@@ -1590,6 +1590,10 @@ fn gaps_v2_and_scanner_bkp_pass_across_1x1_1x2_1x4_3x1_4x1_with_determinism_and_
             ],
         ),
         (
+            ScenarioKind::HttpHttpsProtocolSwitch,
+            rustfs_dst_sim::protocol_switch::PROTOCOL_SWITCH_REQUIRED_PROBES,
+        ),
+        (
             ScenarioKind::ScannerBkpCheckpointQuorumLoss,
             &[
                 "invariant.scanner_bkp_quorum_loss_no_retry_bucket_abort",
@@ -1652,4 +1656,51 @@ fn gaps_v2_and_scanner_bkp_pass_across_1x1_1x2_1x4_3x1_4x1_with_determinism_and_
             }
         }
     }
+}
+
+#[test]
+fn http_https_protocol_switch_verifies_multipool_topologies_and_determinism() {
+    use rustfs_dst_sim::protocol_switch::PROTOCOL_SWITCH_REQUIRED_PROBES;
+
+    assert!(ScenarioKind::GAPS_V2.contains(&ScenarioKind::HttpHttpsProtocolSwitch));
+    let mut topo_traces = std::collections::BTreeSet::new();
+    for topo in [
+        TopologyKind::OneByOne,
+        TopologyKind::ThreeByTwo,
+        TopologyKind::FourByTwo,
+        TopologyKind::FourByFour,
+    ] {
+        let mut seed_traces = std::collections::BTreeSet::new();
+        for seed in [2026u64, 2027, 3412] {
+            let r1 = run_scenario(ScenarioKind::HttpHttpsProtocolSwitch, topo, seed);
+            let r2 = run_scenario(ScenarioKind::HttpHttpsProtocolSwitch, topo, seed);
+            assert!(
+                r1.passed,
+                "HttpHttpsProtocolSwitch failed on {topo} seed={seed}: {:?}",
+                r1.violations
+            );
+            assert_eq!(r1, r2, "non-determinism on {topo} seed={seed}");
+            for &probe_id in PROTOCOL_SWITCH_REQUIRED_PROBES {
+                let st = r1
+                    .probes
+                    .get(probe_id)
+                    .unwrap_or_else(|| panic!("missing probe {probe_id}"));
+                assert!(st.pass_count > 0 && st.fail_count == 0, "{probe_id}");
+            }
+            seed_traces.insert(r1.trace_sha256.clone());
+            if seed == 2027 {
+                topo_traces.insert(r1.trace_sha256);
+            }
+        }
+        assert_eq!(
+            seed_traces.len(),
+            3,
+            "distinct seeds must produce distinct protocol-switch traces on {topo}"
+        );
+    }
+    assert_eq!(
+        topo_traces.len(),
+        4,
+        "distinct topologies must produce distinct protocol-switch traces"
+    );
 }
